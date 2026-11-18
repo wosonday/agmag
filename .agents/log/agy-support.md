@@ -12,3 +12,9 @@
 - Changed files in this branch: `.agents/tasks/agy-support.md`, `.agents/log/agy-support.md`, `.agents/reviews/agy-support-1.md`.
 - Existing English translation remains separately committed at `0694e7f` on `docs/english-help`; no blind integration into agy's modified `main.rs`/tutorials.
 - Delivery/reply: pending; agy was working at inspection time.
+
+## 2026-11-19 · additional verification and safe delivery
+- Started background `hc wait t34` (900-second timeout), followed by a live app/state check and `agm send` guarded by idle status. No message will be injected while agy is working.
+- Ran focused existing action/rotation/launch suites on the copied snapshot; compilation stopped at `tests/rotation_test.rs:447`, nonexistent `InboxRow.key` (`E0609`). Added the source/kind-field correction to the findings for agy to compare with its latest edits.
+- This snapshot result does not establish failure of the current actively changing tree or contradict a previous completed test run.
+- Files changed for this follow-up: `.agents/reviews/agy-support-1.md`, `.agents/log/agy-support.md`.

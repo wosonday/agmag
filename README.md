@@ -1,281 +1,290 @@
 # agmag
 
-**Bảng điều khiển model cho đội agent chạy trong [herdr](https://github.com/yigitkonur/awesome-herdr) / herdr-core.**
+**A model dashboard for agent teams running in [herdr](https://github.com/yigitkonur/awesome-herdr) / herdr-core.**
 
-`agm` đứng cạnh herdr và cho bạn biết, trong một chỗ:
+`agm` runs alongside herdr and shows, in one place:
 
-- mỗi agent (Claude Code, Codex, OpenCode, agy/Gemini) đã tiêu **bao nhiêu token**, ngữ cảnh đầy **bao nhiêu %**;
-- gói tháng (ChatGPT, Claude) còn **bao nhiêu % hạn mức** và **khi nào reset**;
-- agent nào **đang dừng lại hỏi bạn** (hộp thư);
-- các agent **đã nói gì với nhau**.
+- how many **tokens** each agent (Claude Code, Codex, OpenCode, agy/Gemini) has used, and its **context usage %**;
+- the **quota usage %** of monthly subscriptions (ChatGPT, Claude) and **when they reset**;
+- which agents are **waiting for your answer** (the inbox);
+- **what agents have said to each other**.
 
-Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy để tiết kiệm hạn mức của model đắt tiền.
+It also provides controlled intervention: assign tasks within worker and budget limits, answer agents, stop agents (Codex/Claude only when **you** explicitly request it), and automatically **rotate** OpenCode workers as their context fills to conserve expensive-model quotas.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime.
-
----
-
-## Mục lục
-
-1. [Cài đặt](#1-cài-đặt)
-2. [Dùng ngay trong 1 phút](#2-dùng-ngay-trong-1-phút)
-3. [agm hoạt động thế nào — có phải cài vào từng session không?](#3-agm-hoạt-động-thế-nào)
-4. [Chạy nền và bảng điều khiển](#4-chạy-nền-và-bảng-điều-khiển)
-5. [Khi nào dùng `hc`, khi nào dùng `agm`](#5-khi-nào-dùng-hc-khi-nào-dùng-agm)
-6. [Cho agent dùng agm](#6-cho-agent-dùng-agm)
-7. [Tất cả lệnh](#7-tất-cả-lệnh)
-8. [Ngân sách, policy và xoay vòng thợ](#8-ngân-sách-policy-và-xoay-vòng-thợ)
-9. [Cấu hình](#9-cấu-hình)
-10. [An toàn và dữ liệu](#10-an-toàn-và-dữ-liệu)
-11. [Giới hạn đã biết](#11-giới-hạn-đã-biết)
-12. [Phát triển](#12-phát-triển)
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust; a single `agm.exe`, no runtime required.
 
 ---
 
-## 1. Cài đặt
+## Contents
 
-Cần [Rust](https://rustup.rs) (có `cargo`).
+1. [Installation](#1-installation)
+2. [One-minute quick start](#2-one-minute-quick-start)
+3. [How agm works — do I install it in every session?](#3-how-agm-works)
+4. [Daemon and dashboard](#4-daemon-and-dashboard)
+5. [When to use `hc` vs `agm`](#5-when-to-use-hc-vs-agm)
+6. [Setting up agents to use agm](#6-setting-up-agents-to-use-agm)
+7. [Command reference](#7-command-reference)
+8. [Budgets, policy and worker rotation](#8-budgets-policy-and-worker-rotation)
+9. [Configuration](#9-configuration)
+10. [Safety and data](#10-safety-and-data)
+11. [Known limitations](#11-known-limitations)
+12. [Development](#12-development)
+
+---
+
+## 1. Installation
+
+Requires [Rust](https://rustup.rs), including `cargo`.
 
 ```powershell
-git clone <địa chỉ repo này> agmag
+git clone <this-repository-url> agmag
 cd agmag
-cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
+cargo install --path .          # copies agm.exe to ~/.cargo/bin (on PATH)
 agm --version                   # agm 0.1.0
 ```
 
-> `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
-> Mỗi lần cập nhật mã: chạy lại `cargo install --path .`. Mở lại cửa sổ PowerShell nếu vẫn chưa thấy lệnh.
+> `cargo build --release` **only** creates `target\release\agm.exe` — typing `agm` may report "not recognized". Use `cargo install --path .`.
+> After updating the code, run `cargo install --path .` again. Reopen PowerShell if the command is still not found.
 
-Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME`.
+agm stores its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override this with the `AGM_HOME` environment variable.
 
-## 2. Dùng ngay trong 1 phút
+## 2. One-minute quick start
 
-Không cần cấu hình gì:
+No configuration needed:
 
 ```powershell
-agm quota        # hạn mức gói: 5 giờ / 7 ngày, còn bao lâu tới reset
-agm ls           # phiên hôm nay: model, token, % ngữ cảnh
-agm cost         # tổng token theo model  (--by day | source | cwd, --days 7)
+agm quota        # subscription quotas: 5 hours / 7 days, time until reset
+agm ls           # today's sessions: model, tokens, context %
+agm cost         # token totals by model (--by day | source | cwd, --days 7)
 ```
 
-Ví dụ `agm quota`:
+Example `agm quota` layout (display labels translated for this guide):
 
+```text
+plan    window  used
+codex   5h      █░░░░░░░░░  14%   4h38m left
+codex   7d      █████████░  93%   115h41m left
 ```
-gói     cửa sổ  đã dùng
-codex   5h      █░░░░░░░░░  14%   còn 4h38m
-codex   7d      █████████░  93%   còn 115h41m
-```
 
-Lần đầu hơi chậm (đọc log 7 ngày gần nhất); sau đó chỉ đọc phần mới.
+The first run is slower because it reads the last seven days of logs; later runs read only new content.
 
-## 3. agm hoạt động thế nào
+> CLI help and this guide are in English. Runtime table labels, status messages and errors are not changed by this translation.
 
-**Không phải cài vào từng session.** agm cài một lần cho cả máy và *đọc dấu vết mà mỗi công cụ vốn đã ghi*, nên mọi session — cũ, mới, mở bằng herdr hay mở tay — đều được đếm:
+## 3. How agm works
 
-```
- Claude Code ──ghi──▶ ~/.claude/projects/*.jsonl ──────────────┐
- Codex       ──ghi──▶ ~/.codex/sessions/*.jsonl  ──────────────┼──▶ agm ──▶ ~/.agmag/agm.db
- OpenCode    ──ghi──▶ ~/.local/share/opencode/opencode.db ─────┘     ▲
- herdr-core  ──sự kiện (hc events)──▶ agm daemon ────────────────────┘
+**You do not install it in every session.** Install agm once per machine. It *reads records each tool already writes*, so all sessions count — old or new, launched through herdr or manually:
+
+```text
+ Claude Code ──writes──▶ ~/.claude/projects/*.jsonl ──────────────┐
+ Codex       ──writes──▶ ~/.codex/sessions/*.jsonl  ──────────────┼──▶ agm ──▶ ~/.agmag/agm.db
+ OpenCode    ──writes──▶ ~/.local/share/opencode/opencode.db ─────┘     ▲
+ herdr-core  ──events (hc events)──▶ agm daemon ───────────────────────┘
                                          │
-                       bạn xem ở: agm quota / ls / cost / inbox / tui
+                       view with: agm quota / ls / cost / inbox / tui
 ```
 
-| Công cụ | Phải làm gì? | Thấy số liệu ở đâu |
+| Tool | What do I need to do? | Where to see metrics |
 |---|---|---|
-| **Claude Code** | Không bắt buộc. Muốn có **% hạn mức gói 5h/7d** thì chạy **một lần** `agm hook install` (áp dụng cho mọi session Claude) | Thanh trạng thái dưới cùng của Claude Code: `Opus 5.5 · ctx 34% · 5h 24% · 7d 41%`; và mọi lệnh `agm` |
-| **Codex** | Không gì cả (hạn mức gói có sẵn trong log Codex) | `agm quota / ls / tui` |
-| **OpenCode** | Không gì cả (agm đọc `opencode.db`, chỉ đọc) | `agm ls / cost / tui` |
-| **agy (Gemini)** | agy không lưu token trên máy → chỉ đo được khi hỏi qua `agm ask "…"` | `agm cost` |
+| **Claude Code** | Nothing required. For **5h/7d subscription quota %**, run `agm hook install` **once** (applies to all Claude sessions) | Claude Code's bottom statusline: `Opus 5.5 · ctx 34% · 5h 24% · 7d 41%`; also agm reports |
+| **Codex** | Nothing (subscription quota data is already in Codex logs) | `agm quota / ls / tui` |
+| **OpenCode** | Nothing (agm opens `opencode.db` read-only) | `agm ls / cost / tui` |
+| **agy (Gemini)** | agy does not store token usage locally; usage is measurable only through `agm ask "…"` | `agm cost` |
 
-> `agm hook install` thêm `statusLine` vào `~/.claude/settings.json`. Nếu bạn đã có statusLine riêng, lệnh từ chối và không ghi đè — gọi `agm hook statusline` từ script của bạn.
+> `agm hook install` adds `statusLine` to `~/.claude/settings.json`. If you already have a custom statusline, it refuses to overwrite it — call `agm hook statusline` from your existing script.
 
-## 4. Chạy nền và bảng điều khiển
+## 4. Daemon and dashboard
 
-Các lệnh ở mục 2 đủ để **xem**. Muốn agm **theo dõi liên tục** (terminal nào đang chạy, ai đang hỏi bạn, ngân sách, xoay vòng thợ) thì chạy daemon — nên chạy trong herdr-core để nó sống độc lập với cửa sổ:
+The commands in section 2 are enough for **viewing** usage. For **continuous monitoring** (live terminals, agents asking questions, budgets, worker rotation), run the daemon — preferably inside herdr-core so it is independent of a window:
 
 ```powershell
 hc run --bg --no-parent --name agm-daemon agm daemon
-hc read agm-daemon            # xem nó đang làm gì
-hc kill agm-daemon            # dừng
+hc read agm-daemon            # inspect its output
+hc kill agm-daemon            # stop it
 ```
 
-Rồi mở bảng điều khiển trong một pane của herdr:
+Then open the dashboard in a herdr pane:
 
 ```powershell
 agm tui
 ```
 
-```
-agmag · policy bật · 7 terminal · hộp thư 1
-── HẠN MỨC GÓI ───────────────────────────────
-  codex     5h  █░░░░░░░░░  14%  còn 4h38m
-  codex     7d  █████████░  93%  còn 115h41m
+Dashboard layout (display labels translated for this guide):
+
+```text
+agmag · policy on · 7 terminals · inbox 1
+── SUBSCRIPTION QUOTAS ────────────────────────
+  codex     5h  █░░░░░░░░░  14%  4h38m left
+  codex     7d  █████████░  93%  115h41m left
 ── TERMINALS ─────────────────────────────────
- t    tên          app       trạng thái          task     token  ngữ cảnh
+ t    name         app       status             task     tokens context
  t1q               codex     working                      21.2M  58%
  t5   w-login-7-1  opencode  BLOCKED (question)  login-7  340k   50%
-── NGÂN SÁCH ─────────────────────────────────
+── BUDGETS ───────────────────────────────────
   task:login-7  ██░░░░░░░░  11%  340k / 3.0M tokens
-── HỘP THƯ ───────────────────────────────────
-  #1 [blocked] t5 — Chạy test?
-lệnh: r <#> <trả lời> · d <#> · s <t> <LOẠI> <tin> · i <t> · k <t> · p on|off · q
+── INBOX ─────────────────────────────────────
+  #1 [blocked] t5 — Run tests?
+commands: r <#> <reply> · d <#> · s <t> <TYPE> <message> · i <t> · k <t> · p on|off · q
 ```
 
-Lệnh trong TUI (gõ rồi Enter): `r 1 có` trả lời mục 1 · `d 1` đóng mục 1 · `s t5 GIAO làm tiếp` gửi tin · `i t5` ngắt · `k t5` dừng (phải gõ thêm `y`) · `p off` tắt hành động tự động · `q` thoát. TUI chỉ mở được bởi **bạn** ở terminal (agent không dùng được).
+TUI commands (type, then Enter): `r 1 yes` answers item 1 · `d 1` dismisses item 1 · `s t5 GIAO continue` sends a message · `i t5` interrupts · `k t5` kills (requires typing `y` separately) · `p off` disables automatic actions · `q` quits. Only **human users** at a terminal can open the TUI; agents cannot.
 
-## 5. Khi nào dùng `hc`, khi nào dùng `agm`
+## 5. When to use `hc` vs `agm`
 
-`hc` là **tay chân** (chạy, nhìn, gõ vào terminal). `agm` là **sổ sách và luật** (ghi lại, kiểm hạn mức, chặn hành động nguy hiểm) — agm gọi `hc` bên dưới.
+`hc` is the **terminal control layer** (run, inspect, type). `agm` provides **records and safeguards** (logging, quotas, blocking unsafe actions) and calls `hc` underneath.
 
-| Việc | Dùng |
+| Task | Use |
 |---|---|
-| Mở agent để **bạn tự làm việc cùng** | `hc run` / mở trong herdr |
-| Vào xem / gõ trực tiếp | `hc attach t5`, `hc read t5` |
-| Chạy lệnh, test nền (không phải agent) | `hc run --bg …`, `hc exec …` |
-| **Giao việc cho thợ** (sinh agent theo đầu việc) | `agm spawn worker-mid --task login-7 -- "…"` |
-| **Gửi tin cho agent** | `agm send w-login-7-1 --type GIAO --task login-7 "…"` |
-| **Trả lời agent đang hỏi / xin quyền** | `agm reply 1 "có"` (hoặc `r` trong TUI) |
-| **Dừng agent** | `agm kill t5` (có bảo vệ; `hc kill` thì không) |
-| Xem token, hạn mức, ai đang chờ bạn | `agm quota / ls / inbox / tui` |
+| Open an agent **to work with directly** | `hc run` / open it in herdr |
+| Inspect or type directly | `hc attach t5`, `hc read t5` |
+| Run background commands or tests (not agents) | `hc run --bg …`, `hc exec …` |
+| **Assign work to a worker** (spawn a task-specific agent) | `agm spawn worker-mid --task login-7 -- "…"` |
+| **Message an agent** | `agm send w-login-7-1 --type GIAO --task login-7 "…"` |
+| **Answer an agent's question / permission request** | `agm reply 1 "yes"` (or `r` in the TUI) |
+| **Stop an agent** | `agm kill t5` (guarded; `hc kill` is not) |
+| View tokens, quotas and agents waiting for you | `agm quota / ls / inbox / tui` |
 
-Quy tắc ngắn:
-1. Việc của **đội agent** (giao, nhắn, trả lời, dừng, sinh thêm) → `agm`.
-2. **Bạn tự thao tác tay** → `hc`.
-3. Agent nhắn nhau → luôn `agm send` (để có hồ sơ và để câu hỏi tới được hộp thư của bạn).
+In short:
+1. **Agent-team operations** (assign, message, answer, stop, spawn) → `agm`.
+2. **Your manual terminal operations** → `hc`.
+3. Agent-to-agent messages → always `agm send`, so they are recorded and questions reach your inbox.
 
-Agent sinh bằng `hc run` vẫn được **đo token**, nhưng không có nhãn đầu việc → agm không áp ngân sách đầu việc và không tự xoay vòng nó. Muốn agm quản lý đầy đủ thì sinh bằng `agm spawn`.
+Agents started with `hc run` still have **token usage measured**, but without task labels agm cannot apply task budgets or rotate them automatically. Use `agm spawn` for full management.
 
-## 6. Cho agent dùng agm
+## 6. Setting up agents to use agm
 
-Thêm đoạn này vào `AGENTS.md` (Codex, OpenCode đọc) và `CLAUDE.md` (Claude đọc) của dự án:
+Add this to your project's `AGENTS.md` (read by Codex/OpenCode) and `CLAUDE.md` (read by Claude):
 
 ```markdown
-## Liên lạc qua agmag
-- Gửi tin cho agent khác: `agm send <tên-terminal> --type GIAO|BÁO CÁO|LỖI|HỎI|CHẶN|ĐẠT|CHƯA ĐẠT --task <ID> "<nội dung ngắn>"`
-- Cần người dùng quyết định: `agm send user --type HỎI --task <ID> "<câu hỏi>"` (vào hộp thư của người dùng)
-- Xem hộp thư (Codex quản lý): `agm inbox --json`
-- Không dùng `agm kill` với phiên Codex/Claude — chỉ người dùng được làm việc đó.
+## Communication through agmag
+- Message another agent: `agm send <terminal-name> --type <TYPE> --task <ID> "<short message>"`
+- Message codes: GIAO = assign, "BÁO CÁO" = report, LỖI = error, HỎI = ask, CHẶN = blocked, ĐẠT = pass, "CHƯA ĐẠT" = fail. Quote codes containing spaces.
+- Need a user decision: `agm send user --type HỎI --task <ID> "<question>"` (goes to the user's inbox).
+- Read the inbox (Codex manager): `agm inbox --json`.
+- Do not use `agm kill` on Codex/Claude sessions — only the user may do that.
 ```
 
-agm tự biết ai gửi nhờ biến `HC_TERMINAL_ID` mà herdr-core đặt trong mỗi terminal. Mọi lệnh in JSON khi đầu ra không phải terminal (hoặc thêm `--json`) để agent đọc được.
+These message codes are existing protocol values; they remain unchanged for compatibility.
 
-## 7. Tất cả lệnh
+agm identifies the sender through `HC_TERMINAL_ID`, which herdr-core sets in each terminal. Commands use JSON when stdout is not a terminal (or with `--json`) so agents can read structured output.
 
-| Lệnh | Việc |
+## 7. Command reference
+
+Use `agm --help` or `agm <command> --help` for English command and flag descriptions.
+
+| Command | Purpose |
 |---|---|
-| `agm quota` | Hạn mức gói theo cửa sổ thời gian |
-| `agm ls [--days N]` | Các phiên: nguồn, model, token, % ngữ cảnh, cảnh báo |
-| `agm cost [--by model\|day\|source\|cwd] [--days N]` | Tổng token; USD chỉ cho model trả theo API có khai giá |
-| `agm log <session> [--limit N] [--full]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude) |
-| `agm scan [--days N]` | Quét log ngay (các lệnh xem tự quét) |
-| `agm daemon [--interval 10]` | Chạy nền: sự kiện hc, quét log, ghép terminal↔phiên, ngân sách, xoay vòng |
-| `agm tui [--refresh 2]` | Bảng điều khiển |
-| `agm ps [--all]` | Terminal của herdr-core mà agm biết |
-| `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <#>` | Hộp thư; trả lời câu hỏi của agent; đóng mục |
-| `agm send <đích> --type <LOẠI> [--task ID] <tin>` | Gửi tin có ghi lại; đích `user` → hộp thư |
-| `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] -- <nhiệm vụ>` | Sinh agent (`hc run --bg --outlive-parent`) có kiểm `max_workers` và ngân sách |
-| `agm kill <t>` · `agm interrupt <t>` | Dừng / ngắt — Codex, Claude, app chưa rõ: **chỉ bạn**, luôn phải gõ `y` |
-| `agm rotate <t>` | Xoay vòng ngay một thợ OpenCode |
-| `agm budget set <phạm vi> --soft X --hard Y [--action notify\|interrupt\|kill]` · `ls` · `rm` | Ngân sách |
-| `agm policy on\|off\|status` | Bật/tắt mọi hành động tự động (nút dừng khẩn) |
-| `agm link <t> <session>` | Ghép tay terminal ↔ phiên khi agm không chắc |
-| `agm ask [--model gemini-4-argon-high] <câu hỏi>` | Hỏi agy một lần (chỉ đọc), ghi lại token |
-| `agm hook install` · `agm hook statusline` | Gắn / chạy hook statusline của Claude Code |
+| `agm quota` | Subscription quotas by time window |
+| `agm ls [--days N]` | Sessions: source, model, tokens, context %, warnings |
+| `agm cost [--by model\|day\|source\|cwd] [--days N]` | Token totals; USD only for API-billed models with configured prices |
+| `agm log <session> [--limit N] [--full]` | Conversation turn summaries (`--full`: original log lines, Codex/Claude only) |
+| `agm scan [--days N]` | Scan logs now (view commands scan automatically) |
+| `agm daemon [--interval 10]` | Monitor hc events, scan logs, link terminals to sessions, check budgets, rotate workers |
+| `agm tui [--refresh 2]` | Dashboard |
+| `agm ps [--all]` | herdr-core terminals known to agm |
+| `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <#>` | Inbox; answer agent questions; dismiss items |
+| `agm send <destination> --type <TYPE> [--task ID] <message>` | Send a recorded message; destination `user` → inbox |
+| `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] -- <instructions>` | Spawn an agent (`hc run --bg --outlive-parent`) after checking `max_workers` and budgets |
+| `agm kill <t>` · `agm interrupt <t>` | Kill / interrupt — Codex, Claude and unknown apps: **human users only**, always requires typing `y` |
+| `agm rotate <t>` | Request immediate rotation of an OpenCode worker |
+| `agm budget set <scope> --soft X --hard Y [--action notify\|interrupt\|kill]` · `ls` · `rm` | Budget management |
+| `agm policy on\|off\|status` | Enable/disable all automatic actions (emergency stop) |
+| `agm link <t> <session>` | Manually link a terminal to a session when agm is uncertain |
+| `agm ask [--model gemini-4-argon-high] <question>` | Ask agy once (read-only), recording token usage |
+| `agm hook install` · `agm hook statusline` | Install / run the Claude Code statusline hook |
 
-## 8. Ngân sách, policy và xoay vòng thợ
+## 8. Budgets, policy and worker rotation
 
-**Ngân sách** (daemon kiểm mỗi chu kỳ):
+**Budgets** (checked each daemon cycle):
 
 ```powershell
-agm budget set task:login-7 --soft 2000000 --hard 5000000              # token cho một đầu việc
-agm budget set provider:codex:10080 --soft 80 --hard 95                 # % hạn mức gói tuần (10080 phút)
-agm budget set task:login-7 --soft 2000000 --hard 5000000 --action kill # vượt cứng → dừng thợ OpenCode của việc đó
+agm budget set task:login-7 --soft 2000000 --hard 5000000              # token budget for a task
+agm budget set provider:codex:10080 --soft 80 --hard 95                 # weekly subscription quota % (10080 minutes)
+agm budget set task:login-7 --soft 2000000 --hard 5000000 --action kill # hard limit -> stop that task's OpenCode workers
 ```
 
-- Vượt **mềm** → một mục trong hộp thư (và tin cho terminal quản lý nếu cấu hình `manager`).
-- Vượt **cứng** → hộp thư + hành động (`notify` mặc định); `agm spawn` cho đầu việc đó bị từ chối.
-- Mỗi mức chỉ kích hoạt **một lần**; đóng mục hộp thư không làm nó báo lại. Codex/Claude không bao giờ bị dừng tự động — chỉ có đề nghị trong hộp thư.
+- **Soft** threshold → inbox item (and a message to the manager terminal if `manager` is configured).
+- **Hard** threshold → inbox + action (`notify` by default); `agm spawn` is refused for that task.
+- Each threshold triggers **once**; dismissing its inbox item does not retrigger it. Codex/Claude are never stopped automatically — only a request is added to the inbox.
 
-**Xoay vòng thợ OpenCode** (thợ = sinh bằng `agm spawn` với `--role worker`):
+**OpenCode worker rotation** (worker = spawned with `agm spawn --role worker`):
 
-1. Ngữ cảnh ≥ 50% → cảnh báo trong hộp thư.
-2. Ngữ cảnh ≥ 70% và thợ đang rảnh → agm yêu cầu ghi bàn giao vào `.agents/log/<ID>.md` và commit.
-3. Khi thợ xong lượt: agm kiểm **worktree sạch** và **có commit mới chạm tệp đó**, kiểm luôn điều kiện mở phiên mới → dừng phiên cũ → mở phiên mới **cùng template/model/thư mục** với nhiệm vụ "đọc tasks/log/git log rồi làm tiếp".
-4. Chưa bàn giao xong thì chờ; quá `handoff_timeout_min` → báo hộp thư, **giữ nguyên phiên cũ**. Thất bại rồi thì không tự thử lại — dùng `agm rotate <t>`.
+1. Context ≥ 50% → inbox warning.
+2. Context ≥ 70% and the worker is idle → agm requests a handoff in `.agents/log/<ID>.md` and a commit.
+3. When the worker finishes its turn, agm verifies a **clean worktree** and a **new commit touching that file**, and checks replacement-session preconditions → kills the old session → starts a new one with the **same template/model/directory**, instructed to read tasks/log/git log and continue.
+4. If the handoff is incomplete, agm waits. After `handoff_timeout_min`, it alerts the inbox and **keeps the old session alive**. Failed rotation is not retried automatically; use `agm rotate <t>`.
 
-`agm policy off` tắt toàn bộ hành động tự động (vẫn chạy được cả khi `providers.toml` hỏng).
+`agm policy off` disables all automatic actions, even if `providers.toml` is broken.
 
-## 9. Cấu hình
+## 9. Configuration
 
-`~/.agmag/providers.toml` (không có tệp → dùng mặc định):
+`~/.agmag/providers.toml` (missing file → built-in defaults):
 
 ```toml
 [providers.codex]
-billing = "subscription"        # gói tháng: đo bằng % hạn mức, không quy ra USD
+billing = "subscription"        # monthly plan: measure quota %, not USD
 [providers.claude]
 billing = "subscription"
 [providers.openrouter]
-billing = "api"                 # trả theo token: agm cost tính USD nếu model có giá
+billing = "api"                 # per-token billing: agm cost calculates USD if prices are configured
 
 [models."gpt-6.1-sol"]
-provider = "codex"              # OpenCode dùng openai/gpt-6.1-sol cũng tiêu hạn mức ChatGPT
+provider = "codex"              # OpenCode's openai/gpt-6.1-sol also consumes ChatGPT quota
 context_window = 475000
 [models."some-api-model"]
 provider = "openrouter"
-price = { input = 3.0, cache_read = 0.3, cache_write = 3.75, output = 15.0 }   # USD / 1 triệu token
+price = { input = 3.0, cache_read = 0.3, cache_write = 3.75, output = 15.0 }   # USD / 1M tokens
 
 [aliases]
 "opus" = "claude-opus-5-5"
 
 [policy]
-max_workers = 3                 # số thợ chạy cùng lúc tối đa
-manager = "codex-mgr"           # terminal nhận cảnh báo ngân sách; bỏ trống = chỉ hộp thư
-ctx_warn = 50                   # % ngữ cảnh: cảnh báo
-ctx_rotate = 70                 # % ngữ cảnh: xoay vòng thợ OpenCode
+max_workers = 3                 # maximum concurrent workers
+manager = "codex-mgr"           # receives budget alerts; omit for inbox only
+ctx_warn = 50                   # context %: warn
+ctx_rotate = 70                 # context %: rotate OpenCode workers
 handoff_timeout_min = 10
 ```
 
-Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
+If a model has no configured price or context window, agm shows `?`, not an invented zero.
 
-## 10. An toàn và dữ liệu
+## 10. Safety and data
 
-**Quy tắc dừng agent**
+**Rules for stopping agents**
 
-- **Codex và Claude không bao giờ bị dừng tự động.** Agent hay policy chỉ dừng được terminal mà `hc get` xác nhận là OpenCode (danh sách trắng); app chưa rõ → từ chối, đề nghị chuyển vào hộp thư của bạn.
-- Người gọi được xác định *không chắc thì coi là agent*: có `HC_TERMINAL_ID` mà không đọc được terminal, terminal là app agent, hoặc không có TTY → agent.
-- Dừng Codex/Claude: phải gõ `y` tại terminal; `--yes` không áp dụng cho chúng.
+- **Codex and Claude are never stopped automatically.** Agents and policy may stop only terminals that `hc get` confirms are OpenCode (allowlist). Unknown app → refuse and place a request in your inbox.
+- Caller detection is *fail-closed*: `HC_TERMINAL_ID` is present but its terminal cannot be read, the caller terminal runs an agent app, or there is no TTY → treat the caller as an agent.
+- Stopping Codex/Claude requires typing `y` at the terminal; `--yes` does not bypass this.
 
-**Dữ liệu**
+**Data**
 
-- agm **chỉ đọc** log của Claude/Codex và `opencode.db` (chỉ hai bảng phiên/tin nhắn — không bao giờ đọc bảng chứa thông tin đăng nhập). agm không ghi vào thư mục của các công cụ đó.
-- Mọi thứ agm lưu nằm ở `~/.agmag/agm.db` trên máy bạn: token, hạn mức, tóm tắt ≤ 200 ký tự mỗi lượt, tin nhắn qua `agm send`, hộp thư, nhật ký can thiệp. Không gửi đi đâu.
+- agm opens Claude/Codex logs and `opencode.db` **read-only** (only session/message tables; never authentication tables). It does not write into those tools' directories.
+- All stored data stays locally in `~/.agmag/agm.db`: tokens, quotas, summaries of at most 200 characters per turn, `agm send` messages, inbox items and intervention logs. It is not sent elsewhere.
 
-## 11. Giới hạn đã biết
+## 11. Known limitations
 
-- Phiên chạy trong HERDR TUI (app) được đo token qua log, nhưng chỉ terminal của **herdr-core** mới can thiệp được.
-- Token của agy chỉ đo được qua `agm ask`.
-- Hạn mức ChatGPT do OpenCode tiêu không có trong log; agm thấy gián tiếp qua lần ghi `rate_limits` kế tiếp của Codex.
-- Ngân sách theo provider chỉ cảnh báo, chưa chặn `spawn` (agm chưa biết template dùng provider nào).
-- Agent có TTY, tự xóa `HC_TERMINAL_ID` rồi tự gõ `y` về lý thuyết vẫn được coi là người dùng (agm không kiểm cây tiến trình cha).
-- `agm tui` là bảng vẽ lại theo chu kỳ + dòng lệnh, chưa có điều hướng bằng phím.
+- Sessions in HERDR TUI (the app) have usage measured through logs, but interventions work only on **herdr-core** terminals.
+- agy token usage is measured only through `agm ask`.
+- ChatGPT quota consumed by OpenCode is absent from its logs; agm sees it indirectly through Codex's next `rate_limits` record.
+- Provider budgets only notify; they do not yet block `spawn` because agm does not know which provider a template uses.
+- An agent with a TTY could theoretically unset `HC_TERMINAL_ID` and type `y` to be treated as a user; agm does not inspect the parent process tree.
+- `agm tui` uses periodic redraws plus a command line; keyboard navigation is not implemented.
 
-## 12. Phát triển
+## 12. Development
 
 ```powershell
-cargo test                                    # ~160 test
+cargo test                                    # approximately 160 tests
 cargo clippy --all-targets
-python -I tools/argon_review.py               # nhờ Gemini Argon (qua agy) review theo nhóm mô-đun
-python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # làm sạch log thật thành fixture
+python -I tools/argon_review.py               # ask Gemini Argon (through agy) to review module groups
+python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # sanitize real logs into fixtures
 ```
 
-| Thư mục / tệp | Nội dung |
+| Directory / file | Contents |
 |---|---|
-| `src/parse/`, `src/ingest.rs`, `src/opencode.rs` | Đọc log Codex/Claude (jsonl) và OpenCode (SQLite) |
-| `src/store/` | CSDL SQLite (WAL) dùng chung giữa daemon và CLI |
-| `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | Sự kiện herdr-core, client `hc`, ghép terminal ↔ phiên |
-| `src/actions.rs`, `src/policy.rs`, `src/rotation.rs` | Gửi/trả lời/sinh/dừng có bảo vệ, ngân sách, xoay vòng |
-| `src/hook.rs`, `src/ask.rs` | Hook statusline Claude, agy một lần |
-| `src/report.rs`, `src/dashboard.rs`, `src/main.rs`, `src/ops.rs`, `src/tui.rs` | Báo cáo, TUI, CLI |
-| `docs/superpowers/specs/` · `docs/superpowers/plans/` · `docs/reviews/` | Thiết kế, kế hoạch, báo cáo review |
-| `.agents/decisions/p0-research.md` | Kết quả xác minh định dạng log, sự kiện hc, statusline |
+| `src/parse/`, `src/ingest.rs`, `src/opencode.rs` | Codex/Claude JSONL logs and OpenCode SQLite ingestion |
+| `src/store/` | SQLite database (WAL) shared by the daemon and CLI |
+| `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | herdr-core events, `hc` client, terminal-to-session linking |
+| `src/actions.rs`, `src/policy.rs`, `src/rotation.rs` | Guarded send/reply/spawn/stop, budgets and rotation |
+| `src/hook.rs`, `src/ask.rs` | Claude statusline hook, one-shot agy calls |
+| `src/report.rs`, `src/dashboard.rs`, `src/main.rs`, `src/ops.rs`, `src/tui.rs` | Reports, TUI and CLI |
+| `docs/superpowers/specs/` · `docs/superpowers/plans/` · `docs/reviews/` | Designs, plans and review reports |
+| `.agents/decisions/p0-research.md` | Verified log formats, hc events and statusline behavior |

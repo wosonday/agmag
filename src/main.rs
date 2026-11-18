@@ -19,9 +19,9 @@ mod ops;
 mod tui;
 
 #[derive(Parser)]
-#[command(name = "agm", version, about = "Theo dõi token, hạn mức gói và hội thoại của các agent trong herdr")]
+#[command(name = "agm", version, about = "Track agent tokens, subscription quotas and conversations in herdr")]
 struct Cli {
-    /// In JSON (mặc định khi đầu ra không phải terminal)
+    /// Print JSON (the default when stdout is not a terminal)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -30,130 +30,170 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Quét log Codex/Claude mới vào CSDL
+    /// Import new Codex/Claude logs and OpenCode usage into the database
     Scan {
+        /// Number of days of logs to scan
         #[arg(long, default_value_t = 7)]
         days: i64,
     },
-    /// Các phiên hoạt động gần đây
+    /// List recently active sessions
     Ls {
+        /// Number of days of session activity to include
         #[arg(long, default_value_t = 1)]
         days: i64,
     },
-    /// Tổng token (và USD cho model trả theo API) theo nhóm
+    /// Group token totals and USD costs for API-billed models
     Cost {
+        /// Group totals by model, UTC day, source or working directory
         #[arg(long, value_enum, default_value_t = GroupBy::Model)]
         by: GroupBy,
+        /// Number of days of usage to include
         #[arg(long, default_value_t = 1)]
         days: i64,
     },
-    /// Hạn mức gói theo cửa sổ thời gian
+    /// Show subscription quotas by time window
     Quota,
-    /// Các lượt hội thoại của một phiên (tiền tố session id)
+    /// Show conversation turns for a session ID prefix
     Log {
+        /// Session ID or unique prefix
         session: String,
+        /// Maximum number of turns to show
         #[arg(long, default_value_t = 50)]
         limit: usize,
-        /// In nguyên dòng log gốc của từng lượt
+        /// Print each turn's original log line (Codex/Claude only)
         #[arg(long)]
         full: bool,
     },
-    /// Theo dõi nền: sự kiện hc, quét log, ghép terminal, ngân sách, xoay vòng thợ
+    /// Monitor hc events, logs, terminal links, budgets and worker rotation
     Daemon {
+        /// Seconds between log scans, linking, policy checks and rotation
         #[arg(long, default_value_t = 10)]
         interval: u64,
-        /// Nạp sự kiện hc từ tệp (mỗi dòng một JSON) rồi thoát — để gỡ lỗi
+        /// Replay hc events from a JSONL file and exit (for debugging)
         #[arg(long)]
         replay: Option<PathBuf>,
     },
-    /// Các terminal của herdr-core mà agmag biết
+    /// List herdr-core terminals known to agmag
     Ps {
+        /// Include finished terminals
         #[arg(long)]
         all: bool,
     },
-    /// Gửi tin theo mẫu (GIAO, BÁO CÁO, LỖI, HỎI, CHẶN, ĐẠT, CHƯA ĐẠT); đích `user` → hộp thư
+    /// Send a structured message; use destination 'user' for the inbox
     Send {
+        /// Destination terminal or 'user'
         to: String,
+        /// Message code: GIAO (assign), "BÁO CÁO" (report), LỖI (error), HỎI (ask), CHẶN (blocked), ĐẠT (pass), "CHƯA ĐẠT" (fail)
         #[arg(long = "type")]
         kind: String,
+        /// Task ID to attach to the message
         #[arg(long)]
         task: Option<String>,
+        /// Message text
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Hộp thư người dùng: agent bị chặn, câu hỏi, đề nghị, cảnh báo
+    /// Show blocked agents, questions, requests and warnings in the user inbox
     Inbox {
+        /// Include resolved inbox items
         #[arg(long)]
         all: bool,
     },
-    /// Đóng một mục hộp thư (không gõ gì vào terminal nào)
-    Done { id: i64 },
-    /// Trả lời một mục hộp thư (gõ vào terminal liên quan)
-    Reply {
+    /// Dismiss an inbox item without sending input to any terminal
+    Done {
+        /// Inbox item ID
         id: i64,
+    },
+    /// Reply to an inbox item by sending input to its terminal
+    Reply {
+        /// Inbox item ID
+        id: i64,
+        /// Reply text
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Sinh agent qua hc, có kiểm hạn mức thợ và ngân sách
+    /// Spawn an agent through hc with worker-limit and budget checks
     Spawn {
+        /// herdr-core template name
         template: String,
+        /// Task ID for labels, budgets and handoff records
         #[arg(long)]
         task: String,
+        /// Agent role (automatic rotation requires 'worker')
         #[arg(long, default_value = "worker")]
         role: String,
+        /// Terminal name (defaults to w-<task>-<number>)
         #[arg(long)]
         name: Option<String>,
+        /// Working directory for the new agent
         #[arg(long)]
         cwd: Option<String>,
+        /// Task instructions passed after --
         #[arg(last = true)]
         text: Vec<String>,
     },
-    /// Kết thúc một terminal (Codex/Claude: chỉ người dùng, có xác nhận)
+    /// Kill a terminal (Codex/Claude: user only, with explicit confirmation)
     Kill {
+        /// Terminal name or address
         target: String,
+        /// Skip confirmation for OpenCode only; Codex/Claude and unknown apps still require a user to type y
         #[arg(long)]
         yes: bool,
     },
-    /// Ngắt lượt đang chạy (cùng quy tắc với kill)
+    /// Interrupt the current turn (the same safety rules as kill)
     Interrupt {
+        /// Terminal name or address
         target: String,
+        /// Skip confirmation for OpenCode only; Codex/Claude and unknown apps still require a user to type y
         #[arg(long)]
         yes: bool,
     },
-    /// Xoay vòng một thợ OpenCode: bàn giao → kill → phiên mới cùng model
+    /// Rotate an OpenCode worker: committed handoff, then a new session with the same model
     Rotate {
+        /// OpenCode worker terminal name or address
         target: String,
+        /// Compatibility flag; rotation remains restricted to OpenCode workers
         #[arg(long)]
         yes: bool,
     },
-    /// Ngân sách: task:<ID> (token) hoặc provider:<tên>:<phút> (% hạn mức)
+    /// Manage task token budgets or provider quota percentages
     Budget {
         #[command(subcommand)]
         cmd: BudgetCmd,
     },
-    /// Bật/tắt mọi hành động tự động (nút dừng khẩn)
+    /// Enable or disable all automatic actions (emergency stop)
     Policy {
+        /// Set policy on/off, or show its current status
         #[arg(value_parser = ["on", "off", "status"])]
         state: String,
     },
-    /// Ghép tay terminal ↔ phiên
-    Link { terminal: String, session: String },
-    /// Hỏi agy (Gemini) một lần, chỉ đọc; ghi lại token
+    /// Manually link a terminal to a session
+    Link {
+        /// Terminal name or address
+        terminal: String,
+        /// Session ID or unique prefix
+        session: String,
+    },
+    /// Ask agy (Gemini) once in read-only mode and record token usage
     Ask {
+        /// agy model ID (uses the agy default when omitted)
         #[arg(long)]
         model: Option<String>,
+        /// Timeout in seconds
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Question text
         #[arg(required = true, num_args = 1..)]
         question: Vec<String>,
     },
-    /// Hook cho Claude Code
+    /// Manage the Claude Code statusline hook
     Hook {
         #[command(subcommand)]
         cmd: HookCmd,
     },
-    /// Giao diện theo dõi trong một pane của herdr
+    /// Open the monitoring dashboard in a herdr pane (human TTY users only)
     Tui {
+        /// Seconds between dashboard refreshes
         #[arg(long, default_value_t = 2)]
         refresh: u64,
     },
@@ -161,24 +201,34 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum BudgetCmd {
+    /// Set a soft and hard budget threshold
     Set {
+        /// task:<ID> for tokens, or provider:<name>:<window_minutes> for quota %
         scope: String,
+        /// Soft threshold: notify when reached
         #[arg(long)]
         soft: f64,
+        /// Hard threshold: notify and apply the configured action
         #[arg(long)]
         hard: f64,
+        /// Hard-limit action: notify, interrupt or kill (automatic stopping is OpenCode-only)
         #[arg(long, default_value = "notify")]
         action: String,
     },
+    /// List budgets and their current usage
     Ls,
-    Rm { scope: String },
+    /// Remove a budget
+    Rm {
+        /// Budget scope to remove
+        scope: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum HookCmd {
-    /// Đọc JSON statusline từ stdin, ghi hạn mức/ngữ cảnh, in một dòng trạng thái
+    /// Read statusline JSON from stdin, record quota/context and print a status line
     Statusline,
-    /// Thêm statusLine vào ~/.claude/settings.json (không ghi đè cái đã có)
+    /// Add statusLine to ~/.claude/settings.json without overwriting an existing one
     Install,
 }
 

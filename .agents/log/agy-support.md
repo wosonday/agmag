@@ -18,3 +18,11 @@
 - Ran focused existing action/rotation/launch suites on the copied snapshot; compilation stopped at `tests/rotation_test.rs:447`, nonexistent `InboxRow.key` (`E0609`). Added the source/kind-field correction to the findings for agy to compare with its latest edits.
 - This snapshot result does not establish failure of the current actively changing tree or contradict a previous completed test run.
 - Files changed for this follow-up: `.agents/reviews/agy-support-1.md`, `.agents/log/agy-support.md`.
+
+## 2026-11-19 · delivery blocked by plan approval
+- `hc wait` ended at turn 34 with status `blocked`; the idle-only delivery script correctly sent no input.
+- Fresh `hc get t34` confirms `app=antigravity`, `state=blocked`, `kind=permission`, `msg="Approve plan"`.
+- Do not send with `--force` or approve on the user's behalf. User action is needed before collaboration can resume.
+- Rechecked current live source read-only: the three reported safety paths remain in `actions.rs:419-446` and `rotation.rs:345-355`.
+- Rechecked current `tests/rotation_test.rs:447`: agy has already corrected the snapshot-only `InboxRow.key` compilation issue to `source`/`kind`; that additional blocker is no longer outstanding.
+- Findings are committed and available, but have not been delivered to agy through terminal input.

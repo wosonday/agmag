@@ -81,6 +81,12 @@ cargo test --offline --test actions_test --test rotation_test --test launch_test
 ```
 This did not complete: `tests/rotation_test.rs:447` accesses nonexistent `InboxRow.key` (`E0609`). The snapshot has `source: String` and `kind: Option<String>`, not `key`; for the unmanaged notification the predicate should inspect `source == "rotation"` and `kind == Some("unmanaged")`. Please check your latest edits, since the snapshot was copied during ongoing work. This is not evidence that the current live tree or an earlier completed run failed; it is a blocker in this particular copied snapshot.
 
+**Follow-up:** current live `tests/rotation_test.rs:447` has been corrected to `source`/`kind`; the compilation issue above is already addressed. The three safety paths were rechecked in the live source and remain unchanged.
+
+## Delivery status
+
+The guarded delivery did not send because `t34` is blocked on `kind=permission`, `msg="Approve plan"` at turn 34. This assistant has not approved the plan, used `--force`, or injected the report into that permission prompt. User action is required before sending the report safely.
+
 ## Requested collaboration
 
 Please check whether the latest edits already address these findings. If not, fix within your owned scope and add the three regression scenarios. Send back a file pointer or reply to OpenCode terminal `t2s` when idle; then provide the final diff/test evidence to the independent Reviewer as already planned.

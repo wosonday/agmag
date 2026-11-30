@@ -866,7 +866,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Skills { cmd: SkillsCmd::Ls } => ops::skills_ls(&cfg()?, explicit_json),
         Cmd::Skills {
             cmd: SkillsCmd::Resolve { csv },
-        } => ops::skills_resolve(&cfg()?, &csv, explicit_json),
+        } => ops::skills_resolve(&cfg()?, &home, &csv, explicit_json),
         Cmd::Branch {
             cmd: BranchCmd::Get { entry, file },
         } => ops::branch_get(&file, &entry, json),

@@ -5,11 +5,28 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde_json::{Value, json};
 
 /// Maximum size of a skill file during scanning or a resource read.
 const MAX_SKILL_BYTES: u64 = 1024 * 1024;
 const INDEX_URI: &str = "skill://index.json";
+
+/// Embedded protocol skills: (directory name, `SKILL.md` text). A disk skill with the same name is shadowed.
+pub const BUILTIN_SKILLS: [(&str, &str); 3] = [
+    (
+        "agm-worker-protocol",
+        include_str!("../assets/skills/agm-worker-protocol/SKILL.md"),
+    ),
+    (
+        "agm-reviewer-protocol",
+        include_str!("../assets/skills/agm-reviewer-protocol/SKILL.md"),
+    ),
+    (
+        "agm-branch-ready-protocol",
+        include_str!("../assets/skills/agm-branch-ready-protocol/SKILL.md"),
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skill {
@@ -17,6 +34,8 @@ pub struct Skill {
     pub description: String,
     pub dir: PathBuf,
     pub skill_md: PathBuf,
+    /// Embedded `SKILL.md` text of a built-in skill; `None` when the skill lives on disk.
+    pub builtin: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -237,6 +256,7 @@ pub fn scan(paths: &[String]) -> Catalog {
                 description: fm.description.unwrap_or_default(),
                 dir: dir.clone(),
                 skill_md,
+                builtin: None,
             };
             match winners.get(&name) {
                 Some(first) => {
@@ -256,6 +276,60 @@ pub fn scan(paths: &[String]) -> Catalog {
     }
     cat.skills.sort_by(|a, b| a.name.cmp(&b.name));
     cat
+}
+
+/// The embedded `agm-*` skills, with empty `dir`/`skill_md` until `materialize_builtins` runs.
+pub fn builtin_skills() -> Vec<Skill> {
+    BUILTIN_SKILLS
+        .iter()
+        .map(|(name, text)| Skill {
+            name: (*name).to_string(),
+            description: parse_front_matter(text).description.unwrap_or_default(),
+            dir: PathBuf::new(),
+            skill_md: PathBuf::new(),
+            builtin: Some(text),
+        })
+        .collect()
+}
+
+/// Scans the configured roots and, when enabled, adds the embedded `agm-*` skills (shadowing disk copies).
+pub fn catalog(cfg: &crate::config::SkillsCfg) -> Catalog {
+    let mut cat = scan(&cfg.paths);
+    if !cfg.builtin {
+        return cat;
+    }
+    for skill in builtin_skills() {
+        if let Some(index) = cat.skills.iter().position(|s| s.name == skill.name) {
+            let disk = cat.skills.remove(index);
+            cat.warnings.push(format!(
+                "{} in {} is shadowed by built-in",
+                disk.name,
+                disk.dir.display()
+            ));
+            cat.shadowed.push(disk);
+        }
+        cat.skills.push(skill);
+    }
+    cat.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    cat
+}
+
+/// Writes each built-in to `<root>/<name>/SKILL.md` (only when missing or different) and points it there.
+pub fn materialize_builtins(cat: &mut Catalog, root: &Path) -> anyhow::Result<()> {
+    for skill in cat.skills.iter_mut() {
+        let Some(text) = skill.builtin else {
+            continue;
+        };
+        let dir = root.join(&skill.name);
+        let target = dir.join("SKILL.md");
+        if fs::read_to_string(&target).ok().as_deref() != Some(text) {
+            fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+            fs::write(&target, text).with_context(|| format!("write {}", target.display()))?;
+        }
+        skill.dir = dir;
+        skill.skill_md = target;
+    }
+    Ok(())
 }
 
 /// Validates URI syntax without consulting the catalog or filesystem.
@@ -333,6 +407,18 @@ pub fn read_resource(cat: &Catalog, uri: &str) -> Result<ResourceContent, Resour
         .iter()
         .find(|skill| skill.name == name)
         .ok_or_else(|| ResourceError::NotFound(format!("unknown skill: {name}")))?;
+    if let Some(text) = skill.builtin {
+        if rel.as_slice() != ["SKILL.md"] {
+            return Err(ResourceError::NotFound(format!(
+                "built-in skill {name} has no references"
+            )));
+        }
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "text/markdown".into(),
+            text: text.to_owned(),
+        });
+    }
     let resource_io = |error: io::Error| {
         let message = format!("{uri}: {error}");
         match error.kind() {
@@ -424,6 +510,7 @@ pub fn index_json(cat: &Catalog) -> Value {
                 "name": skill.name,
                 "description": skill.description.split_whitespace().collect::<Vec<_>>().join(" "),
                 "dir": skill.dir.to_string_lossy(),
+                "builtin": skill.builtin.is_some(),
             })
         })
         .collect();

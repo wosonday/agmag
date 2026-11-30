@@ -544,6 +544,18 @@ fn skills_and_templates_default_empty() {
 }
 
 #[test]
+fn skills_builtin_defaults_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    assert!(Config::load(&path).unwrap().skills.builtin);
+    assert!(Config::builtin().skills.builtin);
+
+    std::fs::write(&path, "[skills]\nbuiltin = false\n").unwrap();
+    assert!(!Config::load(&path).unwrap().skills.builtin);
+}
+
+#[test]
 fn skills_and_templates_parse() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("providers.toml");

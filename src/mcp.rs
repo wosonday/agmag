@@ -485,7 +485,7 @@ fn with_skill_catalog(
     respond: impl FnOnce(&skills::Catalog) -> Value,
 ) -> Value {
     match Config::load(&ctx.cfg_path) {
-        Ok(cfg) => respond(&skills::scan(&cfg.skills.paths)),
+        Ok(cfg) => respond(&skills::catalog(&cfg.skills)),
         Err(error) => err(id, -32603, &format!("{error:#}")),
     }
 }

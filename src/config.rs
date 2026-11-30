@@ -90,10 +90,21 @@ pub struct ModelCfg {
 }
 
 /// Skill catalog roots served over MCP (`[skills]`).
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillsCfg {
     pub paths: Vec<String>,
+    /// Serve the embedded `agm-*` protocol skills (default on).
+    pub builtin: bool,
+}
+
+impl Default for SkillsCfg {
+    fn default() -> Self {
+        SkillsCfg {
+            paths: Vec::new(),
+            builtin: true,
+        }
+    }
 }
 
 impl SkillsCfg {

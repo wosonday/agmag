@@ -86,6 +86,11 @@ fn ctx_with_skills(f: impl FnOnce(&McpCtx)) {
 }
 
 fn ctx_with_skills_role(role: Option<&str>, f: impl FnOnce(&McpCtx)) {
+    ctx_with_skills_config(role, "", f)
+}
+
+/// `extra` is appended to the `[skills]` table (for example `builtin = false`).
+fn ctx_with_skills_config(role: Option<&str>, extra: &str, f: impl FnOnce(&McpCtx)) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("skills");
     let skill = root.join("tdd");
@@ -98,7 +103,11 @@ fn ctx_with_skills_role(role: Option<&str>, f: impl FnOnce(&McpCtx)) {
     fs::write(skill.join("references/guide.md"), GUIDE_TEXT).unwrap();
     let cfg_path = temp.path().join("providers.toml");
     let root = root.display().to_string().replace('\\', "/");
-    fs::write(&cfg_path, format!("[skills]\npaths = [\"{root}\"]\n")).unwrap();
+    fs::write(
+        &cfg_path,
+        format!("[skills]\npaths = [\"{root}\"]\n{extra}\n"),
+    )
+    .unwrap();
     with_ctx_role_at(cfg_path, None, role, f);
 }
 
@@ -129,7 +138,7 @@ fn initialize_echoes_supported_version_else_latest() {
 
 #[test]
 fn resources_list_is_lightweight() {
-    ctx_with_skills(|ctx| {
+    ctx_with_skills_config(None, "builtin = false", |ctx| {
         let r = request(ctx, "resources/list", json!({}));
         assert_eq!(
             r["result"],
@@ -257,13 +266,51 @@ fn resources_with_broken_config_is_internal_error() {
 }
 
 #[test]
-fn resources_with_no_skills_config_lists_only_index() {
+fn resources_with_builtins_disabled_lists_only_index() {
     let temp = tempfile::tempdir().unwrap();
-    with_ctx_at(temp.path().join("providers.toml"), |ctx| {
+    let cfg_path = temp.path().join("providers.toml");
+    fs::write(&cfg_path, "[skills]\nbuiltin = false\n").unwrap();
+    with_ctx_at(cfg_path, |ctx| {
         let r = request(ctx, "resources/list", json!({}));
         let resources = r["result"]["resources"].as_array().unwrap();
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0]["uri"], "skill://index.json");
+    });
+}
+
+#[test]
+fn resources_list_contains_builtin_skills() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        let uris: Vec<&str> = r["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|resource| resource["uri"].as_str().unwrap())
+            .collect();
+        for name in [
+            "agm-worker-protocol",
+            "agm-reviewer-protocol",
+            "agm-branch-ready-protocol",
+        ] {
+            assert!(
+                uris.contains(&format!("skill://{name}/SKILL.md").as_str()),
+                "{uris:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn restricted_role_can_read_builtin_skill() {
+    ctx_with_skills_role(Some("worker"), |ctx| {
+        let r = request(
+            ctx,
+            "resources/read",
+            json!({"uri": "skill://agm-branch-ready-protocol/SKILL.md"}),
+        );
+        let text = r["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("# AGM branch-ready protocol"), "{r}");
     });
 }
 
@@ -837,7 +884,7 @@ fn audit_and_explore_are_restricted() {
 
 #[test]
 fn restricted_role_still_reads_resources() {
-    ctx_with_skills_role(Some("worker"), |ctx| {
+    ctx_with_skills_config(Some("worker"), "builtin = false", |ctx| {
         let r = request(ctx, "resources/list", json!({}));
         assert_eq!(r["result"]["resources"].as_array().unwrap().len(), 2, "{r}");
         let uri = "skill://tdd/references/guide.md";

@@ -785,7 +785,7 @@ fn skills_sandbox() -> TempDir {
     let paths = root.display().to_string().replace('\\', "/");
     fs::write(
         tmp.path().join("home/providers.toml"),
-        format!("[skills]\npaths = [\"{paths}\"]\n"),
+        format!("[skills]\npaths = [\"{paths}\"]\nbuiltin = false\n"),
     )
     .unwrap();
     tmp
@@ -858,6 +858,39 @@ fn cli_skills_resolve_unknown_fails() {
         stderr.contains("nope") && stderr.contains("nada"),
         "{stderr}"
     );
+}
+
+#[test]
+fn cli_skills_resolve_materializes_builtins() {
+    // No providers.toml: the built-in config serves the embedded `agm-*` skills.
+    let tmp = sandbox(None);
+    let out = agm_env(
+        tmp.path(),
+        &["skills", "resolve", "agm-worker-protocol"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let path = Path::new(stdout.trim());
+    assert!(path.is_file(), "{}", path.display());
+    let root = tmp
+        .path()
+        .join("home/skills")
+        .join(format!("builtin-{}", env!("CARGO_PKG_VERSION")));
+    assert!(path.starts_with(&root), "{}", path.display());
+
+    let v = json(&agm_env(tmp.path(), &["skills", "ls", "--json"], &[]));
+    let worker = v["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "agm-worker-protocol")
+        .expect("built-in skill listed");
+    assert_eq!(worker["builtin"], true);
 }
 
 #[test]

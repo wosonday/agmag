@@ -131,12 +131,13 @@ fn skill_json(skill: &agmag::skills::Skill) -> serde_json::Value {
         "dir": skill.dir.to_string_lossy(),
         "skill_md": skill.skill_md.to_string_lossy(),
         "uri": format!("skill://{}/SKILL.md", skill.name),
+        "builtin": skill.builtin.is_some(),
     })
 }
 
 /// Print the catalog from `providers.toml`, with scan warnings on stderr.
 pub fn skills_ls(cfg: &Config, json_out: bool) -> Result<()> {
-    let cat = agmag::skills::scan(&cfg.skills.paths);
+    let cat = agmag::skills::catalog(&cfg.skills);
     print_skills_warnings(&cat.warnings);
     if json_out {
         let skills: Vec<_> = cat.skills.iter().map(skill_json).collect();
@@ -151,9 +152,14 @@ pub fn skills_ls(cfg: &Config, json_out: bool) -> Result<()> {
     t.load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
         .set_header(["name", "source dir", "description"]);
     for skill in &cat.skills {
+        let source = if skill.builtin.is_some() {
+            "(built-in)".to_string()
+        } else {
+            skill.dir.display().to_string()
+        };
         t.add_row(vec![
             skill.name.clone(),
-            skill.dir.display().to_string(),
+            source,
             agmag::skills::short_description(&skill.description),
         ]);
     }
@@ -164,9 +170,13 @@ pub fn skills_ls(cfg: &Config, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// Print absolute `SKILL.md` paths in input order; unknown names fail before any stdout output.
-pub fn skills_resolve(cfg: &Config, csv: &str, json_out: bool) -> Result<()> {
-    let cat = agmag::skills::scan(&cfg.skills.paths);
+/// Print absolute `SKILL.md` paths in input order; built-ins are materialized under `home` first.
+pub fn skills_resolve(cfg: &Config, home: &Path, csv: &str, json_out: bool) -> Result<()> {
+    let mut cat = agmag::skills::catalog(&cfg.skills);
+    let root = home
+        .join("skills")
+        .join(format!("builtin-{}", env!("CARGO_PKG_VERSION")));
+    agmag::skills::materialize_builtins(&mut cat, &root)?;
     print_skills_warnings(&cat.warnings);
     let resolved = agmag::skills::resolve(&cat, csv)?;
     if json_out {

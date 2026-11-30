@@ -6,15 +6,16 @@ use std::sync::mpsc::{self, Receiver};
 use agmag::config::Config;
 use agmag::git::Git;
 use agmag::hc::{Hc, RunSpec};
-use agmag::store::Store;
+use agmag::store::{Store, TaskRun};
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
-use agmag::workflow::{SubmitReq, cancel, list, resume, submit};
+use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 #[derive(Default)]
 struct WfHc {
     calls: RefCell<Vec<String>>,
+    runs: RefCell<Vec<RunSpec>>,
     terminals: RefCell<Vec<Value>>,
     apps: HashMap<String, String>,
     fail_ls: bool,
@@ -66,6 +67,7 @@ impl Hc for WfHc {
 
     fn run(&self, spec: &RunSpec) -> Result<Value> {
         self.calls.borrow_mut().push(format!("run {spec:?}"));
+        self.runs.borrow_mut().push(spec.clone());
         if self.fail_run {
             bail!("run failed");
         }
@@ -132,7 +134,10 @@ impl Git for WfGit {
         }
         self.head(cwd)
     }
-    fn current_branch(&self, _cwd: &str) -> Result<String> {
+    fn current_branch(&self, cwd: &str) -> Result<String> {
+        if !Path::new(cwd).exists() {
+            bail!("missing worktree");
+        }
         Ok(self.branch.borrow().clone())
     }
     fn worktree_add(&self, repo: &str, path: &str, branch: &str, base: &str) -> Result<()> {
@@ -142,6 +147,7 @@ impl Git for WfGit {
             branch.into(),
             base.into(),
         ));
+        std::fs::create_dir_all(path)?;
         Ok(())
     }
     fn diff_since(&self, _cwd: &str, _base: &str) -> Result<String> {
@@ -466,6 +472,403 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
         assert_eq!(winner.updated_ms, 99);
         assert_eq!(store.task_run("abc")?, Some(winner));
         assert_eq!(action_kinds(&store), ["workflow_submit"]);
+    }
+    Ok(())
+}
+
+fn queued(store: &Store, cfg: &Config, git: &WfGit, root: &Path, id: &str) -> Result<TaskRun> {
+    let mut req = request(root);
+    req.task_id = id.into();
+    req.worktree = Some(root.join("wt").join(id).to_str().unwrap().into());
+    submit(store, cfg, git, &req, "ceo", 1)
+}
+
+fn spawning(store: &Store, mut row: TaskRun, role: &str, name: &str) -> Result<TaskRun> {
+    row.state = "spawning".into();
+    row.spawn_role = Some(role.into());
+    row.spawn_name = Some(name.into());
+    row.spawn_seq = if role == "worker" { 1 } else { 2 };
+    assert!(store.cas_task_run(&row, "queued")?);
+    Ok(row)
+}
+
+fn engine() -> Engine {
+    Engine::new(Box::new(FakeGate::default()))
+}
+
+#[test]
+fn queued_creates_worktree_and_spawns_worker() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let text = "tier: mid\nverify: git --version\n";
+    task_file(root.path(), text);
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(
+        *git.worktree_adds.borrow(),
+        vec![(
+            row.repo_cwd,
+            row.worktree_path.clone(),
+            "feat/abc".into(),
+            row.base_sha
+        )]
+    );
+    let runs = hc.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].name.as_deref(), Some("wf-abc-w1"));
+    assert_eq!(runs[0].cwd.as_deref(), Some(row.worktree_path.as_str()));
+    assert_eq!(runs[0].argv[0], "worker-mid");
+    assert_eq!(runs[0].labels["agm.task"], "abc");
+    assert_eq!(runs[0].labels["agm.role"], "worker");
+    assert!(runs[0].argv[1].contains("abc"));
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal.as_deref(), Some("t1"));
+    assert_eq!(row.spawn_name, None);
+    assert_eq!(row.spawn_role, None);
+    assert_eq!((row.spawn_seq, row.stage_ms, row.updated_ms), (1, 10, 10));
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&row.worktree_path).join(".agents/tasks/abc.md"))?,
+        text
+    );
+    assert!(action_kinds(&store).contains(&"workflow_spawn".into()));
+    Ok(())
+}
+
+#[test]
+fn existing_worktree_on_same_branch_is_reused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::create_dir_all(&row.worktree_path)?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert!(git.worktree_adds.borrow().is_empty());
+    assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+    Ok(())
+}
+
+#[test]
+fn worktree_on_other_branch_needs_attention() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    *git.branch.borrow_mut() = "other".into();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::create_dir_all(&row.worktree_path)?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("queued"));
+    assert!(row.last_error.unwrap().contains("other"));
+    assert!(hc.runs.borrow().is_empty());
+    assert!(git.worktree_adds.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn fan_out_respects_max_workers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 2;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    for id in ["abc", "def", "ghi"] {
+        queued(&store, &cfg, &git, root.path(), id)?;
+    }
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(hc.runs.borrow().len(), 2);
+    assert_eq!(store.task_run("ghi")?.unwrap().state, "spawning");
+    store.finish_terminal("t1", None, 11)?;
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    assert_eq!(hc.runs.borrow().len(), 3);
+    assert_eq!(store.task_run("ghi")?.unwrap().state, "working");
+    Ok(())
+}
+
+#[test]
+fn reviewer_spawn_ignores_worker_slots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 1;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    store.upsert_terminal(&agmag::hc::terminal_row_from(&json!({
+        "address": "busy", "state": "live", "labels": {"agm.role": " WORKER "}
+    })))?;
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "reviewer", "wf-abc-r2")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    let runs = hc.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].name.as_deref(), Some("wf-abc-r2"));
+    assert_eq!(runs[0].argv[0], "reviewer");
+    assert_eq!(runs[0].labels["agm.role"], "reviewer");
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "reviewing");
+    assert_eq!(row.stage_terminal.as_deref(), Some("t1"));
+    Ok(())
+}
+
+#[test]
+fn policy_off_does_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    store.set_setting("policy", "off")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?, Some(row));
+    assert!(hc.calls.borrow().is_empty());
+    assert!(git.worktree_adds.borrow().is_empty());
+    Ok(())
+}
+
+fn crash_adoption(from_store: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 1;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    let terminal = json!({"address": "t7", "name": "wf-abc-w1", "state": "live"});
+    if from_store {
+        let mut row = agmag::hc::terminal_row_from(&terminal);
+        row.role = Some("worker".into());
+        store.upsert_terminal(&row)?;
+    } else {
+        hc.terminals.borrow_mut().push(terminal);
+    }
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert!(hc.runs.borrow().is_empty());
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal.as_deref(), Some("t7"));
+    if !from_store {
+        let terminal = store.terminal("t7")?.unwrap();
+        assert_eq!(terminal.task.as_deref(), Some("abc"));
+        assert_eq!(terminal.role.as_deref(), Some("worker"));
+    }
+    Ok(())
+}
+
+#[test]
+fn crash_after_spawn_adopts_from_store() -> Result<()> {
+    crash_adoption(true)
+}
+
+#[test]
+fn crash_after_spawn_adopts_from_hc_ls() -> Result<()> {
+    crash_adoption(false)
+}
+
+#[test]
+fn hc_ls_error_waits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc {
+        fail_ls: true,
+        ..Default::default()
+    };
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert!(hc.runs.borrow().is_empty());
+    assert_eq!(store.task_run("abc")?.unwrap().state, "spawning");
+    Ok(())
+}
+
+#[test]
+fn new_engine_never_respawns() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    let mut a = engine();
+    a.tick(&store, &cfg, &hc, &git, 10)?;
+    drop(a);
+    let mut b = engine();
+    for now in 11..14 {
+        b.tick(&store, &cfg, &hc, &git, now)?;
+    }
+    assert_eq!(hc.runs.borrow().len(), 1);
+    assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+    Ok(())
+}
+
+#[test]
+fn classify_spawn_error_detects_brief_undelivered() {
+    use agmag::workflow::engine::{SpawnError, classify_spawn_error};
+    let err = anyhow::Error::from(agmag::actions::BriefUndelivered {
+        address: "t5".into(),
+        detail: "x".into(),
+    })
+    .context("wrapped");
+    match classify_spawn_error(&err) {
+        SpawnError::Undelivered { address, detail } => {
+            assert_eq!(address, "t5");
+            assert_eq!(detail, "x");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(classify_spawn_error(&anyhow::anyhow!("other")),
+        SpawnError::Other(msg) if msg.contains("other")));
+}
+
+#[test]
+fn spawn_error_needs_attention_with_spawning_resume() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let mut hc = WfHc {
+        fail_run: true,
+        ..Default::default()
+    };
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert_eq!(row.spawn_name.as_deref(), Some("wf-abc-w1"));
+    assert!(store.inbox(true)?.iter().any(|i| i.source == "workflow"));
+    hc.fail_run = false;
+    resume(&store, "abc", "ceo", 11)?;
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+    assert_eq!(hc.runs.borrow().len(), 2);
+    assert!(
+        hc.runs
+            .borrow()
+            .iter()
+            .all(|r| r.name.as_deref() == Some("wf-abc-w1"))
+    );
+    Ok(())
+}
+
+#[test]
+fn losing_spawning_cas_never_runs_or_logs_a_spawn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    store.conn().execute_batch(
+        "CREATE TRIGGER winning_cancel BEFORE UPDATE ON task_runs
+         WHEN NEW.state = 'spawning'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = OLD.task_id;
+           SELECT RAISE(IGNORE);
+         END;",
+    )?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "cancelled");
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(action_kinds(&store), ["workflow_submit"]);
+    Ok(())
+}
+
+#[test]
+fn per_run_error_does_not_stop_other_runs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let file = task_file(root.path(), "task");
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::remove_file(file)?;
+    queued(&store, &cfg, &git, root.path(), "def")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "queued");
+    assert_eq!(store.task_run("def")?.unwrap().state, "working");
+    assert!(action_kinds(&store).contains(&"workflow_error".into()));
+    assert_eq!(hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn queued_retirement_obeys_app_and_config_guards() -> Result<()> {
+    for (app, enabled, killed) in [
+        (Some("opencode"), true, true),
+        (Some("claude-code"), true, false),
+        (Some("codex"), true, false),
+        (None, true, false),
+        (Some("opencode"), false, false),
+    ] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let mut cfg = Config::builtin();
+        cfg.workflow.retire_workers = enabled;
+        let git = WfGit::default();
+        let hc = WfHc::default();
+        store.upsert_terminal(&agmag::hc::terminal_row_from(&json!({
+            "address": "old", "state": "live", "status": {"app": app}
+        })))?;
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        row.terminal = Some("old".into());
+        assert!(store.cas_task_run(&row, "queued")?);
+        engine().tick(&store, &cfg, &hc, &git, 10)?;
+        assert_eq!(hc.calls.borrow().iter().any(|c| c == "kill old"), killed);
+        assert!(!hc.calls.borrow().iter().any(|c| c.starts_with("interrupt")));
+        assert_eq!(
+            store.terminal("old")?.unwrap().state,
+            if killed { "finished" } else { "live" }
+        );
+        assert!(store.inbox(true)?.iter().all(|i| i.source != "request"));
+    }
+    Ok(())
+}
+
+#[test]
+fn attention_notifies_manager_but_never_sends_to_user() -> Result<()> {
+    for manager in ["ceo", "user"] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        let hc = WfHc {
+            fail_run: true,
+            ..Default::default()
+        };
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        row.manager = Some(manager.into());
+        assert!(store.cas_task_run(&row, "queued")?);
+        engine().tick(&store, &cfg, &hc, &git, 10)?;
+        let count: i64 = store.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_t = ?1",
+            [manager],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, if manager == "user" { 0 } else { 1 });
+        assert_eq!(
+            store
+                .inbox(true)?
+                .iter()
+                .filter(|i| i.source == "workflow")
+                .count(),
+            1
+        );
     }
     Ok(())
 }

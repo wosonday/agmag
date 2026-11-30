@@ -181,3 +181,71 @@ diff --git a/web/.eslintrc.json b/web/.eslintrc.json
 fn lint_bypass_empty_diff_is_clean() {
     assert!(lint_bypass_violations("").is_empty());
 }
+
+#[test]
+fn lint_bypass_flags_eslint_config_rename() {
+    let diff = "\
+diff --git a/.eslintrc.json b/lint.json
+similarity index 100%
+rename from .eslintrc.json
+rename to lint.json
+";
+    let found = lint_bypass_violations(diff);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0], ".eslintrc.json: ESLint config changed");
+}
+
+#[test]
+fn lint_bypass_flags_eslint_config_deletion() {
+    let diff = "\
+diff --git a/eslint.config.js b/eslint.config.js
+deleted file mode 100644
+index 1234567..0000000
+--- a/eslint.config.js
++++ /dev/null
+@@ -1 +0,0 @@
+-export default {};
+";
+    let found = lint_bypass_violations(diff);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0], "eslint.config.js: ESLint config changed");
+}
+
+#[test]
+fn lint_bypass_flags_non_ascii_paths() {
+    let unquoted = "\
+diff --git a/src/é.ts b/src/é.ts
+--- a/src/é.ts
++++ b/src/é.ts
+@@ -0,0 +1 @@
++// eslint-disable-next-line
+";
+    let found = lint_bypass_violations(unquoted);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0], "src/é.ts: // eslint-disable-next-line");
+
+    let quoted = r#"diff --git "a/src/\303\251.ts" "b/src/\303\251.ts"
+--- "a/src/\303\251.ts"
++++ "b/src/\303\251.ts"
+@@ -0,0 +1 @@
++// eslint-disable-next-line
+"#;
+    let found = lint_bypass_violations(quoted);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0], "src/é.ts: // eslint-disable-next-line");
+}
+
+#[test]
+fn lint_bypass_hunk_content_header_lookalike_does_not_hide_bypass() {
+    let diff = "\
+diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,0 +2,2 @@
++++ b/not-js.txt
++// eslint-disable-next-line
+";
+    let found = lint_bypass_violations(diff);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0], "src/a.ts: // eslint-disable-next-line");
+}

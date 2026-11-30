@@ -139,9 +139,14 @@ impl Git for GitCli {
         git(
             cwd,
             &[
+                "-c",
+                "core.quotePath=false",
                 "diff",
-                "--no-ext-diff",
                 "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--no-renames",
                 "--unified=0",
                 base,
                 "HEAD",

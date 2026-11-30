@@ -1,6 +1,6 @@
 # Đặc tả nâng cấp `agm` (`agmag` v0.2.0 → v0.3.0): MCP Server + Durable Workflow Engine
 
-**Ngày:** 2026-11-22 · **Trạng thái:** Phase 1 (`agm mcp` + `agm branch`) đã triển khai thành `agm 0.4.0` ([docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)); Phase 2–3 đang mở
+**Ngày:** 2026-11-22 · **Trạng thái:** Phase 1 (`agm mcp` + `agm branch`) đã triển khai thành `agm 0.4.0` ([docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)); Phase 2 đã triển khai thành `agm 0.6.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase2-workflow-design.md)); Phase 3 đang mở
 
 **Nền tảng nền:** `agmag` v0.2.0 → v0.4.0 (Rust 2024, `rusqlite` SQLite WAL, không async runtime, Windows 11 + Linux/WSL)
 

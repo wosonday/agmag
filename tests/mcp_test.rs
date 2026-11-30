@@ -52,6 +52,18 @@ fn initialize_echoes_supported_version_else_latest() {
 }
 
 #[test]
+fn initialize_reports_release_version() {
+    with_ctx(|ctx| {
+        let r = handle_message(
+            ctx,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .unwrap();
+        assert_eq!(r["result"]["serverInfo"]["version"], "0.6.0");
+    });
+}
+
+#[test]
 fn notification_gets_no_response() {
     with_ctx(|ctx| {
         assert!(

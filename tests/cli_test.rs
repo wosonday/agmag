@@ -57,6 +57,14 @@ fn cli_ls_json() {
 }
 
 #[test]
+fn version_flag_reports_release_version() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["--version"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.6.0");
+}
+
+#[test]
 fn cost_json_unknown_model_null_usd() {
     let tmp = sandbox(Some("mystery-1"));
     let v = json(&agm(

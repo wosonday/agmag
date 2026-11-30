@@ -247,40 +247,80 @@ pub(crate) fn kill_exited_gate_tree(child: &Child) -> Result<KillReport> {
 /// back to the exited-tree cleanup when the shell exited first.
 #[cfg(windows)]
 pub(crate) fn kill_gate_tree(child: &mut Child) -> Option<KillReport> {
-    kill_child_tree(child).or_else(|| {
-        let report = kill_exited_gate_tree(child).ok();
-        let _ = child.wait();
-        report
-    })
+    let report = kill_child_tree(child).or_else(|| kill_exited_gate_tree(child).ok());
+    // A refused tree (it holds Claude Code or Codex) leaves the shell running: never block on it.
+    wait_bounded(child, GATE_REAP_LIMIT);
+    report
+}
+
+/// How long a gate timeout waits to reap its shell after cleanup.
+const GATE_REAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reap `child` if it exits within `limit`; otherwise leave it (an unreaped Unix child stays
+/// a zombie until agm exits, which is preferable to hanging the gate timeout forever).
+fn wait_bounded(child: &mut Child, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Timeout cleanup for a gate shell that may be running or may exit at any moment.
-/// Unix: never reap the shell before cleanup. While it is unreaped its PID, which is
-/// also the gate's private process-group id, cannot be reused, so after the protection
-/// check the whole group is signalled at once with `killpg` (no per-PID reuse window
-/// for group members). Members that left the group are checked individually.
+/// Unix: never reap the shell before cleanup; while it is unreaped its PID (also the gate's
+/// private process-group id) cannot be reused. No group-wide signal is sent: every pass
+/// re-reads the tree plus the group members, refuses the whole cleanup if any of them is
+/// Claude Code or Codex, and only then signals individually identity-checked processes.
+/// The shell goes first so it stops starting new members; later passes catch members that
+/// appeared after the previous snapshot.
 #[cfg(unix)]
 pub(crate) fn kill_gate_tree(child: &mut Child) -> Option<KillReport> {
     let report = kill_unreaped_gate_group(child).ok();
-    let _ = child.wait();
+    wait_bounded(child, GATE_REAP_LIMIT);
     report
 }
 
 #[cfg(unix)]
-fn kill_unreaped_gate_group(child: &Child) -> Result<KillReport> {
-    let system = process_table()?;
-    let mut nodes = read_nodes(&system);
+const GATE_CLEANUP_PASSES: usize = 4;
+
+#[cfg(unix)]
+fn kill_unreaped_gate_group(child: &mut Child) -> Result<KillReport> {
     let pid = child.id();
-    let root = exited_gate_root(child, &system, &mut nodes)?;
-    let start_time = root.start_time;
-    nodes.retain(|node| node.pid != pid);
-    nodes.push(root);
-    // Refuses the whole tree if it contains Claude Code or Codex.
-    let plan = checked_plan(&nodes, pid, Some(start_time))?;
-    // SAFETY: killpg only signals the process group whose id is the unreaped shell PID.
-    let _ = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-    // Anything outside the group (setsid escapees) or still alive is handled per PID.
-    terminate_plan(&system, plan.into_iter().filter(|&node| node != pid))
+    let mut total = KillReport {
+        killed: Vec::new(),
+        survivors: Vec::new(),
+    };
+    let mut shell_stopped = false;
+    for _ in 0..GATE_CLEANUP_PASSES {
+        let system = process_table()?;
+        let mut nodes = read_nodes(&system);
+        let root = exited_gate_root(child, &system, &mut nodes)?;
+        let start_time = root.start_time;
+        nodes.retain(|node| node.pid != pid);
+        nodes.push(root);
+        // Refuses the whole tree if it contains Claude Code or Codex.
+        let plan = checked_plan(&nodes, pid, Some(start_time))?;
+        if !shell_stopped {
+            // The shell is our unreaped child, so its PID cannot have been reused.
+            let _ = child.kill();
+            total.killed.push(pid);
+            shell_stopped = true;
+        }
+        let rest: Vec<u32> = plan.into_iter().filter(|&node| node != pid).collect();
+        if rest.is_empty() {
+            total.survivors.clear();
+            break;
+        }
+        let report = terminate_plan(&system, rest)?;
+        total.killed.extend(report.killed);
+        total.survivors = report.survivors;
+    }
+    Ok(total)
 }
 
 #[cfg(windows)]
@@ -571,6 +611,32 @@ pub(crate) fn kill_owned_codex_app_server(child: &mut Child) -> Option<KillRepor
     child.wait().ok()?;
     report.killed.push(pid);
     Some(report)
+}
+
+#[cfg(test)]
+mod wait_bounded_tests {
+    use super::wait_bounded;
+    use std::process::Command;
+    #[cfg(windows)]
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wait_bounded_gives_up_on_a_running_child() -> std::io::Result<()> {
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()?;
+        #[cfg(unix)]
+        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let started = Instant::now();
+        assert!(!wait_bounded(&mut child, Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        child.kill()?;
+        assert!(wait_bounded(&mut child, Duration::from_secs(5)));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

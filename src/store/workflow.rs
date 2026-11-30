@@ -256,7 +256,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A message to one of `terminals` with id > after_id whose sender is not one of `terminals`, or a successful
+    /// A delivered (`sent`) message to one of `terminals` with id > after_id whose sender is not one of `terminals`, or a successful
     /// `reply` action (actions.kind = 'reply', ok = 1) targeting one of them with ts_ms >= since_ms.
     pub fn answered_since(
         &self,
@@ -277,7 +277,8 @@ impl Store {
             .query_row(
                 &format!(
                     "SELECT 1 FROM messages
-                     WHERE to_t IN ({ph}) AND from_t NOT IN ({ph}) AND id > ?{after_idx} LIMIT 1"
+                     WHERE to_t IN ({ph}) AND from_t NOT IN ({ph}) AND id > ?{after_idx}
+                       AND status = 'sent' LIMIT 1"
                 ),
                 binds.as_slice(),
                 |r| r.get::<_, i64>(0),

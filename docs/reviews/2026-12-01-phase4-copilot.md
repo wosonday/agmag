@@ -1,0 +1,8 @@
+# Phase 4 implementation review — Copilot (2026-12-01)
+
+## Round 1 (7368485)
+
+- **Blocker — Unix gate cleanup `killpg` after the snapshot**: accepted. A group member started after the protection check (e.g. Claude Code or Codex) would be signalled unchecked. Fixed: no group-wide signal. Each of up to 4 passes re-reads the tree plus the shell's process group, refuses the whole cleanup if any member is Claude Code or Codex, and signals only individually identity-checked processes (pidfd on Linux); the unreaped shell goes first so it stops starting new members. Residual: a process that leaves the group with `setsid` after the last pass is not found (already accepted in Phase 2b).
+- **Major — unbounded `child.wait()` after a refused cleanup**: accepted. Gate timeout now reaps with `wait_bounded` (2 s) on both platforms; a refused tree leaves the shell running instead of hanging the gate. Test `wait_bounded_gives_up_on_a_running_child`.
+- **Major — `answered_since` counted undelivered messages**: accepted. Only `status = 'sent'` messages count. Test cases for `failed` and `queued` in `answered_since_rules`.
+- Also: Linux clippy (rust 1.100) found two `nonminimal_bool` lints and two Windows-only test items; fixed. Verified with WSL Ubuntu: Linux clippy clean, lib tests 150/150. Nine integration tests fail on Linux on `main` as well (Windows path assumptions) — tracked separately, not Phase 4.

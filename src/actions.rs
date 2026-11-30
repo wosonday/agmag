@@ -1398,7 +1398,7 @@ pub fn eligible_cleanups(store: &Store) -> Result<Vec<CleanupCandidate>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
-        .filter(|(c, _, _)| (!c.old_live) || (c.old_live && c.new_live))
+        .filter(|(c, _, _)| !c.old_live || c.new_live)
         .map(|(c, _, _)| c)
         .collect())
 }

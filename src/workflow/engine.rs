@@ -343,7 +343,7 @@ fn advance_stage(
             _ => {}
         }
     }
-    if !terminal.as_ref().is_some_and(|t| t.state == "live") {
+    if terminal.as_ref().is_none_or(|t| t.state != "live") {
         return match stage.as_str() {
             "working" => worker_to_gate(store, run, now),
             "reviewing" if run.spawn_seq >= 99 => {

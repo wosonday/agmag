@@ -196,6 +196,19 @@ fn answered_since_rules() -> anyhow::Result<()> {
     assert!(store.answered_since(&["t1".into()], watermark - 1, 0)?);
     assert!(!store.answered_since(&["t1".into()], watermark, 0)?);
 
+    // A message that never reached the terminal (send failed or still queued) is no answer.
+    for status in ["failed", "queued"] {
+        let store = Store::open_in_memory()?;
+        let id = store.add_message(&MessageRow {
+            status: status.into(),
+            ..msg("ceo", "t1")
+        })?;
+        assert!(
+            !store.answered_since(&["t1".into()], id - 1, 0)?,
+            "{status}"
+        );
+    }
+
     // A message from the terminal itself is not an answer.
     let store = Store::open_in_memory()?;
     let own = store.add_message(&msg("t1", "t1"))?;

@@ -185,6 +185,13 @@ fn advance(
 ) -> Result<()> {
     match run.state.as_str() {
         "queued" => {
+            if run.terminal.is_some()
+                && let Some(verdict) = run.brief_extra.clone()
+                && is_queued_review_verdict(store, run, &verdict)?
+                && deliver_worker_feedback(store, hc, run, &verdict, now, true)?
+            {
+                return Ok(());
+            }
             let health = workflow_spawn_health(store, cfg, hc, run, now)?;
             match git.current_branch(&run.worktree_path) {
                 Ok(branch) if branch == run.branch => {}
@@ -427,7 +434,8 @@ fn review_fail(
     if capped {
         return publish_attention(store, hc, run, limit_reason, now);
     }
-    deliver_worker_feedback(store, hc, run, verdict, now)
+    deliver_worker_feedback(store, hc, run, verdict, now, false)?;
+    Ok(())
 }
 
 fn finalize_ready(
@@ -565,7 +573,7 @@ fn apply_gate_outcome(
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;
     } else if let Some(feedback) = feedback {
-        deliver_worker_feedback(store, hc, run, &feedback, now)?;
+        deliver_worker_feedback(store, hc, run, &feedback, now, false)?;
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, None, now)?;
     } else if run.state == "ready" {
@@ -611,24 +619,51 @@ fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
         .then_some(address))
 }
 
+fn is_queued_review_verdict(store: &Store, run: &TaskRun, verdict: &str) -> Result<bool> {
+    if run.last_error.is_none() {
+        return Ok(true);
+    }
+    // Gate failures also fill brief_extra. A resumed reviewer may have
+    // retained an earlier error, so check the message that queued the run.
+    Ok(store.conn().query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM messages WHERE id = ?1 AND kind = 'CHƯA ĐẠT' AND text = ?2
+               AND (from_t = ?3 OR from_t = (SELECT name FROM terminals WHERE address = ?3))
+         )",
+        rusqlite::params![run.msg_seen_id, verdict, run.stage_terminal],
+        |row| row.get(0),
+    )?)
+}
+
+// Returns false only when this queued run may proceed to a replacement worker.
 fn deliver_worker_feedback(
     store: &Store,
     hc: &dyn Hc,
     run: &mut TaskRun,
     feedback: &str,
     now: i64,
-) -> Result<()> {
+    recovering: bool,
+) -> Result<bool> {
     // Serialize feedback delivery with cancellation of the queued run.
     let tx = rusqlite::Transaction::new_unchecked(
         store.conn(),
         rusqlite::TransactionBehavior::Immediate,
     )?;
     if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
-        return Ok(());
+        return Ok(true);
     }
     let Some(address) = live_worker(store, run)? else {
-        return Ok(());
+        return Ok(false);
     };
+    if recovering
+        && !hc.get(address).is_ok_and(|status| {
+            status["address"] == address
+                && status["state"] == "live"
+                && status["status"]["app"] == "opencode"
+        })
+    {
+        return Ok(false);
+    }
     // Keep the queued fallback durable and retain replies that arrive during the send.
     let seen = store.max_message_id()?;
     let message = actions::send(
@@ -641,14 +676,15 @@ fn deliver_worker_feedback(
         feedback,
         now,
     )?;
-    if message.status == "sent" {
+    let sent = message.status == "sent";
+    if sent {
         run.state = "working".into();
         run.brief_extra = None;
         run.msg_seen_id = seen;
         save_stage(store, run, "queued", now)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(sent)
 }
 
 fn begin_worker_spawn(
@@ -891,6 +927,9 @@ fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> 
         return Ok(());
     }
     let skip_reason = match hc.get(address) {
+        Ok(status) if matches!(status["state"].as_str(), Some("finished" | "removed")) => {
+            return Ok(());
+        }
         Ok(status) => match status["status"]["app"].as_str() {
             Some("opencode") => None,
             Some(app) => Some(format!("hc get reported app {app}")),

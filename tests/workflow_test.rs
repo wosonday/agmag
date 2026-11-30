@@ -1854,6 +1854,110 @@ fn review_fail_with_finished_worker_queues_verdict() -> Result<()> {
 }
 
 #[test]
+fn queued_review_feedback_reaches_live_worker_once_after_restart() -> Result<()> {
+    let mut f = queued_review_feedback()?;
+    let before = f.row()?;
+    let seen = f.store.max_message_id()?;
+
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal, before.terminal);
+    assert_eq!(row.spawn_seq, before.spawn_seq);
+    assert_eq!(row.review_rounds, before.review_rounds);
+    assert_eq!(row.brief_extra, None);
+    assert_eq!(row.msg_seen_id, seen);
+
+    f.tick()?;
+    let calls = f.hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send t1 "));
+    let feedback = f.store.messages(1)?.pop().unwrap();
+    assert_eq!(feedback.id, seen + 1);
+    assert_eq!(feedback.kind, "CHƯA ĐẠT");
+    assert_eq!(feedback.text, "fix review issue");
+    assert_eq!(feedback.status, "sent");
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_survives_an_earlier_reviewer_pause() -> Result<()> {
+    let mut f = queued_review_feedback()?;
+    let mut row = f.row()?;
+    // Resuming a paused reviewer leaves its last_error on the run.
+    row.last_error = Some("reviewer asked: confirm the scope".into());
+    assert!(f.store.cas_task_run(&row, "queued")?);
+
+    f.tick()?;
+    assert_eq!(f.row()?.terminal.as_deref(), Some("t1"));
+    assert_eq!(f.row()?.brief_extra, None);
+    let calls = f.hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send t1 "));
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_briefs_replacement_if_worker_is_unavailable() -> Result<()> {
+    for live_status in [None, Some("finished"), Some("claude-code")] {
+        let mut f = queued_review_feedback()?;
+        match live_status {
+            None => f.hc.terminals.borrow_mut()[0]["address"] = json!("missing"),
+            Some("finished") => f.hc.terminals.borrow_mut()[0]["state"] = json!("finished"),
+            Some(app) => f.hc.terminals.borrow_mut()[0]["status"]["app"] = json!(app),
+        }
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "working");
+        assert_ne!(row.terminal.as_deref(), Some("t1"));
+        assert_eq!(row.brief_extra, None);
+        let runs = f.hc.runs.borrow();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[2].name.as_deref(), Some("wf-abc-w3"));
+        assert!(runs[2].argv[1].contains("fix review issue"));
+        assert!(
+            f.hc.calls
+                .borrow()
+                .iter()
+                .all(|call| { !call.starts_with("send t1 ") && call != "kill t1" })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_briefs_replacement_if_send_fails() -> Result<()> {
+    let mut f = queued_review_feedback()?;
+    f.hc.fail_send = true;
+
+    f.tick()?;
+    let calls = f.hc.calls.borrow();
+    assert!(calls[0].starts_with("send t1 "));
+    assert_eq!(calls[1], "kill t1");
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[2].argv[1].contains("fix review issue"));
+    Ok(())
+}
+
+fn queued_review_feedback() -> Result<GateFixture> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    let verdict_id = stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+    let mut row = f.row()?;
+    row.state = "queued".into();
+    row.review_rounds = 1;
+    row.brief_extra = Some("fix review issue".into());
+    row.msg_seen_id = verdict_id;
+    assert!(f.store.cas_task_run(&row, "reviewing")?);
+    f.store.finish_terminal("t2", None, f.now)?;
+    f.hc.terminals.borrow_mut()[1]["state"] = json!("finished");
+    f.hc.calls.borrow_mut().clear();
+    f.engine = engine();
+    Ok(f)
+}
+
+#[test]
 fn review_feedback_is_dropped_when_cancel_wins_after_review_transition() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.pass_gate()?;

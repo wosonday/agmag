@@ -73,6 +73,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
+#[cfg(windows)]
 #[test]
 fn roots_are_normalized_and_worktrees_join_main() {
     let calls = std::cell::Cell::new(0usize);
@@ -103,6 +104,33 @@ fn roots_are_normalized_and_worktrees_join_main() {
     assert_eq!(calls.get(), 3);
     assert_eq!(cache.root_of(r"D:\other\", &resolve), other);
     assert_eq!(calls.get(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_roots_are_normalized_and_worktrees_join_main() {
+    let calls = std::cell::Cell::new(0usize);
+    let resolve = |cwd: &str| {
+        calls.set(calls.get() + 1);
+        matches!(cwd, "/Project/shop.wt/a--b" | "/Project/shop")
+            .then(|| "/Project/shop".to_string())
+    };
+    let mut cache = RootCache::new();
+    assert_eq!(
+        cache.root_of("/Project/shop.wt/a--b", &resolve),
+        "/Project/shop"
+    );
+    assert_eq!(cache.root_of("/Project/shop/", &resolve), "/Project/shop");
+    assert_eq!(cache.root_of("/Project/shop", &resolve), "/Project/shop");
+    assert_eq!(calls.get(), 2);
+
+    // Case is significant and a failed resolution is cached.
+    assert_eq!(cache.root_of("/Project/SHOP", &resolve), "/Project/SHOP");
+    assert_eq!(cache.root_of("/Project/SHOP/", &resolve), "/Project/SHOP");
+    assert_eq!(calls.get(), 3);
+    assert_eq!(norm_cwd("/"), "/");
+    assert_ne!(norm_cwd(r"/Project/a\b"), norm_cwd("/Project/a/b"));
+    assert_eq!(norm_cwd("D:/Project/shop/"), r"D:\Project\shop");
 }
 
 #[test]
@@ -549,7 +577,13 @@ fn load_project_view_joins_snapshot_and_store() -> anyhow::Result<()> {
     let root = tmp.path().to_str().unwrap().to_string();
     let root_norm = norm_cwd(&root);
     fs::write(tmp.path().join("BRANCHES.md"), "### a/b\n- status: wip\n")?;
-    let wt = format!(r"{root}\.wt\a--b");
+    let wt = tmp
+        .path()
+        .join(".wt")
+        .join("a--b")
+        .to_str()
+        .unwrap()
+        .to_owned();
 
     let store = Store::open_in_memory()?;
     let now: i64 = 4_000_000;
@@ -958,7 +992,13 @@ fn load_project_view_stage_falls_back_to_live_termview_cwd() -> anyhow::Result<(
     let root = tmp.path().to_str().unwrap().to_string();
     let root_norm = norm_cwd(&root);
     fs::write(tmp.path().join("BRANCHES.md"), "### a/b\n- status: wip\n")?;
-    let wt = format!(r"{root}\.wt\a--b");
+    let wt = tmp
+        .path()
+        .join(".wt")
+        .join("a--b")
+        .to_str()
+        .unwrap()
+        .to_owned();
 
     let store = Store::open_in_memory()?;
     let now: i64 = 1_000_000;

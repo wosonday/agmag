@@ -31,35 +31,34 @@ fn session(store: &Store, source: Source, path: &str, cwd: &str, started: i64) -
     sid
 }
 
+#[cfg(windows)]
 #[test]
 fn unique_cwd_time_match_links() -> anyhow::Result<()> {
+    assert_unique_cwd_time_match(r"D:\Project\agmag\.wt\t5", "D:/project/agmag/.wt/t5/")
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_unique_cwd_time_match_links() -> anyhow::Result<()> {
+    assert_unique_cwd_time_match("/Project/agmag/.wt/t5", "/Project/agmag/.wt/t5/")
+}
+
+fn assert_unique_cwd_time_match(cwd: &str, session_cwd: &str) -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;
-    term(
-        &store,
-        "t5",
-        "opencode",
-        r"D:\Project\agmag\.wt\t5",
-        1_000_000,
-    );
+    term(&store, "t5", "opencode", cwd, 1_000_000);
     let sid = session(
         &store,
         Source::OpenCode,
         "opencode://a",
-        "D:/project/agmag/.wt/t5/",
+        session_cwd,
         1_030_000,
     );
-    session(
-        &store,
-        Source::Codex,
-        "c.jsonl",
-        r"D:\Project\agmag\.wt\t5",
-        1_030_000,
-    ); // khác app
+    session(&store, Source::Codex, "c.jsonl", cwd, 1_030_000); // khác app
     session(
         &store,
         Source::OpenCode,
         "opencode://old",
-        r"D:\Project\agmag\.wt\t5",
+        cwd,
         1_000_000 - 3_600_000,
     ); // quá cũ
     assert_eq!(link_all(&store)?, 1);

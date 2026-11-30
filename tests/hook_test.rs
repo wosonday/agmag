@@ -38,16 +38,28 @@ fn records_claude_quota() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 fn sets_ctx_window_for_transcript_and_links_terminal() -> anyhow::Result<()> {
+    assert_ctx_window_and_terminal_link(|path| path.replace('\\', "/").to_uppercase())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_sets_ctx_window_for_transcript_and_links_terminal() -> anyhow::Result<()> {
+    assert_ctx_window_and_terminal_link(str::to_owned)
+}
+
+fn assert_ctx_window_and_terminal_link(
+    statusline_path: impl FnOnce(&str) -> String,
+) -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("s-1.jsonl");
     fs::copy("tests/fixtures/claude/mini.jsonl", &path)?;
     let store = Store::open_in_memory()?;
     ingest_file(&store, Source::Claude, &path)?;
-    // Claude có thể gửi đường dẫn với dấu '/' và chữ hoa khác: vẫn phải khớp đúng một phiên.
-    let odd = path.to_string_lossy().replace('\\', "/").to_uppercase();
-    statusline(&store, &input(&odd), Some("t1s"), 5000)?;
+    let reported_path = statusline_path(path.to_str().unwrap());
+    statusline(&store, &input(&reported_path), Some("t1s"), 5000)?;
     let n: i64 = store
         .conn()
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;

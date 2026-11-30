@@ -15,13 +15,25 @@ const BEFORE_MS: i64 = 60_000;
 const AFTER_MS: i64 = 600_000;
 
 pub fn norm_cwd(p: &str) -> String {
-    let s = p.replace('/', "\\");
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let s = s.trim_end_matches('\\');
-    if cfg!(windows) {
-        s.to_lowercase()
+    // Imported session metadata can contain drive-letter paths on Unix too.
+    let drive_path =
+        matches!(p.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    if cfg!(windows) || drive_path {
+        let s = p.replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let s = s.trim_end_matches('\\');
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s.to_owned()
+        }
     } else {
-        s.to_string()
+        let trimmed = p.trim_end_matches('/');
+        if trimmed.is_empty() && p.starts_with('/') {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     }
 }
 

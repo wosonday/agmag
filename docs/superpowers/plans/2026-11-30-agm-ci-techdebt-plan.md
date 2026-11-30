@@ -25,3 +25,15 @@ Source: Phase 2 review A (`docs/reviews/2026-11-30-phase2-A.deepseek-v4.1-flash-
 - On tick, a `queued` run that has a live worker terminal of its own (`run.terminal` live, fresh `hc.get` says `opencode`) and a pending `brief_extra` must first try `deliver_worker_feedback` to that worker (moving it back to `working`), and only spawn a new worker if delivery is impossible (worker gone or send failed).
 - Keep all existing CAS/ordering guarantees (CAS winner sends; losers send nothing).
 - Tests first: simulate the crash (run row `queued`, `brief_extra` set, worker terminal live in fake `Hc`) → tick delivers the feedback once, state `working`, no spawn, no retire; worker not live → current behaviour (spawn next worker with the verdict in its brief).
+
+### Task 3: recovery never spawns beside an unverified old worker (Copilot review)
+
+Source: Copilot review of 483130d (`docs/reviews/2026-11-30-ci-techdebt-copilot.md`, finding 1).
+
+- `src/workflow/engine.rs` recovery paths (around the `queued`-with-live-worker handling and `retire`/spawn decisions): distinguish **confirmed gone** (store says finished, or a fresh `hc.get` succeeds and shows the terminal gone/exited) from **unknown or mismatched** (`hc.get` errors, or reports an app other than `opencode`). Only confirmed-gone allows spawning a replacement in the same worktree. Unknown/mismatched → move the run to `needs_attention` with a clear reason (`old worker <addr> unverified: <why>`), publish it once to the inbox, spawn nothing, kill nothing.
+- Tests first (fake `Hc`): `hc.get` error on the old live worker → no spawn, run `needs_attention`, one inbox item; old terminal now reports `codex` → same; old terminal confirmed finished → spawn proceeds as before.
+
+### Task 4: `agm sys --check` text output
+
+`agm sys --check` currently prints JSON even without `--json`. Per the Phase 2b plan it must print `ok`, `ok (warn: <warnings>)` or `busy: <reasons>` (exit 0 / 0 / 7) and only print the JSON object with `--json`.
+- Tests first: CLI test `agm sys --check --samples 1` stdout starts with `ok` or `busy:` (do not assert which); `--check --json --samples 1` still parses as JSON with `status`.

@@ -153,12 +153,12 @@ fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
     let text = match rx.recv_timeout(remaining) {
         Ok(Ok(text)) => text,
         Ok(Err(err)) => {
-            kill_tree(&mut child);
+            crate::proc::kill_child_tree(&mut child);
             return Err(err.into());
         }
         Err(_) => {
             // Không join luồng đọc: tiến trình con còn giữ stdout có thể chặn mãi.
-            kill_tree(&mut child);
+            crate::proc::kill_child_tree(&mut child);
             bail!(
                 "`{bin} api GET /api/experimental/usage/limits` quá thời hạn sau {}s",
                 FETCH_TIMEOUT.as_secs()
@@ -169,7 +169,7 @@ fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                kill_tree(&mut child);
+                crate::proc::kill_child_tree(&mut child);
                 bail!(
                     "`{bin} api GET /api/experimental/usage/limits` quá thời hạn sau {}s",
                     FETCH_TIMEOUT.as_secs()
@@ -177,7 +177,7 @@ fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(err) => {
-                kill_tree(&mut child);
+                crate::proc::kill_child_tree(&mut child);
                 return Err(err.into());
             }
         }
@@ -187,21 +187,6 @@ fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
         bail!("`{bin} api GET /api/experimental/usage/limits` thoát với {status}");
     }
     Ok(text)
-}
-
-/// Diệt cả cây tiến trình (shim `.cmd`/wrapper có thể giữ con giữ stdout).
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        let pid = child.id().to_string();
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", pid.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 pub type Fetch = Arc<dyn Fn() -> Result<String> + Send + Sync>;

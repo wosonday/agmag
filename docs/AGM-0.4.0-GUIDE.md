@@ -550,6 +550,8 @@ URI `skill://` giải mã percent-encoding (`%XX`, hex hoa/thường) cho tên v
 
 Khi provider của phiên kế nhiệm (`codex` cho Codex, `claude` cho Claude Code) bị budget `block` vượt ngưỡng cứng, xoay vòng phiên đã `manage` **đứng yên chờ** thay vì gửi yêu cầu bàn giao: ở trạng thái `pending` agm không tạo tệp handoff và không `hc.send`; ở `handoff_ready` precheck trả `ProviderBlocked` thì giữ nguyên trạng thái. Mỗi lý do được ghi một lần bằng action `rotation_wait` (không mở thêm hộp thư vì budget đã mở). Dữ liệu quota stale/thiếu không chặn. Không có lời gọi kill/interrupt nào; phiên cũ tiếp tục chạy.
 
+Từ **0.8.1**, `agm workflow submit` kiểm `skills:` và `skill_refs:` trong task file trước khi tạo gì: tên phải có trong `agm skills ls`; mục kết thúc bằng `SKILL.md` phải là tệp tồn tại (tuyệt đối hoặc tương đối với repo); `skill://<tên>/…` phải trỏ tới kỹ năng trong danh mục; giá trị bắt đầu bằng `none` bỏ qua cả trường; ID nền tảng khác (ví dụ `superpowers:tdd`) không bị kiểm. Lỗi có dạng `unknown skills: …` hoặc `skill_refs not found: …`.
+
 ### 11.9. Dừng tiến trình an toàn: pidfd trên Linux và tiến trình `codex app-server` tự mở
 
 Trên Linux, `terminate_plan` mở **pidfd trước** rồi mới so danh tính (start time, tên, cmd, exe) và gửi `SIGKILL` qua pidfd. Nhờ vậy PID bị tái sử dụng giữa lúc kiểm và lúc gửi không bao giờ bị dừng nhầm: `pidfd_open` trả `ESRCH` nghĩa là tiến trình đã chết (bỏ qua); mọi lỗi khác là **không gửi tín hiệu** (fail-closed). `pidfd_send_signal` trả `ESRCH` nghĩa là tiến trình vừa thoát. Windows giữ đường handle-based; Unix khác giữ `process.kill()`. Việc từ chối Claude Code/Codex trong cây tiến trình không đổi.

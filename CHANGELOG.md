@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-01
+
+### Thêm mới
+
+- `agm workflow submit` (CLI và MCP `agm_workflow_submit`) kiểm tra `skills:` và `skill_refs:` trong task file: tên kỹ năng phải có trong `agm skills ls`, đường dẫn `SKILL.md` phải tồn tại (tuyệt đối hoặc tương đối với repo), URI `skill://<tên>/…` phải trỏ tới kỹ năng có trong danh mục. Giá trị bắt đầu bằng `none` được bỏ qua; ID của nền tảng khác (ví dụ `superpowers:tdd`) không bị kiểm. Sai thì từ chối trước khi tạo worktree hay ghi DB.
+
 ## [0.8.0] - 2026-12-01
 
 ### Thêm mới

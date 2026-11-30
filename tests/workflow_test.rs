@@ -362,6 +362,123 @@ fn action_kinds(store: &Store) -> Vec<String> {
         .unwrap()
 }
 
+/// A skills root holding one disk skill `tdd`, and a config that serves it.
+fn skills_cfg(root: &Path) -> Config {
+    std::fs::create_dir_all(root.join("tdd")).unwrap();
+    std::fs::write(
+        root.join("tdd/SKILL.md"),
+        "---
+name: tdd
+description: Use when testing first
+---
+",
+    )
+    .unwrap();
+    let mut cfg = Config::builtin();
+    cfg.skills.paths = vec![root.to_str().unwrap().into()];
+    cfg
+}
+
+#[test]
+fn submit_accepts_known_skills_and_existing_refs() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let skills = tempfile::tempdir()?;
+    let cfg = skills_cfg(skills.path());
+    let tdd = skills.path().join("tdd/SKILL.md");
+    task_file(
+        repo.path(),
+        &format!(
+            "skills: tdd, agm-worker-protocol
+skill_refs: {}, skill://agm-worker-protocol/SKILL.md, superpowers:tdd
+",
+            tdd.display()
+        ),
+    );
+    let store = Store::open_in_memory()?;
+    let row = submit(
+        &store,
+        &cfg,
+        &WfGit::default(),
+        &request(repo.path()),
+        &USER,
+        "ceo",
+        1,
+    )?;
+    assert_eq!(row.state, "queued");
+    Ok(())
+}
+
+#[test]
+fn submit_accepts_none_selected() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    task_file(
+        repo.path(),
+        "skills: none
+skill_refs: none selected; retain the final verification protocol
+",
+    );
+    let store = Store::open_in_memory()?;
+    submit(
+        &store,
+        &Config::builtin(),
+        &WfGit::default(),
+        &request(repo.path()),
+        &USER,
+        "ceo",
+        1,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn submit_refuses_unknown_skill_or_missing_ref() -> Result<()> {
+    let skills = tempfile::tempdir()?;
+    let cfg = skills_cfg(skills.path());
+    let missing = skills.path().join("gone/SKILL.md");
+    for (text, needle) in [
+        (
+            "skills: tdd, no-such-skill
+"
+            .to_string(),
+            "unknown skills: no-such-skill",
+        ),
+        (
+            format!(
+                "skill_refs: {}
+",
+                missing.display()
+            ),
+            "skill_refs not found",
+        ),
+        (
+            "skill_refs: skill://no-such-skill/SKILL.md
+"
+            .to_string(),
+            "skill_refs not found",
+        ),
+    ] {
+        let repo = tempfile::tempdir()?;
+        task_file(repo.path(), &text);
+        let store = Store::open_in_memory()?;
+        let err = submit(
+            &store,
+            &cfg,
+            &WfGit::default(),
+            &request(repo.path()),
+            &USER,
+            "ceo",
+            1,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(needle), "{err:#}");
+        assert!(
+            store.task_run("abc")?.is_none(),
+            "nothing recorded on refusal"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn submit_reads_task_file_and_defaults() -> Result<()> {
     let repo = tempfile::tempdir()?;

@@ -43,9 +43,15 @@ pub struct TaskMeta {
     pub tier: Option<String>,
     pub gate: Option<String>,
     pub verify: Option<String>,
+    /// Comma-separated skill names chosen by the manager (`skills:`).
+    pub skills: Option<String>,
+    /// Comma-separated resolved references (`skill_refs:`): `SKILL.md` paths, `skill://` URIs or
+    /// platform IDs.
+    pub skill_refs: Option<String>,
 }
 
-/// First column-zero `tier:`/`gate:`/`verify:` line wins; an empty value means None.
+/// First column-zero `tier:`/`gate:`/`verify:`/`skills:`/`skill_refs:` line wins; an empty value
+/// means None.
 pub fn parse_task_file(text: &str) -> TaskMeta {
     let mut out = TaskMeta::default();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -55,6 +61,8 @@ pub fn parse_task_file(text: &str) -> TaskMeta {
             ("tier:", &mut out.tier),
             ("gate:", &mut out.gate),
             ("verify:", &mut out.verify),
+            ("skills:", &mut out.skills),
+            ("skill_refs:", &mut out.skill_refs),
         ] {
             if slot.is_none()
                 && let Some(value) = line.strip_prefix(key)

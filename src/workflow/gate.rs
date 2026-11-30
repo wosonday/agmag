@@ -76,15 +76,14 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
         while !proc::gate_shell_exited(&mut child).context("poll gate shell")? {
             let wait = remaining();
             if wait.is_zero() {
-                // The shell may exit between the poll above and this cleanup; then
-                // kill_child_tree would skip it, so clean the exited tree instead.
-                let report = if proc::gate_shell_exited(&mut child).unwrap_or(false) {
+                // kill_child_tree returns None when the shell has already exited (it may
+                // exit at any moment before its try_wait). In that case always clean the
+                // exited tree as well, so there is no window between two checks.
+                let report = proc::kill_child_tree(&mut child).or_else(|| {
                     let report = proc::kill_exited_gate_tree(&child).ok();
                     let _ = child.wait();
                     report
-                } else {
-                    proc::kill_child_tree(&mut child)
-                };
+                });
                 return Ok(cleanup_failure(
                     format!(
                         "gate timed out after {} s: {segment}",

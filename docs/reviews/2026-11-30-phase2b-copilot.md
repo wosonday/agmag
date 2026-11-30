@@ -12,3 +12,12 @@ VERDICT: FAIL
 VERDICT: FAIL
 
 Triage: valid (narrow race between the exit poll and the timeout cleanup). Fixed in the next commit: the timeout branch re-checks shell exit and uses kill_exited_gate_tree when it already exited. No deterministic test: the window cannot be forced reliably.
+
+## Round 3 (4d76692)
+- **Blocker** — `src/proc.rs:240-267, 291-294`: Process identity is checked before termination, but Unix termination uses `process.kill()` by PID, leaving a race between the check and signal. **Failure scenario:** the checked process exits and its PID is reused by Claude Code or Codex before the signal; the replacement process can be killed. **Fix:** bind verification and termination to an OS process handle that cannot be reused (such as a pidfd where supported), and fail closed where that cannot be guaranteed.
+- **Major** — `src/workflow/gate.rs:81-86`; `src/proc.rs:338-343`: The timeout branch rechecks whether the shell exited, then calls `kill_child_tree`; that helper can reap an exited shell and return without cleaning descendants. **Failure scenario:** the shell exits after the recheck but before the helper’s `try_wait`, leaving its descendants running after the gate times out. **Fix:** make the exit check and descendant cleanup race-safe, preserving the shell identity until exited-tree cleanup completes.
+VERDICT: FAIL
+
+Triage:
+- Blocker (Unix PID reuse between identity check and signal): **accepted residual risk, Unix only**. On Windows (the supported platform here) `proc::terminate` opens a process handle, re-verifies the start time through that handle and terminates through the same handle, so there is no reuse window. On Unix `sysinfo` signals by PID; closing that window needs pidfd (a new dependency or nightly std API), which Phase 2b's no-new-dependency rule excludes. The window is microseconds and additionally requires the PID to be reused by a Claude Code/Codex process. Do not re-report; track as follow-up "pidfd-based termination on Linux".
+- Major (exit between recheck and kill_child_tree): **valid, fixed** — the timeout branch now always falls back to `kill_exited_gate_tree` when `kill_child_tree` returns None, so there is no window between two checks.

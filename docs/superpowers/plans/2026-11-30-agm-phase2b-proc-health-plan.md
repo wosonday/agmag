@@ -61,3 +61,11 @@
 
 - Bump `Cargo.toml` version to 0.6.1 (+ `Cargo.lock`), CHANGELOG entry in Vietnamese (keep CRLF), document `[policy].spawn_max_ram_pct/spawn_warn_cpu_pct/spawn_cpu_samples/spawn_cpu_interval_ms/spawn_min_free_disk_gb`, `agm sys --check [--samples N]` (exit 7 = busy; CPU is advisory), `agm spawn --ignore-health` in README.md and README_vi.md and `docs/AGM-0.4.0-GUIDE.md` where config/CLI are listed.
 - Gates green; no new tests required for this task.
+
+## Task 6: gate output collection respects the deadline (review finding B3)
+
+Source: Phase 2 review B (`docs/reviews/2026-11-30-phase2-B.hungerg-free.md`, finding 3), still open after the Phase 2 merge.
+
+- In `src/workflow/gate.rs` `ShellGate::run`: after the shell exits (or after the timeout tree-kill), joining the stdout/stderr reader threads must not block past the gate deadline. Use channels / `recv_timeout` (or join with a bounded wait) for the readers; if a descendant still holds the pipes open when the deadline passes, kill the gate tree with `crate::proc::kill_child_tree`-style cleanup (by the recorded pid/start time), report `gate output still held open after exit` in the failure text, and return without waiting further. Readers that finish late must not panic or write after return.
+- Do not change the tree-kill semantics from Task 2 or the safety guard (never kill Claude Code/Codex).
+- Tests first: a gate command whose shell exits 0 immediately while a background descendant keeps stdout open for 30 s (Windows: `cmd /C "start /B ping -n 30 127.0.0.1 & exit 0"` style; Unix: `sh -c "sleep 30 & exit 0"`) with a 2 s gate timeout → `run` returns within 5 s with a failure that mentions the held output, and the descendant is gone afterwards.

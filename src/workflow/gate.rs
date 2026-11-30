@@ -76,12 +76,15 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
         while !proc::gate_shell_exited(&mut child).context("poll gate shell")? {
             let wait = remaining();
             if wait.is_zero() {
+                // The shell may exit at any moment; kill_gate_tree keeps its identity
+                // (Windows handle / unreaped Unix PID) until the whole tree is cleaned.
+                let report = proc::kill_gate_tree(&mut child);
                 return Ok(cleanup_failure(
                     format!(
                         "gate timed out after {} s: {segment}",
                         job.timeout.as_secs()
                     ),
-                    proc::kill_child_tree(&mut child),
+                    report,
                 ));
             }
             thread::sleep(wait.min(Duration::from_millis(200)));

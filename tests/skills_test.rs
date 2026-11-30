@@ -303,6 +303,69 @@ fn parse_uri_rejects_traversal_and_odd_chars() {
     }
 }
 
+#[test]
+fn parse_uri_decodes_percent_escapes() {
+    assert_eq!(
+        skills::parse_uri("skill://tdd/references/my%20notes.md").unwrap(),
+        SkillUri::File {
+            name: "tdd".into(),
+            rel: vec!["references".into(), "my notes.md".into()],
+        }
+    );
+    assert_eq!(
+        skills::parse_uri("skill://%74dd/SKILL.md").unwrap(),
+        SkillUri::File {
+            name: "tdd".into(),
+            rel: vec!["SKILL.md".into()],
+        }
+    );
+    assert_eq!(
+        skills::parse_uri("skill://tdd/references/50%25.md").unwrap(),
+        SkillUri::File {
+            name: "tdd".into(),
+            rel: vec!["references".into(), "50%.md".into()],
+        }
+    );
+    for uri in [
+        "skill://tdd/references/%4a.md",
+        "skill://tdd/references/%4A.md",
+    ] {
+        assert_eq!(
+            skills::parse_uri(uri).unwrap(),
+            SkillUri::File {
+                name: "tdd".into(),
+                rel: vec!["references".into(), "J.md".into()],
+            },
+            "{uri}"
+        );
+    }
+}
+
+#[test]
+fn parse_uri_rejects_bad_escapes() {
+    for uri in [
+        "skill://tdd/references/%",
+        "skill://tdd/references/%4",
+        "skill://tdd/references/%zz",
+        "skill://tdd/references/%2e%2e",
+        "skill://tdd/references/%2E",
+        "skill://tdd/references/a%2Fb",
+        "skill://tdd/references/a%5Cb",
+        "skill://tdd/references/a%3Ab",
+        "skill://tdd/references/a%00b",
+        "skill://tdd/references/a%0Ab",
+        "skill://tdd/references/a%FFb",
+        "skill://tdd/references/a%3Fb",
+        "skill://tdd/references/a%23b",
+    ] {
+        let result = skills::parse_uri(uri);
+        assert!(
+            matches!(result, Err(ResourceError::Invalid(_))),
+            "{uri:?}: {result:?}"
+        );
+    }
+}
+
 fn skill_with_references(root: &Path) -> (Catalog, PathBuf) {
     let dir = write_skill(root, "skill-directory", "name: tdd", "Body\r\n");
     let references = dir.join("references");
@@ -350,6 +413,18 @@ fn read_skill_md_and_reference() {
             (uri, mime, text)
         );
     }
+}
+
+#[test]
+fn read_decoded_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, references) = skill_with_references(root.path());
+    std::fs::write(references.join("my notes.md"), "# My notes\n").unwrap();
+    let uri = "skill://tdd/references/my%20notes.md";
+    let content = skills::read_resource(&cat, uri).unwrap();
+    assert_eq!(content.uri, uri);
+    assert_eq!(content.mime_type, "text/markdown");
+    assert_eq!(content.text, "# My notes\n");
 }
 
 #[test]

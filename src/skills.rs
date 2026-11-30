@@ -264,25 +264,59 @@ pub fn parse_uri(uri: &str) -> Result<SkillUri, ResourceError> {
         return Ok(SkillUri::Index);
     }
     let invalid = || ResourceError::Invalid(format!("invalid skill URI: {uri:?}"));
-    let (name, path) = uri
+    let (raw_name, path) = uri
         .strip_prefix("skill://")
         .and_then(|rest| rest.split_once('/'))
         .ok_or_else(invalid)?;
-    if !valid_skill_name(name) || path.contains(['%', '\\', ':', '?', '#', '\0']) {
+    let name = decode_segment(raw_name).ok_or_else(invalid)?;
+    if !valid_skill_name(&name) {
         return Err(invalid());
     }
-    let rel: Vec<_> = path.split('/').collect();
-    if !matches!(rel.as_slice(), ["SKILL.md"] | ["references", _, ..])
-        || rel
-            .iter()
-            .any(|segment| matches!(*segment, "" | "." | ".."))
+    let rel: Vec<_> = path
+        .split('/')
+        .map(decode_segment)
+        .collect::<Option<_>>()
+        .ok_or_else(invalid)?;
+    let parts: Vec<&str> = rel.iter().map(String::as_str).collect();
+    if !matches!(parts.as_slice(), ["SKILL.md"] | ["references", _, ..]) {
+        return Err(invalid());
+    }
+    Ok(SkillUri::File { name, rel })
+}
+
+/// Decodes one URI component, rejecting anything that could escape a skill directory once decoded.
+fn decode_segment(raw: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while !rest.is_empty() {
+        if rest[0] == b'%' {
+            let hex = rest.get(1..3)?;
+            bytes.push(hex_val(hex[0])? << 4 | hex_val(hex[1])?);
+            rest = &rest[3..];
+        } else {
+            let end = rest.iter().position(|&b| b == b'%').unwrap_or(rest.len());
+            bytes.extend_from_slice(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if matches!(text.as_str(), "" | "." | "..")
+        || text
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '?' | '#' | '\0') || c < ' ')
     {
-        return Err(invalid());
+        return None;
     }
-    Ok(SkillUri::File {
-        name: name.to_owned(),
-        rel: rel.into_iter().map(str::to_owned).collect(),
-    })
+    Some(text)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Returns catalog metadata or reads a UTF-8 file contained in the selected skill.

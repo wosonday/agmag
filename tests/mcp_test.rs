@@ -185,6 +185,21 @@ fn resources_read_returns_file_text() {
 }
 
 #[test]
+fn resources_read_decoded_reference() {
+    ctx_with_skills(|ctx| {
+        let temp = ctx.cfg_path.parent().unwrap();
+        fs::write(temp.join("skills/tdd/references/my notes.md"), GUIDE_TEXT).unwrap();
+        let uri = "skill://tdd/references/my%20notes.md";
+        let r = request(ctx, "resources/read", json!({"uri": uri}));
+        assert_eq!(
+            r["result"],
+            json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_TEXT}]}),
+            "{r}"
+        );
+    });
+}
+
+#[test]
 fn resources_read_traversal_is_invalid_params() {
     ctx_with_skills(|ctx| {
         let r = request(

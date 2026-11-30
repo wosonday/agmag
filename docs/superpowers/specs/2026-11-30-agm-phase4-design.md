@@ -9,7 +9,7 @@ Implementation plan: `docs/superpowers/plans/2026-11-30-agm-phase4-plan.md`.
 Conventions (state machine, CAS writes, fakes, line endings) are the ones of the Phase 2 and Phase 3 designs; this
 document only describes what changes.
 
-## Open questions for the user (defaults are already chosen; the plan implements the defaults)
+## Open questions for the user (answered 2026-11-30: all defaults accepted; the plan implements them)
 
 1. **Re-run the gate after the docs stage.** Default: on (`[workflow].regate_after_docs = true`), but only when the
    docs stage moved HEAD with changes outside `.agents/`. A post-docs gate failure goes to `needs_attention` (no tier
@@ -35,6 +35,9 @@ document only describes what changes.
    case-insensitive, so `đạt` now finds `ĐẠT`); shorter patterns keep the 0.7.0 `LIKE` path.
 9. **Pruned items** (see "Scope"): `resources/subscribe` + `listChanged` notifications and provider inference from a
    template's `command:`. Say if either should come back.
+7. **Owned `codex app-server` cleanup (decided 2026-11-30: yes).** `codex_quota::fetch_usage` may terminate the
+   `codex app-server --stdio` child it spawned itself — exact cmd, parent = agm, matching start time, stopped through
+   the `Child` handle. Every other Codex/Claude process stays protected on every path (plan Task 13).
 
 ## Scope
 

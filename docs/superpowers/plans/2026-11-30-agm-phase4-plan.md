@@ -22,7 +22,7 @@ chosen defaults — implement the defaults.
 ## Global constraints (apply to every task)
 
 - Synchronous crate (no tokio), no new dependency; `Cargo.toml` dependency tables unchanged (only `version` changes,
-  in Task 13). Must build with `cargo test --offline`.
+  in Task 14). Must build with `cargo test --offline`.
 - After every task, all three must pass:
   ```
   cargo fmt --check
@@ -74,9 +74,10 @@ chosen defaults — implement the defaults.
 | 10 | MCP prompts | cheap model |
 | 11 | Provider block for managed Claude/Codex successors | Codex |
 | 12 | Linux pidfd-based termination | Codex |
-| 13 | Release 0.8.0 | cheap model |
+| 13 | Owned `codex app-server` cleanup | Codex |
+| 14 | Release 0.8.0 | cheap model |
 
-Tasks 7, 8, 9–10, 11 and 12 only depend on Task 1 (schema numbering) and can be done in any order after it; Tasks 2–6
+Tasks 7, 8, 9–10, 11, 12 and 13 only depend on Task 1 (schema numbering) and can be done in any order after it; Tasks 2–6
 are sequential.
 
 ---
@@ -473,7 +474,37 @@ manual `Default`), `src/mcp.rs` (`with_skill_catalog` uses `catalog`), `src/ops.
 - **Done:** on Linux every per-PID termination signals through a pidfd opened before the identity check; the accepted
   residual risk in `docs/reviews/2026-11-30-phase2b-copilot.md` is closed for Linux.
 
-### Task 13: Release 0.8.0
+### Task 13: Owned `codex app-server` cleanup (user decision 2026-11-30)
+
+Why: `src/codex_quota.rs` `fetch_usage` spawns `codex app-server --stdio` and calls `proc::kill_child_tree`, which
+refuses every Codex process, so a hung app-server is only "reaped" by a detached thread and may live on. The user
+allowed agm to kill **its own** app-server child, with exact identity only. Interactive Codex sessions (TUI, `codex
+exec`, the Codex desktop app, anything agm did not spawn in this call) must never be killed or interrupted.
+
+**Files:** `src/proc.rs`, `src/codex_quota.rs`, `tests/proc_test.rs` (or unit tests in `src/proc.rs`).
+
+- [ ] **Tests first (pure planning, no real Codex):** a new `plan_kill_owned_app_server(nodes, root, root_start,
+  owner_pid)` (or an extra parameter to the internal planner) — (a) root named `codex`/`codex.exe` whose cmd args are
+  exactly `app-server --stdio`, parent == `owner_pid`, start time matches → plan contains root and its non-protected
+  descendants; (b) same root but parent != `owner_pid` → refused; (c) root cmd `codex` (no `app-server`) or `codex exec
+  …` → refused; (d) start time differs → refused; (e) a descendant that is itself a protected agent (e.g. a `codex` TUI
+  or `claude` under the root) → whole plan refused; (f) `plan_kill` (the general planner) still refuses the exact same
+  app-server root — the exemption exists only in the owned path.
+- [ ] **Implement:** `pub(crate) fn kill_owned_codex_app_server(child: &mut Child) -> Option<KillReport>`: only when
+  `child.try_wait()` is `Ok(None)`; snapshot; identity = `child.id()`, parent == `std::process::id()`, start time read
+  from the live process, exact cmd match as above; descendants planned and killed child-before-parent through the
+  existing checked path; the root itself is stopped with `child.kill()` (handle-based on Windows, so no PID reuse) and
+  reaped with `child.wait()`. Any identity mismatch → return `None`, kill nothing (fail closed, keep the old reaper
+  thread). Never used from MCP tools or for any process agm did not spawn in the same call.
+- [ ] **Wire:** `fetch_usage` uses `kill_owned_codex_app_server` instead of `kill_child_tree`; keep the Unix reaper
+  thread only as the fallback when it returns `None`. Existing fake-bin tests (`AGM_CODEX_BIN`, hang test with
+  `FETCH_TIMEOUT`) stay green; add one test where the fake app-server ignores stdin EOF and check it is gone after
+  `fetch_usage` returns (skip with a note if the fake bin cannot be named `codex` on this platform — then cover the
+  identity rules by the pure tests only).
+- **Done:** a hung owned app-server is terminated within the fetch deadline; every other Codex/Claude process is still
+  refused by every kill path.
+
+### Task 14: Release 0.8.0
 
 **Files:** `Cargo.toml` (`version = "0.8.0"`), `Cargo.lock` (the `agmag` package entry), `tests/cli_test.rs`
 (`agm 0.8.0`), `tests/mcp_test.rs` (`serverInfo.version` `0.8.0`), `CHANGELOG.md` (CRLF), `README.md`, `README_vi.md`,
@@ -491,7 +522,8 @@ manual `Default`), `src/mcp.rs` (`with_skill_catalog` uses `catalog`), `src/ops.
   Unicode case-insensitive; shorter patterns as before); `skill://` percent-decoding; built-in skills
   `agm-worker-protocol`, `agm-reviewer-protocol`, `agm-branch-ready-protocol` (`[skills].builtin`, default on;
   `agm skills resolve` writes them under `AGM_HOME/skills/builtin-0.8.0`); MCP prompts; managed Claude/Codex rotation
-  waits while the provider `block` budget is exceeded (never kills or interrupts); Linux pidfd termination.
+  waits while the provider `block` budget is exceeded (never kills or interrupts); Linux pidfd termination; quota
+  fetch terminates its own hung `codex app-server` child (exact identity only).
 - [ ] **README.md / README_vi.md:** in the configuration section add the four `[workflow]` keys and `[skills] builtin`
   with one-line comments (same style as the existing block); in the commands section add `--gate-shell` and
   `--branch-entry`; in the MCP section mention prompts and the built-in skills; add the FTS note to `agm log`. Keep each

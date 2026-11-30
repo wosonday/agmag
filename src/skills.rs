@@ -316,10 +316,23 @@ pub fn catalog(cfg: &crate::config::SkillsCfg) -> Catalog {
 
 /// Writes each built-in to `<root>/<name>/SKILL.md` (only when missing or different) and points it there.
 pub fn materialize_builtins(cat: &mut Catalog, root: &Path) -> anyhow::Result<()> {
+    materialize_builtins_where(cat, root, |_| true)
+}
+
+/// Like [`materialize_builtins`], but only for built-ins whose name passes `wanted`, so resolving a
+/// disk skill never writes (or fails on) `AGM_HOME`.
+pub fn materialize_builtins_where(
+    cat: &mut Catalog,
+    root: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> anyhow::Result<()> {
     for skill in cat.skills.iter_mut() {
         let Some(text) = skill.builtin else {
             continue;
         };
+        if !wanted(&skill.name) {
+            continue;
+        }
         let dir = root.join(&skill.name);
         let target = dir.join("SKILL.md");
         if fs::read_to_string(&target).ok().as_deref() != Some(text) {

@@ -9,5 +9,6 @@
 
 ## Round 2 (af4daac) — OpenCode `rev` agent (Copilot monthly quota exhausted)
 
-- p4A workflow (deepseek-v4.1-flash-free): PASS. Minor 1 (`auto_resume` validated case-insensitively but compared exactly at runtime): fixed, test `auto_resume_answered_by_message_normalised`. Minor 2 (`gate_shell = "cmd"` accepted on Unix): fixed, rejected by `WorkflowCfg::validate` off Windows.
+- p4A workflow (free OpenCode Zen model): PASS. Minor 1 (`auto_resume` validated case-insensitively but compared exactly at runtime): fixed, test `auto_resume_answered_by_message_normalised`. Minor 2 (`gate_shell = "cmd"` accepted on Unix): fixed, rejected by `WorkflowCfg::validate` off Windows.
 - p4B process safety (deepseek-v4.1-flash): PASS. Minor 1 (exec into `claude`/`codex` between the identity refresh and `pidfd_send_signal`): accepted residual — the refresh is already adjacent to the signal and no portable atomic "kill only if still this image" exists. Minor 2 (quota fetchers do not print survivors when pidfd is unavailable): accepted as follow-up; fail-closed behaviour is correct.
+- p4C skills/MCP/FTS (deepseek-v4.1-flash): PASS. Minors fixed: worker protocol now says the sender is identified by `HC_TERMINAL_ID` (not the cwd) and names Rust lint bypasses (`#[allow]`, `#[ignore]`, `clippy.toml`, `[lints]`); branch-ready protocol says `branches_file` must be absolute; `agm skills resolve` materializes only the requested built-ins (`materialize_builtins_where`, test `materialize_only_requested_builtins`).

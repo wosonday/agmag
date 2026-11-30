@@ -665,6 +665,21 @@ fn read_builtin_resource() {
 }
 
 #[test]
+fn materialize_only_requested_builtins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builtin-0.8.0");
+    let mut cat = skills::catalog(&SkillsCfg {
+        paths: vec![],
+        builtin: true,
+    });
+    skills::materialize_builtins_where(&mut cat, &root, |_| false).unwrap();
+    assert!(!root.exists(), "no built-in requested, nothing written");
+    skills::materialize_builtins_where(&mut cat, &root, |n| n == "agm-worker-protocol").unwrap();
+    assert!(root.join("agm-worker-protocol/SKILL.md").is_file());
+    assert!(!root.join("agm-reviewer-protocol").exists());
+}
+
+#[test]
 fn materialize_writes_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builtin-0.8.0");

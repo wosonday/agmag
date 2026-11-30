@@ -17,11 +17,14 @@ another worktree or the main checkout.
 - Make the smallest complete change the task asks for, with its tests.
 - Commit on the branch in your brief.
 - Run the gate command from your brief before reporting.
-- Do not bypass lint or tests: no `eslint-disable`, `@ts-ignore`, `@ts-nocheck`, and do not edit ESLint config.
+- Do not bypass lint or tests in any toolchain: no `eslint-disable`, `@ts-ignore`, `@ts-nocheck`, `#[allow(...)]`
+  added to silence a warning, `#[ignore]` on a failing test; do not edit linter config (ESLint config, `clippy.toml`,
+  `[lints]` in `Cargo.toml`).
 
 ## Report
 
-Send the report from inside the worktree so agm can identify you:
+Send the report from your own worker session: agm identifies the sender only by `HC_TERMINAL_ID`, which herdr sets
+in that session (from a plain shell without it the message is recorded as `user`):
 
 ```sh
 agm send <to> --type "BÁO CÁO" --task <ID> "<summary>"

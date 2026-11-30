@@ -22,7 +22,7 @@ agm branch set <repo>/<slug> status=ready head=<sha> \
   review=<file>@<sha> --worktree <worktree> --file <BRANCHES.md>
 ```
 
-Over MCP use `agm_branch_update` with `branches_file`, `entry`, `fields`, and `worktree`.
+Over MCP use `agm_branch_update` with `branches_file` (an absolute path), `entry`, `fields`, and `worktree`.
 
 ## Worker terminals
 

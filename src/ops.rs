@@ -170,13 +170,14 @@ pub fn skills_ls(cfg: &Config, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// Print absolute `SKILL.md` paths in input order; built-ins are materialized under `home` first.
+/// Print absolute `SKILL.md` paths in input order; requested built-ins are materialized under `home` first.
 pub fn skills_resolve(cfg: &Config, home: &Path, csv: &str, json_out: bool) -> Result<()> {
     let mut cat = agmag::skills::catalog(&cfg.skills);
     let root = home
         .join("skills")
         .join(format!("builtin-{}", env!("CARGO_PKG_VERSION")));
-    agmag::skills::materialize_builtins(&mut cat, &root)?;
+    let requested: Vec<&str> = csv.split(',').map(str::trim).collect();
+    agmag::skills::materialize_builtins_where(&mut cat, &root, |name| requested.contains(&name))?;
     print_skills_warnings(&cat.warnings);
     let resolved = agmag::skills::resolve(&cat, csv)?;
     if json_out {

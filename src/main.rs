@@ -22,6 +22,16 @@ mod ops;
 mod tui;
 mod tui_cmd;
 
+#[derive(Serialize)]
+struct SysCheckJson<'a> {
+    status: &'static str,
+    busy: &'a [String],
+    warnings: &'a [String],
+    ram_pct: Option<f64>,
+    cpu_avg_pct: Option<f64>,
+    cpu_samples: usize,
+}
+
 #[derive(Parser)]
 #[command(
     name = "agm",
@@ -269,7 +279,14 @@ enum Cmd {
     /// Serve agm tools to MCP clients over stdio (JSON-RPC)
     Mcp,
     /// RAM / CPU / disk of this machine and how much each agent's process tree uses (live, not stored)
-    Sys,
+    Sys {
+        /// Check machine health before spawning: exit 0 ok (warnings included), 7 busy
+        #[arg(long)]
+        check: bool,
+        /// Override spawn_cpu_samples for this check (e.g. 1 for a quick check)
+        #[arg(long)]
+        samples: Option<u32>,
+    },
     /// Run the monitoring UI in a herdr pane
     Tui {
         /// Refresh interval in seconds
@@ -497,8 +514,53 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // No database needed: `agm sys` still works when ~/.agmag is missing or locked.
-    if let Cmd::Sys = cli.cmd {
+    if let Cmd::Sys { check, samples } = cli.cmd {
         let json = cli.json || !std::io::stdout().is_terminal();
+        if check {
+            let cfg_path = agm_home().join("providers.toml");
+            let mut policy = match Config::load(&cfg_path) {
+                Ok(cfg) => cfg.policy,
+                Err(e) => {
+                    eprintln!("agm: error: {e:#}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Some(n) = samples {
+                policy.spawn_cpu_samples = n;
+            }
+            let snapshot = agmag::sysmon::sample_health_snapshot(&policy);
+            let health = &snapshot.health;
+            let payload = SysCheckJson {
+                status: if health.is_busy() { "busy" } else { "ok" },
+                busy: &health.busy,
+                warnings: &health.warnings,
+                ram_pct: snapshot.ram_pct,
+                cpu_avg_pct: snapshot.cpu_avg_pct,
+                cpu_samples: snapshot.cpu_samples,
+            };
+            let human = || {
+                if health.is_busy() {
+                    println!("busy: {}", health.busy.join(", "));
+                } else if health.warnings.is_empty() {
+                    println!("ok");
+                } else {
+                    println!("ok (warn: {})", health.warnings.join(", "));
+                }
+            };
+            return match emit(json, &payload, human) {
+                Ok(()) => {
+                    if health.is_busy() {
+                        ExitCode::from(7)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!("agm: error: {e:#}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         return match agmag::sysmon::read_once() {
             Some(stats) => match emit(json, &stats, || print_sys(&stats)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -579,7 +641,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Hook {
             cmd: HookCmd::Statusline,
         }
-        | Cmd::Sys => unreachable!("xử lý trong main"),
+        | Cmd::Sys { .. } => unreachable!("xử lý trong main"),
         Cmd::Hook {
             cmd: HookCmd::Install,
         } => ops::hook_install(&std::env::current_exe()?),

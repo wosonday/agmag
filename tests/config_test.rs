@@ -472,3 +472,68 @@ fn workflow_invalid_values_rejected() {
 fn builtin_config_has_default_workflow() {
     assert_eq!(Config::builtin().workflow, WorkflowCfg::default());
 }
+
+#[test]
+fn spawn_health_policy_defaults() {
+    let p = Config::builtin().policy;
+    assert_eq!(p.spawn_max_ram_pct, Some(95.0));
+    assert_eq!(p.spawn_warn_cpu_pct, Some(95.0));
+    assert_eq!(p.spawn_cpu_samples, 5);
+    assert_eq!(p.spawn_cpu_interval_ms, 1000);
+    assert_eq!(p.spawn_min_free_disk_gb, None);
+}
+
+#[test]
+fn spawn_health_policy_round_trip() {
+    let cfg: Config = toml::from_str(
+        r#"
+[policy]
+spawn_max_ram_pct = 90.5
+spawn_warn_cpu_pct = 85.0
+spawn_cpu_samples = 3
+spawn_cpu_interval_ms = 1500
+spawn_min_free_disk_gb = 12.5
+"#,
+    )
+    .unwrap();
+    let p = cfg.policy;
+    assert_eq!(p.spawn_max_ram_pct, Some(90.5));
+    assert_eq!(p.spawn_warn_cpu_pct, Some(85.0));
+    assert_eq!(p.spawn_cpu_samples, 3);
+    assert_eq!(p.spawn_cpu_interval_ms, 1500);
+    assert_eq!(p.spawn_min_free_disk_gb, Some(12.5));
+}
+
+#[test]
+fn old_policy_without_spawn_health_keys_keeps_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    let p = Config::load(&path).unwrap().policy;
+    assert_eq!(p.spawn_max_ram_pct, Some(95.0));
+    assert_eq!(p.spawn_warn_cpu_pct, Some(95.0));
+    assert_eq!(p.spawn_cpu_samples, 5);
+    assert_eq!(p.spawn_cpu_interval_ms, 1000);
+    assert_eq!(p.spawn_min_free_disk_gb, None);
+}
+
+#[test]
+fn invalid_spawn_health_thresholds_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for entry in [
+        "spawn_max_ram_pct = 0",
+        "spawn_max_ram_pct = 101",
+        "spawn_max_ram_pct = nan",
+        "spawn_warn_cpu_pct = -1",
+        "spawn_warn_cpu_pct = inf",
+        "spawn_min_free_disk_gb = -1",
+        "spawn_min_free_disk_gb = nan",
+    ] {
+        std::fs::write(&path, format!("[policy]\n{entry}\n")).unwrap();
+        let err = Config::load(&path).expect_err(entry);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Invalid [policy]"), "{entry}: {msg}");
+        assert!(msg.contains("spawn_"), "{entry}: {msg}");
+    }
+}

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use agmag::history::{LogQuery, like_pattern, search};
+use agmag::history::{LogQuery, fts_phrase, like_pattern, search};
 use agmag::store::{Store, TaskRun};
 use rusqlite::{TransactionBehavior, params};
 
@@ -40,6 +40,155 @@ fn run(store: &Store, task_id: &str, last_error: &str, updated_ms: i64) {
 #[test]
 fn like_pattern_escapes_wildcards() {
     assert_eq!(like_pattern("50%_a\\b"), "%50\\%\\_a\\\\b%");
+}
+
+#[test]
+fn fts_phrase_quotes() {
+    assert_eq!(fts_phrase("abc"), "\"abc\"");
+    assert_eq!(fts_phrase("say \"hi\""), "\"say \"\"hi\"\"\"");
+}
+
+#[test]
+fn grep_three_chars_is_unicode_case_insensitive() {
+    let store = Store::open_in_memory().unwrap();
+    message(&store, 100, "CHƯA ĐẠT", None, "Gate FAILED");
+
+    for grep in ["đạt", "failed"] {
+        let hits = search(
+            &store,
+            &LogQuery {
+                grep: Some(grep.into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1, "grep={grep}: {hits:?}");
+        assert_eq!(hits[0].source, "message");
+    }
+}
+
+#[test]
+fn grep_matches_literal_wildcards_and_quotes() {
+    let store = Store::open_in_memory().unwrap();
+    action(&store, 100, "spawn", "w1", "50%_done \"quoted\"");
+
+    for grep in ["%_d", "\"quoted\""] {
+        let hits = search(
+            &store,
+            &LogQuery {
+                grep: Some(grep.into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1, "grep={grep}: {hits:?}");
+    }
+    let hits = search(
+        &store,
+        &LogQuery {
+            grep: Some("x%y".into()),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn short_grep_uses_like() {
+    let store = Store::open_in_memory().unwrap();
+    action(&store, 100, "spawn", "w1", "AB");
+
+    let hits = search(
+        &store,
+        &LogQuery {
+            grep: Some("ab".into()),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+}
+
+fn lcg(seed: &mut u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *seed
+}
+
+fn rand_word(seed: &mut u64, alphabet: &[char]) -> String {
+    let n = 5 + (lcg(seed) % 8) as usize;
+    (0..n)
+        .map(|_| alphabet[(lcg(seed) % alphabet.len() as u64) as usize])
+        .collect()
+}
+
+#[test]
+fn fts_matches_like_for_ascii() {
+    let store = Store::open_in_memory().unwrap();
+    let alphabet: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        .chars()
+        .collect();
+    let mut seed = 42u64;
+    // (ts, kind, target, text) per row; actions even ts, messages odd.
+    let mut rows: Vec<(i64, String, String, String)> = Vec::new();
+    let mut corpus = String::new();
+    for i in 0..200 {
+        let kind = "spawn".to_string();
+        let target = rand_word(&mut seed, &alphabet);
+        let detail = format!(
+            "{} {}",
+            rand_word(&mut seed, &alphabet),
+            rand_word(&mut seed, &alphabet)
+        );
+        action(&store, i * 2, &kind, &target, &detail);
+        corpus.push_str(&format!(" {target} {detail} "));
+        rows.push((i * 2, kind, target, detail));
+
+        let kind = "BÁO CÁO".to_string();
+        let target = "user".to_string();
+        let text = format!(
+            "{} {}",
+            rand_word(&mut seed, &alphabet),
+            rand_word(&mut seed, &alphabet)
+        );
+        message(&store, i * 2 + 1, &kind, None, &text);
+        corpus.push_str(&format!(" {text} "));
+        rows.push((i * 2 + 1, kind, target, text));
+    }
+    let corpus: Vec<char> = corpus.chars().collect();
+    for _ in 0..20 {
+        let len = 3 + (lcg(&mut seed) % 4) as usize;
+        let start = (lcg(&mut seed) % (corpus.len() - len) as u64) as usize;
+        let needle: String = corpus[start..start + len].iter().collect();
+        let lower = needle.to_ascii_lowercase();
+
+        let expected: std::collections::BTreeSet<i64> = rows
+            .iter()
+            .filter(|(_, kind, target, text)| {
+                kind.to_ascii_lowercase().contains(&lower)
+                    || target.to_ascii_lowercase().contains(&lower)
+                    || text.to_ascii_lowercase().contains(&lower)
+            })
+            .map(|(ts, ..)| *ts)
+            .collect();
+        let hits = search(
+            &store,
+            &LogQuery {
+                grep: Some(needle.clone()),
+                limit: 500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let got: std::collections::BTreeSet<i64> = hits.iter().map(|h| h.ts_ms).collect();
+        assert_eq!(got, expected, "needle={needle:?}");
+    }
 }
 
 #[test]

@@ -28,6 +28,7 @@ fn opening_migrated_db_does_not_wait_for_write_lock() -> anyhow::Result<()> {
     daemon.execute_batch("ROLLBACK;")?;
     Ok(())
 }
+use agmag::history::{LogQuery, search};
 use agmag::store::{BudgetRow, MessageRow, Store, TerminalRow};
 
 #[test]
@@ -401,6 +402,53 @@ fn migrates_v6_to_v7_and_keeps_task_runs() -> anyhow::Result<()> {
     assert_eq!(got.gate_shell, None);
     assert_eq!(got.review_ref, None);
     assert_eq!(got.branch_entry, None);
+    Ok(())
+}
+
+#[test]
+fn migrates_v7_to_v8_indexes_existing_rows() -> anyhow::Result<()> {
+    use rusqlite::params;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    let store = Store::open(&path)?;
+    store.conn().execute(
+        "INSERT INTO actions (ts_ms, actor, kind, target, detail, ok)
+         VALUES (1, 't1', 'spawn', 'w1', 'legacy needle', 1)",
+        params![],
+    )?;
+    store.conn().execute(
+        "INSERT INTO messages (ts_ms, from_t, to_t, kind, task, text, status, detail)
+         VALUES (2, 'w1', 'user', 'BÁO CÁO', NULL, 'legacy needle', 'inbox', NULL)",
+        params![],
+    )?;
+    store.conn().execute_batch(
+        "DROP TRIGGER actions_fts_ai;
+         DROP TRIGGER actions_fts_ad;
+         DROP TRIGGER actions_fts_au;
+         DROP TRIGGER messages_fts_ai;
+         DROP TRIGGER messages_fts_ad;
+         DROP TRIGGER messages_fts_au;
+         DROP TABLE actions_fts;
+         DROP TABLE messages_fts;
+         PRAGMA user_version = 7;",
+    )?;
+    drop(store);
+
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
+    let hits = search(
+        &store,
+        &LogQuery {
+            grep: Some("needle".into()),
+            limit: 50,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(hits.len(), 2, "{hits:?}");
     Ok(())
 }
 

@@ -36,6 +36,11 @@ pub fn like_pattern(s: &str) -> String {
     format!("%{escaped}%")
 }
 
+/// FTS5 phrase for a literal substring: wrap in double quotes, double every inner quote.
+pub fn fts_phrase(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
 fn where_clause(parts: &[String]) -> String {
     if parts.is_empty() {
         String::new()
@@ -75,6 +80,13 @@ pub fn search(store: &Store, q: &LogQuery) -> Result<Vec<LogHit>> {
         binds.push(Value::Text(like_pattern(g)));
         i
     });
+    // Trigram FTS only knows 3+ characters; shorter patterns keep the LIKE filters.
+    let fts_idx = q.grep.as_ref().filter(|g| g.chars().count() >= 3).map(|g| {
+        let i = next;
+        next += 1;
+        binds.push(Value::Text(fts_phrase(g)));
+        i
+    });
     let task_idx = q.task.as_ref().map(|t| {
         let i = next;
         next += 1;
@@ -95,8 +107,20 @@ pub fn search(store: &Store, q: &LogQuery) -> Result<Vec<LogHit>> {
     let mut messages = Vec::new();
     let mut workflow = vec!["last_error IS NOT NULL".to_string()];
     if let Some(i) = grep_idx {
-        actions.push(like_part(i, "detail", "target", "kind"));
-        messages.push(like_part(i, "text", "to_t", "kind"));
+        match fts_idx {
+            Some(f) => {
+                actions.push(format!(
+                    "id IN (SELECT rowid FROM actions_fts WHERE actions_fts MATCH ?{f})"
+                ));
+                messages.push(format!(
+                    "id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{f})"
+                ));
+            }
+            None => {
+                actions.push(like_part(i, "detail", "target", "kind"));
+                messages.push(like_part(i, "text", "to_t", "kind"));
+            }
+        }
         workflow.push(like_part(i, "last_error", "task_id", "state"));
     }
     if let Some(i) = task_idx {

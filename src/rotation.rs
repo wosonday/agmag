@@ -15,7 +15,7 @@ use crate::correlate;
 use crate::git::{self, Git};
 use crate::hc::{Hc, RunSpec, terminal_row_from};
 use crate::launch::{LaunchSpec, build_successor_argv};
-use crate::policy::{POLICY_ACTOR, enabled, session_context_pct};
+use crate::policy::{POLICY_ACTOR, enabled, session_context_pct, successor_blocked};
 use crate::store::{Store, TerminalRow};
 
 pub const HANDOFF_MARKER: &str = "<!-- agm:handoff-done -->";
@@ -152,6 +152,18 @@ fn set_state(store: &Store, id: i64, state: &str, detail: Option<&str>, now: i64
         "UPDATE rotations SET state = ?2, detail = COALESCE(?3, detail), updated_ms = ?4 WHERE id = ?1",
         params![id, state, detail, now],
     )?;
+    Ok(())
+}
+
+fn rotation_wait(store: &Store, r: &Rotation, reason: &str, now: i64) -> Result<()> {
+    let changed = store.conn().execute(
+        "UPDATE rotations SET detail = ?2, updated_ms = ?3
+         WHERE id = ?1 AND COALESCE(detail, '') <> ?2",
+        params![r.id, reason, now],
+    )?;
+    if changed == 1 {
+        store.log_action(POLICY_ACTOR, "rotation_wait", &r.old, reason, false, now)?;
+    }
     Ok(())
 }
 
@@ -548,6 +560,9 @@ fn advance_interactive(
             let Some(fresh) = fresh_idle_status(hc, &t) else {
                 return Ok(());
             };
+            if let Some(reason) = successor_blocked(store, cfg, app, now)? {
+                return rotation_wait(store, r, &reason, now);
+            }
             let Some(cwd) = r
                 .cwd
                 .clone()
@@ -706,13 +721,18 @@ fn advance_interactive(
             }
             let new_name = match actions::spawn_successor_precheck(
                 store,
+                cfg,
                 r.task.as_deref(),
                 t.name.as_deref(),
                 &t.address,
                 r.id,
                 &spec,
+                now,
             ) {
                 Ok(n) => n,
+                Err(e) if e.is::<actions::ProviderBlocked>() => {
+                    return rotation_wait(store, r, &e.to_string(), now);
+                }
                 Err(e) => {
                     return needs_attention(
                         store,

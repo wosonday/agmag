@@ -90,10 +90,21 @@ pub struct ModelCfg {
 }
 
 /// Skill catalog roots served over MCP (`[skills]`).
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillsCfg {
     pub paths: Vec<String>,
+    /// Serve the embedded `agm-*` protocol skills (default on).
+    pub builtin: bool,
+}
+
+impl Default for SkillsCfg {
+    fn default() -> Self {
+        SkillsCfg {
+            paths: Vec::new(),
+            builtin: true,
+        }
+    }
 }
 
 impl SkillsCfg {
@@ -319,6 +330,10 @@ pub struct WorkflowCfg {
     pub stage_timeout_min: u64,
     pub gate_timeout_min: u64,
     pub worktree_root: String,
+    pub gate_shell: String,
+    pub regate_after_docs: bool,
+    pub update_branches: bool,
+    pub auto_resume: String,
 }
 
 impl Default for WorkflowCfg {
@@ -337,6 +352,10 @@ impl Default for WorkflowCfg {
             stage_timeout_min: 120,
             gate_timeout_min: 30,
             worktree_root: String::new(),
+            gate_shell: String::new(),
+            regate_after_docs: true,
+            update_branches: false,
+            auto_resume: "off".into(),
         }
     }
 }
@@ -368,6 +387,27 @@ impl WorkflowCfg {
         }
         if !self.worktree_root.is_empty() && !Path::new(&self.worktree_root).is_absolute() {
             anyhow::bail!("worktree_root must be an absolute path or empty");
+        }
+        match crate::workflow::GateShell::parse(&self.gate_shell) {
+            None => anyhow::bail!(
+                "gate_shell = {:?} must be empty or one of cmd, pwsh, powershell, sh, bash",
+                self.gate_shell
+            ),
+            #[cfg(not(windows))]
+            Some(crate::workflow::GateShell::Cmd) => {
+                anyhow::bail!("gate_shell = \"cmd\" is only available on Windows")
+            }
+            _ => {}
+        }
+        let auto_resume = self.auto_resume.trim();
+        if !["off", "answered"]
+            .iter()
+            .any(|mode| auto_resume.eq_ignore_ascii_case(mode))
+        {
+            anyhow::bail!(
+                "auto_resume = {:?} must be \"off\" or \"answered\"",
+                self.auto_resume
+            );
         }
         Ok(())
     }

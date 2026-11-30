@@ -1,9 +1,11 @@
 use agmag::config::{Config, Policy};
 use agmag::dashboard::{Section, parse_view, render_sys_report, render_view, snapshot};
 use agmag::store::Store;
+#[cfg(windows)]
+use agmag::sysmon::volume_id;
 use agmag::sysmon::{
     AgentLoad, CpuStats, DiskStats, MemStats, ProcInfo, SysStats, agent_of, attribute, average,
-    health_verdict, human_bytes, merge_disks, pct, volume_id,
+    health_verdict, human_bytes, merge_disks, pct,
 };
 
 const GB: u64 = 1024 * 1024 * 1024;

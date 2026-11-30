@@ -5,11 +5,28 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde_json::{Value, json};
 
 /// Maximum size of a skill file during scanning or a resource read.
 const MAX_SKILL_BYTES: u64 = 1024 * 1024;
 const INDEX_URI: &str = "skill://index.json";
+
+/// Embedded protocol skills: (directory name, `SKILL.md` text). A disk skill with the same name is shadowed.
+pub const BUILTIN_SKILLS: [(&str, &str); 3] = [
+    (
+        "agm-worker-protocol",
+        include_str!("../assets/skills/agm-worker-protocol/SKILL.md"),
+    ),
+    (
+        "agm-reviewer-protocol",
+        include_str!("../assets/skills/agm-reviewer-protocol/SKILL.md"),
+    ),
+    (
+        "agm-branch-ready-protocol",
+        include_str!("../assets/skills/agm-branch-ready-protocol/SKILL.md"),
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skill {
@@ -17,6 +34,8 @@ pub struct Skill {
     pub description: String,
     pub dir: PathBuf,
     pub skill_md: PathBuf,
+    /// Embedded `SKILL.md` text of a built-in skill; `None` when the skill lives on disk.
+    pub builtin: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -237,6 +256,7 @@ pub fn scan(paths: &[String]) -> Catalog {
                 description: fm.description.unwrap_or_default(),
                 dir: dir.clone(),
                 skill_md,
+                builtin: None,
             };
             match winners.get(&name) {
                 Some(first) => {
@@ -258,31 +278,132 @@ pub fn scan(paths: &[String]) -> Catalog {
     cat
 }
 
+/// The embedded `agm-*` skills, with empty `dir`/`skill_md` until `materialize_builtins` runs.
+pub fn builtin_skills() -> Vec<Skill> {
+    BUILTIN_SKILLS
+        .iter()
+        .map(|(name, text)| Skill {
+            name: (*name).to_string(),
+            description: parse_front_matter(text).description.unwrap_or_default(),
+            dir: PathBuf::new(),
+            skill_md: PathBuf::new(),
+            builtin: Some(text),
+        })
+        .collect()
+}
+
+/// Scans the configured roots and, when enabled, adds the embedded `agm-*` skills (shadowing disk copies).
+pub fn catalog(cfg: &crate::config::SkillsCfg) -> Catalog {
+    let mut cat = scan(&cfg.paths);
+    if !cfg.builtin {
+        return cat;
+    }
+    for skill in builtin_skills() {
+        if let Some(index) = cat.skills.iter().position(|s| s.name == skill.name) {
+            let disk = cat.skills.remove(index);
+            cat.warnings.push(format!(
+                "{} in {} is shadowed by built-in",
+                disk.name,
+                disk.dir.display()
+            ));
+            cat.shadowed.push(disk);
+        }
+        cat.skills.push(skill);
+    }
+    cat.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    cat
+}
+
+/// Writes each built-in to `<root>/<name>/SKILL.md` (only when missing or different) and points it there.
+pub fn materialize_builtins(cat: &mut Catalog, root: &Path) -> anyhow::Result<()> {
+    materialize_builtins_where(cat, root, |_| true)
+}
+
+/// Like [`materialize_builtins`], but only for built-ins whose name passes `wanted`, so resolving a
+/// disk skill never writes (or fails on) `AGM_HOME`.
+pub fn materialize_builtins_where(
+    cat: &mut Catalog,
+    root: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> anyhow::Result<()> {
+    for skill in cat.skills.iter_mut() {
+        let Some(text) = skill.builtin else {
+            continue;
+        };
+        if !wanted(&skill.name) {
+            continue;
+        }
+        let dir = root.join(&skill.name);
+        let target = dir.join("SKILL.md");
+        if fs::read_to_string(&target).ok().as_deref() != Some(text) {
+            fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+            fs::write(&target, text).with_context(|| format!("write {}", target.display()))?;
+        }
+        skill.dir = dir;
+        skill.skill_md = target;
+    }
+    Ok(())
+}
+
 /// Validates URI syntax without consulting the catalog or filesystem.
 pub fn parse_uri(uri: &str) -> Result<SkillUri, ResourceError> {
     if uri == INDEX_URI {
         return Ok(SkillUri::Index);
     }
     let invalid = || ResourceError::Invalid(format!("invalid skill URI: {uri:?}"));
-    let (name, path) = uri
+    let (raw_name, path) = uri
         .strip_prefix("skill://")
         .and_then(|rest| rest.split_once('/'))
         .ok_or_else(invalid)?;
-    if !valid_skill_name(name) || path.contains(['%', '\\', ':', '?', '#', '\0']) {
+    let name = decode_segment(raw_name).ok_or_else(invalid)?;
+    if !valid_skill_name(&name) {
         return Err(invalid());
     }
-    let rel: Vec<_> = path.split('/').collect();
-    if !matches!(rel.as_slice(), ["SKILL.md"] | ["references", _, ..])
-        || rel
-            .iter()
-            .any(|segment| matches!(*segment, "" | "." | ".."))
+    let rel: Vec<_> = path
+        .split('/')
+        .map(decode_segment)
+        .collect::<Option<_>>()
+        .ok_or_else(invalid)?;
+    let parts: Vec<&str> = rel.iter().map(String::as_str).collect();
+    if !matches!(parts.as_slice(), ["SKILL.md"] | ["references", _, ..]) {
+        return Err(invalid());
+    }
+    Ok(SkillUri::File { name, rel })
+}
+
+/// Decodes one URI component, rejecting anything that could escape a skill directory once decoded.
+fn decode_segment(raw: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while !rest.is_empty() {
+        if rest[0] == b'%' {
+            let hex = rest.get(1..3)?;
+            bytes.push(hex_val(hex[0])? << 4 | hex_val(hex[1])?);
+            rest = &rest[3..];
+        } else {
+            let end = rest.iter().position(|&b| b == b'%').unwrap_or(rest.len());
+            bytes.extend_from_slice(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if matches!(text.as_str(), "" | "." | "..")
+        || text
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '?' | '#' | '\0') || c < ' ')
     {
-        return Err(invalid());
+        return None;
     }
-    Ok(SkillUri::File {
-        name: name.to_owned(),
-        rel: rel.into_iter().map(str::to_owned).collect(),
-    })
+    Some(text)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Returns catalog metadata or reads a UTF-8 file contained in the selected skill.
@@ -299,6 +420,18 @@ pub fn read_resource(cat: &Catalog, uri: &str) -> Result<ResourceContent, Resour
         .iter()
         .find(|skill| skill.name == name)
         .ok_or_else(|| ResourceError::NotFound(format!("unknown skill: {name}")))?;
+    if let Some(text) = skill.builtin {
+        if rel.as_slice() != ["SKILL.md"] {
+            return Err(ResourceError::NotFound(format!(
+                "built-in skill {name} has no references"
+            )));
+        }
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "text/markdown".into(),
+            text: text.to_owned(),
+        });
+    }
     let resource_io = |error: io::Error| {
         let message = format!("{uri}: {error}");
         match error.kind() {
@@ -390,6 +523,7 @@ pub fn index_json(cat: &Catalog) -> Value {
                 "name": skill.name,
                 "description": skill.description.split_whitespace().collect::<Vec<_>>().join(" "),
                 "dir": skill.dir.to_string_lossy(),
+                "builtin": skill.builtin.is_some(),
             })
         })
         .collect();

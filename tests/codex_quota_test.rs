@@ -7,6 +7,71 @@ use std::time::{Duration, Instant};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn fetch_usage_reaps_its_owned_app_server_that_ignores_eof() -> anyhow::Result<()> {
+    use std::{fs, process::Command};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("fake.rs");
+    let bin = dir
+        .path()
+        .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    // A native fixture keeps the exact process name and argv visible on Windows and Unix.
+    fs::write(
+        &source,
+        r##"
+use std::{env, fs, io::{self, BufRead}, process, thread, time::Duration};
+fn main() -> io::Result<()> {
+    fs::write(env::current_exe()?.with_extension("pid"), process::id().to_string())?;
+    let mut input = io::stdin().lock().lines();
+    for id in [1, 2] {
+        input.next().unwrap()?;
+        println!(r#"{{"id":{id},"result":{{}}}}"#);
+    }
+    assert!(input.next().is_none());
+    thread::sleep(Duration::from_secs(5));
+    Ok(())
+}
+"##,
+    )?;
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compile = Command::new(rustc)
+        .arg(&source)
+        .arg("-o")
+        .arg(&bin)
+        .output()?;
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let old = std::env::var_os("AGM_CODEX_BIN");
+    // SAFETY: serialized by ENV_LOCK; test process only.
+    unsafe { std::env::set_var("AGM_CODEX_BIN", &bin) };
+    let result = fetch_usage();
+    match old {
+        Some(v) => unsafe { std::env::set_var("AGM_CODEX_BIN", v) },
+        None => unsafe { std::env::remove_var("AGM_CODEX_BIN") },
+    }
+
+    assert_eq!(result?, "{}");
+    let pid = Pid::from_u32(fs::read_to_string(bin.with_extension("pid"))?.parse()?);
+    let mut system = System::new()?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    assert!(
+        system.process(pid).is_none(),
+        "owned fake app-server {pid} was still present after fetch_usage returned"
+    );
+    Ok(())
+}
+
 /// Phản hồi `result` đúng dạng schema `GetAccountRateLimitsResponse` của codex-cli 0.170.0
 /// (`rateLimits` = single-bucket view; `primary`/`secondary` = `RateLimitWindow`).
 const RATE_LIMITS: &str = r#"{
@@ -85,7 +150,7 @@ fn bad_input_records_nothing() -> anyhow::Result<()> {
 }
 
 #[test]
-fn fetch_usage_hanging_binary_times_out_and_kills_tree() -> anyhow::Result<()> {
+fn fetch_usage_hanging_binary_times_out() -> anyhow::Result<()> {
     let _guard = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir()?;
     #[cfg(windows)]
@@ -94,13 +159,13 @@ fn fetch_usage_hanging_binary_times_out_and_kills_tree() -> anyhow::Result<()> {
         // Treo giữ stdout mở, bỏ qua mọi đối số.
         (
             p,
-            "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 999\"\r\n",
+            "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 12\"\r\n",
         )
     };
     #[cfg(not(windows))]
     let (bin, content) = {
         let p = dir.path().join("fake-codex");
-        (p, "#!/bin/sh\nsleep 999\n")
+        (p, "#!/bin/sh\nsleep 12\n")
     };
     std::fs::write(&bin, content)?;
     #[cfg(not(windows))]

@@ -12,7 +12,7 @@ use agmag::git::Git;
 use agmag::hc::{Hc, HcFailure, RunSpec};
 use agmag::store::{MessageRow, Store, TaskRun};
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
-use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit, submit_with_hc};
+use agmag::workflow::{Engine, GateShell, SubmitReq, cancel, list, resume, submit, submit_with_hc};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -138,6 +138,8 @@ struct WfGit {
     diff: RefCell<String>,
     head: RefCell<String>,
     head_on_clean_check: RefCell<Option<String>>,
+    outside: RefCell<Result<Vec<String>, String>>,
+    files_at_head: RefCell<HashMap<String, String>>,
     branch: RefCell<String>,
     worktree_adds: RefCell<Vec<(String, String, String, String)>>,
 }
@@ -149,6 +151,8 @@ impl Default for WfGit {
             diff: RefCell::new(String::new()),
             head: RefCell::new("0123456789abcdef0123456789abcdef01234567".into()),
             head_on_clean_check: RefCell::new(None),
+            outside: RefCell::new(Ok(vec!["src/lib.rs".into()])),
+            files_at_head: RefCell::new(HashMap::new()),
             branch: RefCell::new("feat/abc".into()),
             worktree_adds: RefCell::new(Vec::new()),
         }
@@ -167,6 +171,15 @@ impl Git for WfGit {
     }
     fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
         Ok(None)
+    }
+    fn changed_outside_agents(&self, _cwd: &str, _since: &str) -> Result<Vec<String>> {
+        match self.outside.borrow().as_ref() {
+            Ok(files) => Ok(files.clone()),
+            Err(s) => bail!(s.clone()),
+        }
+    }
+    fn file_at_head(&self, _cwd: &str, path: &str) -> Result<Option<String>> {
+        Ok(self.files_at_head.borrow().get(path).cloned())
     }
     fn rev_parse(&self, cwd: &str, rev: &str) -> Result<String> {
         if rev != "HEAD" && rev != "base" {
@@ -201,7 +214,7 @@ struct FakeGate(Rc<FakeGateState>);
 #[derive(Default)]
 struct FakeGateState {
     outcomes: RefCell<VecDeque<GateOutcome>>,
-    starts: Cell<usize>,
+    shells: RefCell<Vec<GateShell>>,
     sender: RefCell<Option<Sender<GateOutcome>>>,
 }
 
@@ -214,13 +227,13 @@ impl FakeGate {
     }
 
     fn starts(&self) -> usize {
-        self.0.starts.get()
+        self.0.shells.borrow().len()
     }
 }
 
 impl GateExec for FakeGate {
-    fn start(&self, _job: GateJob) -> Receiver<GateOutcome> {
-        self.0.starts.set(self.starts() + 1);
+    fn start(&self, job: GateJob) -> Receiver<GateOutcome> {
+        self.0.shells.borrow_mut().push(job.shell);
         let (tx, rx) = mpsc::channel();
         if let Some(outcome) = self.0.outcomes.borrow_mut().pop_front() {
             tx.send(outcome).unwrap();
@@ -244,7 +257,90 @@ fn request(repo: &Path) -> SubmitReq {
         base: None,
         review_template: None,
         docs_template: None,
+        ..Default::default()
     }
+}
+
+#[test]
+fn default_branch_entry_sanitizes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("x");
+    for (repo_name, task, expected) in [
+        ("My Repo", "abc", "my-repo/abc"),
+        ("agmag", "t1", "agmag/t1"),
+        ("A_é.B", "t1", "a_--.b/t1"),
+    ] {
+        let repo = root.join(repo_name);
+        assert_eq!(
+            agmag::workflow::default_branch_entry(repo.to_str().unwrap(), task),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn submit_validates_branch_entry() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let mut req = request(repo.path());
+    req.branch_entry = Some("Bad Entry".into());
+    let err = submit(&store, &cfg, &git, &req, &USER, "user", 1).unwrap_err();
+    assert!(err.to_string().contains("Bad Entry"), "{err}");
+    assert!(store.task_run("abc")?.is_none());
+
+    req.branch_entry = Some("repo/abc".into());
+    submit(&store, &cfg, &git, &req, &USER, "user", 2)?;
+    assert_eq!(
+        store.task_run("abc")?.unwrap().branch_entry.as_deref(),
+        Some("repo/abc")
+    );
+    Ok(())
+}
+
+#[test]
+fn submit_gate_shell_rules() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let git = WfGit::default();
+    let mut cfg = Config::builtin();
+    let mut req = request(repo.path());
+    cfg.workflow.default_gate = req.gate.clone().unwrap();
+
+    req.gate_shell = Some("fish".into());
+    let err = submit(&store, &cfg, &git, &req, &USER, "user", 1).unwrap_err();
+    assert!(err.to_string().contains("unknown gate shell"), "{err:#}");
+
+    for override_value in ["cmd", "", "fish"] {
+        req.gate_shell = Some(override_value.into());
+        let err = submit(&store, &cfg, &git, &req, &Caller::Agent(None), "agent", 1).unwrap_err();
+        assert!(err.to_string().contains("chosen by the user"), "{err:#}");
+    }
+    assert!(store.task_runs(false)?.is_empty());
+
+    req.gate_shell = None;
+    submit(&store, &cfg, &git, &req, &USER, "user", 1)?;
+    assert_eq!(store.task_run("abc")?.unwrap().gate_shell, None);
+
+    #[cfg(windows)]
+    let configured = "cmd";
+    #[cfg(unix)]
+    let configured = "sh";
+    cfg.workflow.gate_shell = format!(" {} ", configured.to_ascii_uppercase());
+    req.task_id = "configured".into();
+    submit(&store, &cfg, &git, &req, &Caller::Agent(None), "agent", 1)?;
+    assert_eq!(
+        store.task_run("configured")?.unwrap().gate_shell.as_deref(),
+        Some(configured)
+    );
+
+    req.task_id = "platform".into();
+    req.gate_shell = Some(" ".into());
+    submit(&store, &cfg, &git, &req, &USER, "user", 1)?;
+    assert_eq!(store.task_run("platform")?.unwrap().gate_shell, None);
+    Ok(())
 }
 
 fn task_file(repo: &Path, text: &str) -> std::path::PathBuf {
@@ -1159,6 +1255,17 @@ impl GateFixture {
         self.tick()
     }
 
+    fn enter_docs(&mut self) -> Result<()> {
+        let mut row = self.row()?;
+        row.docs_tpl = Some("docs".into());
+        assert!(self.store.cas_task_run(&row, "working")?);
+        self.pass_gate()?;
+        report(&self.store, "t2", "ĐẠT")?;
+        self.tick()?;
+        assert_eq!(self.row()?.state, "docs_updating");
+        Ok(())
+    }
+
     fn fail_twice(&mut self) -> Result<()> {
         for error in ["first failure", "second failure"] {
             self.enter_gate()?;
@@ -1167,6 +1274,18 @@ impl GateFixture {
         }
         Ok(())
     }
+}
+
+#[test]
+fn engine_passes_gate_shell_to_job() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let mut row = f.row()?;
+    row.gate_shell = Some("pwsh".into());
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(*f.gate.0.shells.borrow(), [GateShell::Pwsh]);
+    Ok(())
 }
 
 fn report(store: &Store, from: &str, kind: &str) -> Result<i64> {
@@ -1508,6 +1627,139 @@ fn review_pass_without_docs_goes_ready() -> Result<()> {
     Ok(())
 }
 
+fn complete_branch_review(f: &mut GateFixture, committed: bool) -> Result<String> {
+    f.pass_gate()?;
+    let gated = f.row()?.head_sha.unwrap();
+    if committed {
+        f.git
+            .head
+            .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+        *f.git.outside.borrow_mut() = Ok(vec![]);
+        f.git.files_at_head.borrow_mut().insert(
+            ".agents/reviews/abc-1.md".into(),
+            format!("review of {}", &gated[..12]),
+        );
+    }
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "ready");
+    Ok(gated)
+}
+
+fn branch_notice(store: &Store) -> Result<String> {
+    Ok(store
+        .inbox(true)?
+        .into_iter()
+        .find(|i| i.source == "workflow" && i.kind.as_deref() == Some("branch"))
+        .expect("open workflow branch inbox item")
+        .text)
+}
+
+#[test]
+fn ready_updates_branches_when_enabled() -> Result<()> {
+    for explicit in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.update_branches = true;
+        let mut row = f.row()?;
+        let file = Path::new(&row.repo_cwd).join("BRANCHES.md");
+        std::fs::write(&file, "# BRANCHES\n")?;
+        if explicit {
+            row.branch_entry = Some("custom/entry".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        let entry = row
+            .branch_entry
+            .unwrap_or_else(|| agmag::workflow::default_branch_entry(&row.repo_cwd, &row.task_id));
+        let gated = complete_branch_review(&mut f, true)?;
+        let head = f.git.head.borrow().clone();
+        let fields = agmag::branches::get(&file, &entry)?.expect("branch entry was published");
+        for (key, value) in [
+            ("status", "ready".into()),
+            ("head", head),
+            ("review", format!(".agents/reviews/abc-1.md@{gated}")),
+        ] {
+            assert!(fields.contains(&(key.into(), value)), "{fields:?}");
+        }
+        for kind in ["workflow_branch", "branch"] {
+            let ok = f.store.conn().query_row(
+                "SELECT ok FROM actions WHERE kind = ?1 AND actor = 'agm-workflow'",
+                [kind],
+                |r| r.get::<_, bool>(0),
+            )?;
+            assert!(ok, "{kind}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn branches_refusal_leaves_run_ready_and_opens_inbox() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.update_branches = true;
+    let row = f.row()?;
+    let file = Path::new(&row.repo_cwd).join("BRANCHES.md");
+    std::fs::write(&file, "# BRANCHES\n")?;
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    let gated = complete_branch_review(&mut f, false)?;
+    let notice = branch_notice(&f.store)?;
+    assert!(notice.contains("BRANCHES.md was not updated"), "{notice}");
+    assert!(notice.contains("agm branch set "), "{notice}");
+    assert!(
+        notice.contains(&format!(
+            "status=ready head={gated} review=.agents/reviews/abc-1.md@{gated}"
+        )),
+        "{notice}"
+    );
+    assert_eq!(std::fs::read_to_string(file)?, "# BRANCHES\n");
+    let ok = f.store.conn().query_row(
+        "SELECT ok FROM actions WHERE kind = 'workflow_branch'",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    assert!(!ok);
+    Ok(())
+}
+
+#[test]
+fn branches_missing_file_or_no_review_stage() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.update_branches = true;
+    let file = Path::new(&f.row()?.repo_cwd).join("BRANCHES.md");
+    complete_branch_review(&mut f, true)?;
+    let notice = branch_notice(&f.store)?;
+    assert!(notice.contains("not found"), "{notice}");
+    assert!(!file.exists());
+
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.update_branches = true;
+    let mut row = f.row()?;
+    row.review_tpl = None;
+    let file = Path::new(&row.repo_cwd).join("BRANCHES.md");
+    std::fs::write(&file, "# BRANCHES\n")?;
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.pass_gate()?;
+    assert_eq!(f.row()?.state, "ready");
+    let notice = branch_notice(&f.store)?;
+    assert!(notice.contains("no review record"), "{notice}");
+    assert!(
+        notice.contains("review=.agents/reviews/<id>-<n>.md@<sha>"),
+        "{notice}"
+    );
+    assert_eq!(std::fs::read_to_string(file)?, "# BRANCHES\n");
+    Ok(())
+}
+
+#[test]
+fn branches_untouched_when_disabled() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let file = Path::new(&f.row()?.repo_cwd).join("BRANCHES.md");
+    std::fs::write(&file, "# BRANCHES\n")?;
+    complete_branch_review(&mut f, true)?;
+    assert_eq!(std::fs::read_to_string(file)?, "# BRANCHES\n");
+    assert!(!action_kinds(&f.store).contains(&"workflow_branch".into()));
+    Ok(())
+}
+
 #[test]
 fn review_pass_with_moved_head_regates() -> Result<()> {
     for moves_during_finalization in [false, true] {
@@ -1531,15 +1783,85 @@ fn review_pass_with_moved_head_regates() -> Result<()> {
 }
 
 #[test]
-fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
+fn review_commit_inside_agents_does_not_regate() -> Result<()> {
+    for with_docs in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        if with_docs {
+            let mut row = f.row()?;
+            row.docs_tpl = Some("docs".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        f.pass_gate()?;
+        let gated = f.row()?.head_sha.unwrap();
+        let head = "abcdef0123456789abcdef0123456789abcdef01";
+        f.git.head.replace(head.into());
+        *f.git.outside.borrow_mut() = Ok(vec![]);
+        report(&f.store, "t2", "ĐẠT")?;
+        f.tick()?;
+        if with_docs {
+            assert_eq!(f.row()?.state, "docs_updating");
+            assert_eq!(f.row()?.head_sha.as_deref(), Some(gated.as_str()));
+            report(&f.store, "t3", "BÁO CÁO")?;
+            f.tick()?;
+        }
+        let row = f.row()?;
+        assert_eq!(row.state, "ready");
+        assert_eq!(
+            row.review_ref,
+            Some(format!(".agents/reviews/abc-1.md@{gated}"))
+        );
+        assert_eq!(row.head_sha.as_deref(), Some(head));
+        assert_eq!(f.gate.starts(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn review_head_check_error_regates() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
-    let mut row = f.row()?;
-    row.docs_tpl = Some("docs".into());
-    assert!(f.store.cas_task_run(&row, "working")?);
     f.pass_gate()?;
+    let gated = f.row()?.head_sha.unwrap();
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Err("boom".into());
     report(&f.store, "t2", "ĐẠT")?;
     f.tick()?;
-    assert_eq!(f.row()?.state, "docs_updating");
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert_eq!(
+        row.review_ref,
+        Some(format!(".agents/reviews/abc-1.md@{gated}"))
+    );
+    Ok(())
+}
+
+#[test]
+fn second_round_review_record_number() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix first")?;
+    f.tick()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.pass_gate()?;
+    report(&f.store, "t3", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(
+        row.review_ref.as_deref(),
+        Some(".agents/reviews/abc-2.md@abcdef0123456789abcdef0123456789abcdef01")
+    );
+    Ok(())
+}
+
+#[test]
+fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.regate_after_docs = false;
+    f.enter_docs()?;
     {
         let runs = f.hc.runs.borrow();
         assert_eq!(runs[2].name.as_deref(), Some("wf-abc-d3"));
@@ -1553,6 +1875,148 @@ fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
     f.tick()?;
     assert_eq!(f.row()?.state, "ready");
     assert_eq!(f.row()?.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    Ok(())
+}
+
+#[test]
+fn docs_commit_regates_then_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let spawns = f.hc.runs.borrow().len();
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert!(row.docs_done);
+    assert!(
+        action_kinds(&f.store)
+            .iter()
+            .any(|kind| kind == "workflow_docs")
+    );
+
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(row.attempt, 2);
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+    assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn docs_regate_failure_needs_attention_without_escalation() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let mut before = f.row()?;
+    before.tier_failures = 1;
+    before.brief_extra = Some("earlier feedback".into());
+    assert!(f.store.cas_task_run(&before, "docs_updating")?);
+    let spawns = f.hc.runs.borrow().len();
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+
+    let output = "compile failed\nsee compiler output";
+    f.gate.queue(false, output);
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert_eq!(row.attempt, before.attempt + 1);
+    assert_eq!(row.last_error.as_deref(), Some(output));
+    assert_eq!(row.tier, before.tier);
+    assert_eq!(row.tier_failures, before.tier_failures);
+    assert_eq!(row.brief_extra, before.brief_extra);
+    assert!(
+        !f.hc
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| { call.starts_with("send t1 ") && call.contains("Gate attempt") })
+    );
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+
+    let resumed = resume(&f.store, "abc", "ceo", f.now)?;
+    assert_eq!(resumed.state, "gate_checking");
+    assert!(resumed.docs_done);
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.last_error, None);
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+    Ok(())
+}
+
+#[test]
+fn docs_without_code_change_goes_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    report(&f.store, "t3", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(f.gate.starts(), 1);
+    Ok(())
+}
+
+#[test]
+fn docs_terminal_exit_also_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.store.finish_terminal("t3", None, f.now)?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert!(row.docs_done);
+    Ok(())
+}
+
+#[test]
+fn docs_regate_pass_with_dirty_worktree_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let spawns = f.hc.runs.borrow().len();
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 2);
+    f.git.clean.set(false);
+    f.gate
+        .0
+        .sender
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .send(GateOutcome {
+            ok: true,
+            output: "ok".into(),
+        })?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("uncommitted changes after gate")
+    );
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
     Ok(())
 }
 
@@ -1617,6 +2081,137 @@ fn question_pauses_and_resume_continues() -> Result<()> {
     f.tick()?;
     assert_eq!(f.row()?.state, "gate_checking");
     Ok(())
+}
+
+#[test]
+fn auto_resume_off_keeps_paused() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    Ok(())
+}
+
+/// The validator accepts " Answered " (trimmed, case-insensitive); the engine must agree.
+fn auto_resume_answered_by_message_normalised() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = " Answered ".into();
+    f.cfg.workflow.validate()?;
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    Ok(())
+}
+
+#[test]
+fn auto_resume_answered_by_message() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "working");
+    auto_resume_answered_by_message_normalised()?;
+    assert_eq!(row.paused_from, None);
+    let (actor, detail): (String, String) = f.store.conn().query_row(
+        "SELECT actor, detail FROM actions WHERE kind = 'workflow_resume'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(actor, "agm-workflow");
+    assert!(detail.contains("auto"), "{detail}");
+    Ok(())
+}
+
+#[test]
+fn auto_resume_answered_by_reply() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    f.store
+        .set_terminal_status("t1", Some("idle"), None, None, 0, f.now)?;
+    f.store
+        .log_action("user", "reply", "t1", "yes", true, f.now + 1)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    f.store
+        .set_terminal_status("t1", Some("idle"), None, None, 0, f.now)?;
+    f.store
+        .log_action("user", "reply", "t1", "no", false, f.now + 1)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    Ok(())
+}
+
+#[test]
+fn auto_resume_requires_live_unblocked_terminal() -> Result<()> {
+    // Finished terminal.
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+
+    // Still blocked.
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    Ok(())
+}
+
+#[test]
+fn needs_attention_never_auto_resumes() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    f.cfg.workflow.stage_timeout_min = 1;
+    f.now = f.row()?.stage_ms + 60_001;
+    f.tick()?;
+    let attention = f.row()?;
+    assert_eq!(attention.state, "needs_attention");
+    answer(&f.store, "ceo", "t1", "are you there?")?;
+    f.tick()?;
+    assert_eq!(f.row()?, attention);
+    Ok(())
+}
+
+fn answer(store: &Store, from: &str, to: &str, text: &str) -> Result<i64> {
+    store.add_message(&MessageRow {
+        from: from.into(),
+        to: to.into(),
+        kind: "BÁO CÁO".into(),
+        task: Some("abc".into()),
+        text: text.into(),
+        status: "sent".into(),
+        ..Default::default()
+    })
 }
 
 #[test]

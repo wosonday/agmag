@@ -18,7 +18,7 @@ fn opening_migrated_db_does_not_wait_for_write_lock() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 6);
+    assert_eq!(v, agmag::store::SCHEMA_VERSION);
     let has_effort: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort')",
         [],
@@ -28,6 +28,7 @@ fn opening_migrated_db_does_not_wait_for_write_lock() -> anyhow::Result<()> {
     daemon.execute_batch("ROLLBACK;")?;
     Ok(())
 }
+use agmag::history::{LogQuery, search};
 use agmag::store::{BudgetRow, MessageRow, Store, TerminalRow};
 
 #[test]
@@ -135,7 +136,7 @@ fn migrates_v1_to_v2() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 6);
+    assert_eq!(v, agmag::store::SCHEMA_VERSION);
     let has_effort: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort')",
         [],
@@ -163,7 +164,7 @@ fn migrates_v2_to_v3_idempotently() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 6);
+    assert_eq!(v, agmag::store::SCHEMA_VERSION);
     let has_effort: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort')",
         [],
@@ -215,7 +216,7 @@ fn migrates_v4_to_latest_and_keeps_v4_data() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 6);
+    assert_eq!(v, agmag::store::SCHEMA_VERSION);
     let has_table: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approval_grants')",
         [],
@@ -283,7 +284,7 @@ fn migrates_v5_to_v6_and_keeps_v5_data() -> anyhow::Result<()> {
     let version: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(version, 6);
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
     for (kind, name) in [
         ("table", "task_runs"),
         ("index", "idx_task_runs_state"),
@@ -353,7 +354,101 @@ fn v6_open_is_idempotent() -> anyhow::Result<()> {
     let version: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(version, 6);
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn migrates_v6_to_v7_and_keeps_task_runs() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    let store = Store::open(&path)?;
+    let row = agmag::store::TaskRun {
+        task_id: "abc".into(),
+        repo_cwd: "D:/repo".into(),
+        worktree_path: "D:/repo.wt/abc".into(),
+        branch: "feat/abc".into(),
+        base_sha: "base".into(),
+        tier: "mid".into(),
+        state: "working".into(),
+        ..Default::default()
+    };
+    store.insert_task_run(&row)?;
+    store.conn().execute_batch(
+        "ALTER TABLE task_runs DROP COLUMN gate_shell;
+         ALTER TABLE task_runs DROP COLUMN docs_done;
+         ALTER TABLE task_runs DROP COLUMN review_ref;
+         ALTER TABLE task_runs DROP COLUMN branch_entry;
+         PRAGMA user_version = 6;",
+    )?;
+    drop(store);
+
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
+    for col in ["gate_shell", "docs_done", "review_ref", "branch_entry"] {
+        let exists: bool = store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_runs') WHERE name = ?1)",
+            [col],
+            |r| r.get(0),
+        )?;
+        assert!(exists, "missing column {col}");
+    }
+    let got = store.task_run("abc")?.expect("row kept");
+    assert_eq!(got.branch, "feat/abc");
+    assert!(!got.docs_done);
+    assert_eq!(got.gate_shell, None);
+    assert_eq!(got.review_ref, None);
+    assert_eq!(got.branch_entry, None);
+    Ok(())
+}
+
+#[test]
+fn migrates_v7_to_v8_indexes_existing_rows() -> anyhow::Result<()> {
+    use rusqlite::params;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    let store = Store::open(&path)?;
+    store.conn().execute(
+        "INSERT INTO actions (ts_ms, actor, kind, target, detail, ok)
+         VALUES (1, 't1', 'spawn', 'w1', 'legacy needle', 1)",
+        params![],
+    )?;
+    store.conn().execute(
+        "INSERT INTO messages (ts_ms, from_t, to_t, kind, task, text, status, detail)
+         VALUES (2, 'w1', 'user', 'BÁO CÁO', NULL, 'legacy needle', 'inbox', NULL)",
+        params![],
+    )?;
+    store.conn().execute_batch(
+        "DROP TRIGGER actions_fts_ai;
+         DROP TRIGGER actions_fts_ad;
+         DROP TRIGGER actions_fts_au;
+         DROP TRIGGER messages_fts_ai;
+         DROP TRIGGER messages_fts_ad;
+         DROP TRIGGER messages_fts_au;
+         DROP TABLE actions_fts;
+         DROP TABLE messages_fts;
+         PRAGMA user_version = 7;",
+    )?;
+    drop(store);
+
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
+    let hits = search(
+        &store,
+        &LogQuery {
+            grep: Some("needle".into()),
+            limit: 50,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(hits.len(), 2, "{hits:?}");
     Ok(())
 }
 

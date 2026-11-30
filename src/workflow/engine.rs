@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::actions::{self, Caller, SpawnReq};
+use crate::branches::{self, BranchUpdate};
 use crate::config::Config;
 use crate::git::Git;
 use crate::hc::{Hc, HcFailure, terminal_row_from};
@@ -14,7 +15,10 @@ use crate::store::{Store, TaskRun};
 
 use super::gate::{GateExec, GateJob, GateOutcome, lint_bypass_violations};
 use super::gate_feedback;
-use super::{FINAL_STATES, Tier, gate_preflight, parse_task_file, split_gate, valid_task_id};
+use super::{
+    FINAL_STATES, GateShell, Tier, gate_preflight_for, parse_task_file, resolve_shell_program,
+    split_gate, valid_task_id,
+};
 use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, worker_brief};
 
 pub struct Engine {
@@ -112,6 +116,8 @@ impl Engine {
             task_id: run.task_id.clone(),
             cwd: run.worktree_path.clone(),
             cmd: run.gate_cmd.clone(),
+            shell: GateShell::parse(run.gate_shell.as_deref().unwrap_or(""))
+                .context("unknown gate shell")?,
             timeout: Duration::from_secs(cfg.workflow.gate_timeout_min.saturating_mul(60)),
         });
         match rx.try_recv() {
@@ -241,8 +247,63 @@ fn advance(
         }
         "spawning" => attempt_spawn(store, cfg, hc, run, None, now),
         "working" | "reviewing" | "docs_updating" => advance_stage(store, cfg, hc, git, run, now),
+        "paused" => maybe_auto_resume(store, cfg, run, now),
         _ => Ok(()),
     }
+}
+
+fn maybe_auto_resume(store: &Store, cfg: &Config, run: &mut TaskRun, now: i64) -> Result<()> {
+    // Same normalisation as `WorkflowCfg::validate` (trimmed, ASCII case-insensitive).
+    if !cfg
+        .workflow
+        .auto_resume
+        .trim()
+        .eq_ignore_ascii_case("answered")
+    {
+        return Ok(());
+    }
+    let Some(stage) = run.paused_from.clone() else {
+        return Ok(());
+    };
+    if !matches!(stage.as_str(), "working" | "reviewing" | "docs_updating") {
+        return Ok(());
+    }
+    let address = if stage == "working" {
+        run.terminal.clone()
+    } else {
+        run.stage_terminal.clone()
+    };
+    let Some(address) = address else {
+        return Ok(());
+    };
+    let Some(terminal) = store.terminal(&address)? else {
+        return Ok(());
+    };
+    if terminal.state != "live" || terminal.status.as_deref() == Some("blocked") {
+        return Ok(());
+    }
+    let mut senders = vec![address];
+    if let Some(name) = terminal.name {
+        senders.push(name);
+    }
+    if !store.answered_since(&senders, run.msg_seen_id, run.stage_ms)? {
+        return Ok(());
+    }
+    run.state = stage;
+    run.paused_from = None;
+    run.stage_ms = now;
+    run.updated_ms = now;
+    if store.cas_task_run(run, "paused")? {
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_resume",
+            &run.task_id,
+            &format!("{} (auto: answered)", run.state),
+            true,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 fn advance_stage(
@@ -283,12 +344,12 @@ fn advance_stage(
                 return review_fail(store, cfg, hc, run, &message.text, now);
             }
             ("docs_updating", "BÁO CÁO" | "ĐẠT") => {
-                return finalize_ready(store, cfg, hc, git, run, now);
+                return finish_docs(store, cfg, hc, git, run, now);
             }
             _ => {}
         }
     }
-    if !terminal.as_ref().is_some_and(|t| t.state == "live") {
+    if terminal.as_ref().is_none_or(|t| t.state != "live") {
         return match stage.as_str() {
             "working" => worker_to_gate(store, run, now),
             "reviewing" if run.spawn_seq >= 99 => {
@@ -305,7 +366,7 @@ fn advance_stage(
                     now,
                 )
             }
-            _ => finalize_ready(store, cfg, hc, git, run, now),
+            _ => finish_docs(store, cfg, hc, git, run, now),
         };
     }
     if terminal.as_ref().and_then(|t| t.status.as_deref()) == Some("blocked") {
@@ -359,6 +420,20 @@ fn save_stage(store: &Store, run: &mut TaskRun, expected: &str, now: i64) -> Res
     store.cas_task_run(run, expected)
 }
 
+/// Changes outside `.agents/` or an unverifiable HEAD require a fresh gate run.
+fn head_moved(git: &dyn Git, run: &TaskRun) -> Result<bool> {
+    let Some(gated) = run.head_sha.as_deref() else {
+        return Ok(true);
+    };
+    let Ok(head) = git.head(&run.worktree_path) else {
+        return Ok(true);
+    };
+    Ok(head != gated
+        && !git
+            .changed_outside_agents(&run.worktree_path, gated)
+            .is_ok_and(|files| files.is_empty()))
+}
+
 fn review_pass(
     store: &Store,
     cfg: &Config,
@@ -367,11 +442,15 @@ fn review_pass(
     run: &mut TaskRun,
     now: i64,
 ) -> Result<()> {
+    if let Some(head) = &run.head_sha {
+        let task_id = &run.task_id;
+        let round = run.review_rounds + 1;
+        run.review_ref = Some(format!(".agents/reviews/{task_id}-{round}.md@{head}"));
+    }
     if run.docs_tpl.is_none() {
         return finalize_ready(store, cfg, hc, git, run, now);
     }
-    let head = git.head(&run.worktree_path)?;
-    if run.head_sha.as_deref() != Some(head.as_str()) {
+    if head_moved(git, run)? {
         return regate_review(store, cfg, hc, run, now);
     }
     if run.spawn_seq >= 99 {
@@ -441,6 +520,33 @@ fn review_fail(
     Ok(())
 }
 
+fn finish_docs(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    if !cfg.workflow.regate_after_docs || !head_moved(git, run)? {
+        return finalize_ready(store, cfg, hc, git, run, now);
+    }
+    run.docs_done = true;
+    run.state = "gate_checking".into();
+    if save_stage(store, run, "docs_updating", now)? {
+        retire_stage(store, cfg, hc, run, now)?;
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_docs",
+            &run.task_id,
+            "HEAD moved after docs: re-running gate",
+            true,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 fn finalize_ready(
     store: &Store,
     cfg: &Config,
@@ -451,19 +557,17 @@ fn finalize_ready(
 ) -> Result<()> {
     let stage = run.state.clone();
     let dirty = !git.is_clean(&run.worktree_path)?;
-    let head = if !dirty || stage == "reviewing" {
-        Some(git.head(&run.worktree_path)?)
-    } else {
-        None
-    };
-    if stage == "reviewing" && head != run.head_sha {
+    if stage == "reviewing" && head_moved(git, run)? {
         return regate_review(store, cfg, hc, run, now);
     }
     let reason = format!("uncommitted changes after {stage}");
     if dirty {
         mark_attention(run, "gate_checking", &reason);
     } else {
-        run.head_sha = head;
+        run.head_sha = Some(match git.head(&run.worktree_path) {
+            Err(_) if stage == "reviewing" => return regate_review(store, cfg, hc, run, now),
+            head => head?,
+        });
         run.state = "ready".into();
     }
     if save_stage(store, run, &stage, now)? {
@@ -471,7 +575,7 @@ fn finalize_ready(
         if dirty {
             publish_attention(store, hc, run, &reason, now)?;
         } else {
-            publish_ready(store, cfg, hc, run, now)?;
+            publish_ready(store, cfg, hc, git, run, now)?;
         }
     }
     Ok(())
@@ -497,15 +601,20 @@ fn apply_gate_outcome(
     let mut attention = None;
     let mut escalation = None;
     let mut feedback = None;
+    let first_line = outcome.output.lines().next().unwrap_or("");
+    let post_docs_failure = (run.docs_done && !outcome.ok)
+        .then(|| format!("gate failed after docs stage: {first_line}"));
     let detail = if outcome.ok {
-        run.tier_failures = 0;
         run.last_error = None;
         run.head_sha = Some(git.head(&run.worktree_path)?);
-        let role = if run.review_tpl.is_some() {
-            Some("reviewer")
-        } else {
-            run.docs_tpl.as_ref().map(|_| "docs")
+        let role = match (run.docs_done, run.review_tpl.is_some()) {
+            (true, _) => None,
+            (false, true) => Some("reviewer"),
+            (false, false) => run.docs_tpl.as_ref().map(|_| "docs"),
         };
+        if !run.docs_done {
+            run.tier_failures = 0;
+        }
         if let Some(role) = role {
             if run.spawn_seq < 99 {
                 prepare_spawn(store, run, role)?;
@@ -520,30 +629,29 @@ fn apply_gate_outcome(
         }
         format!("pass attempt {}", run.attempt)
     } else {
-        run.tier_failures += 1;
         let error = tail_chars(&outcome.output, 2000);
-        if run.tier_failures >= 2 {
-            run.brief_extra = Some(error.clone());
-            let tier = Tier::parse(&run.tier).context("unknown workflow tier")?;
-            if let Some(next) = tier.next() {
-                escalation = Some(format!("{} → {}", tier.as_str(), next.as_str()));
-                run.tier = next.as_str().into();
-                run.tier_failures = 0;
-                run.state = "queued".into();
-            } else {
-                attention = Some(("queued", "gate failed twice at strong"));
-            }
+        if let Some(reason) = &post_docs_failure {
+            mark_attention(run, "gate_checking", reason);
         } else {
-            feedback = Some(gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error));
+            run.tier_failures += 1;
+            if run.tier_failures >= 2 {
+                let tier = Tier::parse(&run.tier).context("unknown workflow tier")?;
+                if let Some(next) = tier.next() {
+                    escalation = Some(format!("{} → {}", tier.as_str(), next.as_str()));
+                    run.tier = next.as_str().into();
+                    run.tier_failures = 0;
+                    run.state = "queued".into();
+                } else {
+                    attention = Some(("queued", "gate failed twice at strong"));
+                }
+            } else {
+                feedback = Some(gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error));
+                run.state = "queued".into();
+            }
             run.brief_extra = Some(error.clone());
-            run.state = "queued".into();
         }
         run.last_error = Some(error);
-        format!(
-            "fail attempt {}: {}",
-            run.attempt,
-            outcome.output.lines().next().unwrap_or("")
-        )
+        format!("fail attempt {}: {first_line}", run.attempt)
     };
     if let Some((paused_from, reason)) = attention {
         mark_attention(run, paused_from, reason);
@@ -571,7 +679,10 @@ fn apply_gate_outcome(
         )?;
     }
     tx.commit()?;
-    if let Some((_, reason)) = attention {
+    if let Some(reason) = attention
+        .map(|(_, reason)| reason)
+        .or(post_docs_failure.as_deref())
+    {
         publish_attention(store, hc, run, reason, now)?;
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;
@@ -580,24 +691,29 @@ fn apply_gate_outcome(
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, None, now)?;
     } else if run.state == "ready" {
-        publish_ready(store, cfg, hc, run, now)?;
+        publish_ready(store, cfg, hc, git, run, now)?;
     }
     Ok(())
 }
 
-fn publish_ready(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i64) -> Result<()> {
+fn publish_ready(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &TaskRun,
+    now: i64,
+) -> Result<()> {
     if let Some(address) = &run.terminal {
         retire(store, cfg, hc, address, now)?;
     }
-    let head: String = run
+    let head = run
         .head_sha
         .as_deref()
-        .context("ready workflow has no head")?
-        .chars()
-        .take(12)
-        .collect();
+        .context("ready workflow has no head")?;
+    let short_head: String = head.chars().take(12).collect();
     let text = format!(
-        "workflow {} ready: branch {} head {head} worktree {}",
+        "workflow {} ready: branch {} head {short_head} worktree {}",
         run.task_id, run.branch, run.worktree_path
     );
     store.open_inbox(None, "workflow", Some("ready"), &text, now)?;
@@ -609,7 +725,90 @@ fn publish_ready(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i
         true,
         now,
     )?;
+    if cfg.workflow.update_branches {
+        branch_ready(store, git, run, head, now)?;
+    }
     notify_manager(store, hc, run, "ĐẠT", &text, now)
+}
+
+/// Derive the BRANCHES.md entry from the checkout directory and task ID.
+pub fn default_branch_entry(repo_cwd: &str, task_id: &str) -> String {
+    let repo = Path::new(repo_cwd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+    let slug: String = repo
+        .bytes()
+        .map(|byte| match byte.to_ascii_lowercase() {
+            b @ (b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-') => char::from(b),
+            _ => '-',
+        })
+        .collect();
+    format!("{slug}/{task_id}")
+}
+
+fn branch_ready(store: &Store, git: &dyn Git, run: &TaskRun, head: &str, now: i64) -> Result<()> {
+    let file = Path::new(&run.repo_cwd).join("BRANCHES.md");
+    let entry = run
+        .branch_entry
+        .clone()
+        .unwrap_or_else(|| default_branch_entry(&run.repo_cwd, &run.task_id));
+    let result = (|| -> Result<()> {
+        let review = run
+            .review_ref
+            .as_deref()
+            .context("no review record (the run had no review stage)")?;
+        ensure!(
+            file.is_file(),
+            "{} not found (agm never creates BRANCHES.md)",
+            file.display()
+        );
+        branches::update(
+            store,
+            git,
+            Some(WORKFLOW_ACTOR),
+            &BranchUpdate {
+                file: file.clone(),
+                entry: entry.clone(),
+                fields: vec![
+                    ("status".into(), "ready".into()),
+                    ("head".into(), head.into()),
+                    ("review".into(), review.into()),
+                ],
+                worktree: Some(run.worktree_path.clone()),
+            },
+            Duration::from_secs(5),
+            now,
+        )?;
+        Ok(())
+    })();
+    let detail = match result {
+        Ok(()) => format!("{entry} ready"),
+        Err(ref error) => format!("{error:#}"),
+    };
+    store.log_action(
+        WORKFLOW_ACTOR,
+        "workflow_branch",
+        &run.task_id,
+        &detail,
+        result.is_ok(),
+        now,
+    )?;
+    if result.is_err() {
+        let review = run
+            .review_ref
+            .as_deref()
+            .unwrap_or(".agents/reviews/<id>-<n>.md@<sha>");
+        let text = format!(
+            "workflow {} ready but BRANCHES.md was not updated: {detail} — run: \
+             agm branch set {entry} status=ready head={head} review={review} --worktree \"{}\" --file \"{}\"",
+            run.task_id,
+            run.worktree_path,
+            file.display(),
+        );
+        store.open_inbox(None, "workflow", Some("branch"), &text, now)?;
+    }
+    Ok(())
 }
 
 fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
@@ -1093,15 +1292,18 @@ fn notify_manager(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct SubmitReq {
     pub task_id: String,
     pub repo_cwd: String,
     pub task_file: Option<String>,
     pub gate: Option<String>,
+    pub gate_shell: Option<String>,
     pub tier: Option<String>,
     pub manager: Option<String>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    pub branch_entry: Option<String>,
     pub base: Option<String>,
     pub review_template: Option<String>,
     pub docs_template: Option<String>,
@@ -1134,10 +1336,29 @@ pub fn submit_with_hc(
     now: i64,
 ) -> Result<TaskRun> {
     ensure!(
+        req.gate_shell.is_none() || !matches!(caller, Caller::Agent(_)),
+        "gate shell can only be chosen by the user; agent runs use [workflow].gate_shell"
+    );
+    let shell_name = req
+        .gate_shell
+        .as_deref()
+        .unwrap_or(&cfg.workflow.gate_shell);
+    let shell = GateShell::parse(shell_name).with_context(|| {
+        format!("unknown gate shell: {shell_name} (use cmd, pwsh, powershell, sh or bash)")
+    })?;
+    ensure!(
+        shell == GateShell::Platform || resolve_shell_program(shell).is_some(),
+        "gate shell {} not found on PATH",
+        shell.as_str()
+    );
+    ensure!(
         valid_task_id(&req.task_id),
         "invalid task_id: {}",
         req.task_id
     );
+    if let Some(entry) = &req.branch_entry {
+        branches::validate_entry(entry)?;
+    }
     let repo = Path::new(&req.repo_cwd);
     ensure!(
         repo.is_absolute() && repo.is_dir(),
@@ -1189,7 +1410,7 @@ pub fn submit_with_hc(
     } else {
         gate
     };
-    gate_preflight(gate)?;
+    gate_preflight_for(gate, shell)?;
     let base_sha = git.rev_parse(&req.repo_cwd, req.base.as_deref().unwrap_or("HEAD"))?;
     let worktree = if let Some(path) = &req.worktree {
         PathBuf::from(path)
@@ -1214,11 +1435,13 @@ pub fn submit_with_hc(
             .branch
             .clone()
             .unwrap_or_else(|| format!("feat/{}", req.task_id)),
+        branch_entry: req.branch_entry.clone(),
         base_sha,
         tier: tier.as_str().into(),
         state: "queued".into(),
         manager: req.manager.clone(),
         gate_cmd: gate.into(),
+        gate_shell: (shell != GateShell::Platform).then(|| shell.as_str().into()),
         review_tpl: Some(
             req.review_template
                 .as_ref()

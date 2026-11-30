@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
@@ -85,9 +85,120 @@ pub fn split_gate(cmd: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GateShell {
+    #[default]
+    Platform,
+    Cmd,
+    Pwsh,
+    PowerShell,
+    Sh,
+    Bash,
+}
+
+impl GateShell {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" => Some(Self::Platform),
+            "cmd" => Some(Self::Cmd),
+            "pwsh" => Some(Self::Pwsh),
+            "powershell" => Some(Self::PowerShell),
+            "sh" => Some(Self::Sh),
+            "bash" => Some(Self::Bash),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Platform => "",
+            Self::Cmd => "cmd",
+            Self::Pwsh => "pwsh",
+            Self::PowerShell => "powershell",
+            Self::Sh => "sh",
+            Self::Bash => "bash",
+        }
+    }
+
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Platform if cfg!(windows) => Self::Cmd,
+            Self::Platform => Self::Sh,
+            shell => shell,
+        }
+    }
+}
+
+pub struct ShellInvocation {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub raw_arg: Option<String>,
+}
+
+/// Find the selected shell on PATH, skipping Windows' WSL launchers for sh/bash.
+pub fn resolve_shell_program(shell: GateShell) -> Option<PathBuf> {
+    let shell = shell.resolve();
+    if shell == GateShell::Cmd {
+        return Some(PathBuf::from("cmd"));
+    }
+    #[cfg(windows)]
+    if matches!(shell, GateShell::Sh | GateShell::Bash)
+        && let Some(root) = std::env::var_os("SystemRoot")
+    {
+        let root = std::path::absolute(root).ok()?;
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        return find_on_path_matching(shell.as_str(), |candidate| {
+            !starts_with_case_insensitive(candidate, &root)
+                && !candidate
+                    .canonicalize()
+                    .is_ok_and(|path| starts_with_case_insensitive(&path, &canonical_root))
+        });
+    }
+    find_on_path(shell.as_str())
+}
+
+#[cfg(windows)]
+fn starts_with_case_insensitive(path: &Path, root: &Path) -> bool {
+    Path::new(&path.to_string_lossy().to_ascii_lowercase())
+        .starts_with(root.to_string_lossy().to_ascii_lowercase())
+}
+
+pub fn shell_invocation(shell: GateShell, program: PathBuf, segment: &str) -> ShellInvocation {
+    let (args, raw_arg) = match shell.resolve() {
+        GateShell::Cmd => (
+            vec!["/D".into(), "/S".into(), "/C".into()],
+            Some(format!("\"{segment}\"")),
+        ),
+        GateShell::Pwsh | GateShell::PowerShell => (
+            vec![
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "$ErrorActionPreference = 'Stop'; {segment}; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+                ),
+            ],
+            None,
+        ),
+        GateShell::Sh | GateShell::Bash => (vec!["-c".into(), segment.into()], None),
+        GateShell::Platform => unreachable!("platform shell has been resolved"),
+    };
+    ShellInvocation {
+        program,
+        args,
+        raw_arg,
+    }
+}
+
 /// Reject prose and missing programs before a gate can burn worker spawns.
 pub fn gate_preflight(cmd: &str) -> Result<()> {
+    gate_preflight_for(cmd, GateShell::Platform)
+}
+
+pub fn gate_preflight_for(cmd: &str, shell: GateShell) -> Result<()> {
     const BUILTINS: [&str; 8] = ["echo", "exit", "cd", "set", "true", "false", "test", "["];
+    let powershell = matches!(shell, GateShell::Pwsh | GateShell::PowerShell);
     for segment in split_gate(cmd) {
         let Some(token) = segment.split_whitespace().next() else {
             continue;
@@ -96,7 +207,7 @@ pub fn gate_preflight(cmd: &str) -> Result<()> {
         if token.is_empty() || BUILTINS.contains(&token) || Path::new(token).is_file() {
             continue;
         }
-        if on_path(token) {
+        if (powershell && is_cmdlet(token)) || find_on_path(token).is_some() {
             continue;
         }
         bail!("gate command not found: {segment} (program {token})");
@@ -104,25 +215,51 @@ pub fn gate_preflight(cmd: &str) -> Result<()> {
     Ok(())
 }
 
-fn on_path(token: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
+fn is_cmdlet(token: &str) -> bool {
+    let Some((verb, noun)) = token.split_once('-') else {
         return false;
     };
-    let has_ext = Path::new(token).extension().is_some();
+    !verb.is_empty()
+        && verb.bytes().all(|b| b.is_ascii_alphabetic())
+        && noun.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && noun.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn find_on_path(token: &str) -> Option<PathBuf> {
+    find_on_path_matching(token, |_| true)
+}
+
+fn find_on_path_matching(token: &str, accepts: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let extensions = if Path::new(token).extension().is_none() {
+        pathexts()
+    } else {
+        Vec::new()
+    };
     for dir in std::env::split_paths(&path) {
-        if dir.join(token).is_file() {
-            return true;
+        // Resolve relative PATH entries before the gate changes its working directory.
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &dir
+        };
+        let Ok(dir) = std::path::absolute(dir) else {
+            continue;
+        };
+        let candidate = dir.join(token);
+        if candidate.is_file() && accepts(&candidate) {
+            return Some(candidate);
         }
         #[cfg(windows)]
-        if !has_ext {
-            for ext in pathexts() {
-                if dir.join(format!("{token}{ext}")).is_file() {
-                    return true;
-                }
+        for ext in &extensions {
+            let candidate = dir.join(format!("{token}{ext}"));
+            if candidate.is_file() && accepts(&candidate) {
+                return Some(candidate);
             }
         }
     }
-    false
+    None
 }
 
 #[cfg(windows)]
@@ -184,7 +321,7 @@ pub fn worker_brief(run: &TaskRun, report_to: &str) -> String {
 }
 
 pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
-    format!(
+    let mut brief = format!(
         "You are the reviewer for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nBase: {}\nHead: {}\nGate: {}\n{}\nPASS: agm send {} --type \"ĐẠT\" --task {} \"<summary>\"\nFAIL: agm send {} --type \"CHƯA ĐẠT\" --task {} \"<summary>\"\nQuestion: agm send {} --type HỎI --task {} \"<question>\"",
         run.task_id,
         run.worktree_path,
@@ -200,7 +337,16 @@ pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
         run.task_id,
         report_to,
         run.task_id,
-    )
+    );
+    if let Some(head) = &run.head_sha {
+        let sha12: String = head.chars().take(12).collect();
+        let task_id = &run.task_id;
+        let round = run.review_rounds + 1;
+        brief.push_str(&format!(
+            "\nReview record: before sending your verdict, write .agents/reviews/{task_id}-{round}.md that names commit {sha12}, and commit only that file."
+        ));
+    }
+    brief
 }
 
 pub fn docs_brief(run: &TaskRun, report_to: &str) -> String {

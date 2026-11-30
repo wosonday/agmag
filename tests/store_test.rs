@@ -178,7 +178,7 @@ fn open_creates_file() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        6
+        agmag::store::SCHEMA_VERSION
     );
     assert_eq!(
         store
@@ -299,11 +299,21 @@ fn dedupe_is_scoped_to_session_and_no_future_tables_exist() -> anyhow::Result<()
         tables,
         [
             "actions",
+            "actions_fts",
+            "actions_fts_config",
+            "actions_fts_data",
+            "actions_fts_docsize",
+            "actions_fts_idx",
             "approval_grants",
             "budgets",
             "cursors",
             "inbox",
             "messages",
+            "messages_fts",
+            "messages_fts_config",
+            "messages_fts_data",
+            "messages_fts_docsize",
+            "messages_fts_idx",
             "quota",
             "rotations",
             "sessions",
@@ -340,7 +350,7 @@ fn concurrent_open_on_fresh_db_all_succeed() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        6
+        agmag::store::SCHEMA_VERSION
     );
     Ok(())
 }

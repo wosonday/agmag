@@ -421,6 +421,51 @@ fn workflow_gate_allow_defaults_for_builtin_and_old_config() {
 }
 
 #[test]
+fn workflow_phase4_defaults() {
+    for w in [WorkflowCfg::default(), Config::builtin().workflow] {
+        assert_eq!(w.gate_shell, "");
+        assert!(w.regate_after_docs);
+        assert!(!w.update_branches);
+        assert_eq!(w.auto_resume, "off");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    let w = Config::load(&path).unwrap().workflow;
+    assert_eq!(w.gate_shell, "");
+    assert!(w.regate_after_docs);
+    assert!(!w.update_branches);
+    assert_eq!(w.auto_resume, "off");
+}
+
+#[test]
+fn workflow_phase4_values_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(
+        &path,
+        "[policy]\nmax_workers = 2\n[workflow]\ngate_shell = \"PWSH\"\nauto_resume = \"answered\"\n",
+    )
+    .unwrap();
+    let w = Config::load(&path).unwrap().workflow;
+    assert_eq!(w.gate_shell, "PWSH");
+    assert_eq!(w.auto_resume, "answered");
+    for (entry, needle) in [
+        ("gate_shell = \"fish\"", "gate_shell"),
+        ("auto_resume = \"maybe\"", "auto_resume"),
+    ] {
+        std::fs::write(
+            &path,
+            format!("[policy]\nmax_workers = 2\n[workflow]\n{entry}\n"),
+        )
+        .unwrap();
+        let err = Config::load(&path).expect_err(entry);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(needle), "{entry}: {msg}");
+    }
+}
+
+#[test]
 fn workflow_section_parses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("providers.toml");
@@ -496,6 +541,18 @@ fn skills_and_templates_default_empty() {
     let builtin = Config::builtin();
     assert!(builtin.skills.paths.is_empty());
     assert!(builtin.templates.is_empty());
+}
+
+#[test]
+fn skills_builtin_defaults_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    assert!(Config::load(&path).unwrap().skills.builtin);
+    assert!(Config::builtin().skills.builtin);
+
+    std::fs::write(&path, "[skills]\nbuiltin = false\n").unwrap();
+    assert!(!Config::load(&path).unwrap().skills.builtin);
 }
 
 #[test]

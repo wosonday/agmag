@@ -86,6 +86,11 @@ fn ctx_with_skills(f: impl FnOnce(&McpCtx)) {
 }
 
 fn ctx_with_skills_role(role: Option<&str>, f: impl FnOnce(&McpCtx)) {
+    ctx_with_skills_config(role, "", f)
+}
+
+/// `extra` is appended to the `[skills]` table (for example `builtin = false`).
+fn ctx_with_skills_config(role: Option<&str>, extra: &str, f: impl FnOnce(&McpCtx)) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("skills");
     let skill = root.join("tdd");
@@ -98,7 +103,11 @@ fn ctx_with_skills_role(role: Option<&str>, f: impl FnOnce(&McpCtx)) {
     fs::write(skill.join("references/guide.md"), GUIDE_TEXT).unwrap();
     let cfg_path = temp.path().join("providers.toml");
     let root = root.display().to_string().replace('\\', "/");
-    fs::write(&cfg_path, format!("[skills]\npaths = [\"{root}\"]\n")).unwrap();
+    fs::write(
+        &cfg_path,
+        format!("[skills]\npaths = [\"{root}\"]\n{extra}\n"),
+    )
+    .unwrap();
     with_ctx_role_at(cfg_path, None, role, f);
 }
 
@@ -129,7 +138,7 @@ fn initialize_echoes_supported_version_else_latest() {
 
 #[test]
 fn resources_list_is_lightweight() {
-    ctx_with_skills(|ctx| {
+    ctx_with_skills_config(None, "builtin = false", |ctx| {
         let r = request(ctx, "resources/list", json!({}));
         assert_eq!(
             r["result"],
@@ -180,6 +189,21 @@ fn resources_read_returns_file_text() {
         assert_eq!(
             r["result"],
             json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_TEXT}]})
+        );
+    });
+}
+
+#[test]
+fn resources_read_decoded_reference() {
+    ctx_with_skills(|ctx| {
+        let temp = ctx.cfg_path.parent().unwrap();
+        fs::write(temp.join("skills/tdd/references/my notes.md"), GUIDE_TEXT).unwrap();
+        let uri = "skill://tdd/references/my%20notes.md";
+        let r = request(ctx, "resources/read", json!({"uri": uri}));
+        assert_eq!(
+            r["result"],
+            json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_TEXT}]}),
+            "{r}"
         );
     });
 }
@@ -242,13 +266,206 @@ fn resources_with_broken_config_is_internal_error() {
 }
 
 #[test]
-fn resources_with_no_skills_config_lists_only_index() {
+fn resources_with_builtins_disabled_lists_only_index() {
     let temp = tempfile::tempdir().unwrap();
-    with_ctx_at(temp.path().join("providers.toml"), |ctx| {
+    let cfg_path = temp.path().join("providers.toml");
+    fs::write(&cfg_path, "[skills]\nbuiltin = false\n").unwrap();
+    with_ctx_at(cfg_path, |ctx| {
         let r = request(ctx, "resources/list", json!({}));
         let resources = r["result"]["resources"].as_array().unwrap();
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0]["uri"], "skill://index.json");
+    });
+}
+
+#[test]
+fn resources_list_contains_builtin_skills() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        let uris: Vec<&str> = r["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|resource| resource["uri"].as_str().unwrap())
+            .collect();
+        for name in [
+            "agm-worker-protocol",
+            "agm-reviewer-protocol",
+            "agm-branch-ready-protocol",
+        ] {
+            assert!(
+                uris.contains(&format!("skill://{name}/SKILL.md").as_str()),
+                "{uris:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn restricted_role_can_read_builtin_skill() {
+    ctx_with_skills_role(Some("worker"), |ctx| {
+        let r = request(
+            ctx,
+            "resources/read",
+            json!({"uri": "skill://agm-branch-ready-protocol/SKILL.md"}),
+        );
+        let text = r["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("# AGM branch-ready protocol"), "{r}");
+    });
+}
+
+fn prompt_names(ctx: &McpCtx) -> Vec<String> {
+    request(ctx, "prompts/list", json!({}))["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn initialize_advertises_prompts() {
+    with_ctx(|ctx| {
+        let r = handle_message(
+            ctx,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            r["result"]["capabilities"]["prompts"],
+            json!({"listChanged": false})
+        );
+        assert_eq!(
+            r["result"]["capabilities"]["tools"],
+            json!({"listChanged": false})
+        );
+        assert_eq!(
+            r["result"]["capabilities"]["resources"],
+            json!({"subscribe": false, "listChanged": false})
+        );
+    });
+}
+
+#[test]
+fn prompts_list_has_catalog_skills() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "prompts/list", json!({}));
+        let prompts = r["result"]["prompts"].as_array().unwrap();
+        assert_eq!(
+            prompt_names(ctx),
+            [
+                "agm-branch-ready-protocol",
+                "agm-reviewer-protocol",
+                "agm-worker-protocol",
+                "tdd",
+            ]
+        );
+        for prompt in prompts {
+            assert_eq!(
+                prompt["arguments"],
+                json!([{
+                    "name": "request",
+                    "description": "What to apply the skill to (optional)",
+                    "required": false,
+                }]),
+                "{prompt}"
+            );
+            assert!(
+                !prompt["description"].as_str().unwrap().is_empty(),
+                "{prompt}"
+            );
+        }
+    });
+}
+
+#[test]
+fn prompts_get_returns_skill_text() {
+    ctx_with_skills(|ctx| {
+        let r = request(
+            ctx,
+            "prompts/get",
+            json!({"name": "tdd", "arguments": {"request": "parser"}}),
+        );
+        assert_eq!(r["result"]["description"], "Test-driven development", "{r}");
+        let messages = r["result"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"]["type"], "text");
+        let text = messages[0]["content"]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("Apply the skill \"tdd\" to: parser.\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("# TDD"), "{text}");
+
+        let r = request(ctx, "prompts/get", json!({"name": "tdd"}));
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.starts_with("Apply the skill \"tdd\".\n\n"), "{text}");
+    });
+}
+
+#[test]
+fn prompts_get_errors() {
+    ctx_with_skills(|ctx| {
+        let temp = ctx.cfg_path.parent().unwrap();
+        // A skill-looking directory outside every configured root must never be read.
+        let outside = temp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "SECRET").unwrap();
+        let cases = [
+            (json!({}), "name must be a string"),
+            (json!({"name": 42}), "name must be a string"),
+            (json!({"name": "missing"}), "unknown prompt: missing"),
+            (json!({"name": "../x"}), "unknown prompt: ../x"),
+            (json!({"name": "outside"}), "unknown prompt: outside"),
+            (
+                json!({"name": "tdd", "arguments": {"foo": "x"}}),
+                "unknown prompt argument: foo",
+            ),
+            (
+                json!({"name": "tdd", "arguments": {"request": 1}}),
+                "prompt argument request must be a string",
+            ),
+        ];
+        for (params, message) in cases {
+            let r = request(ctx, "prompts/get", params);
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+            assert_eq!(r["error"]["message"], message, "{r}");
+            assert!(!r.to_string().contains("SECRET"), "{r}");
+        }
+    });
+}
+
+#[test]
+fn prompts_with_broken_config_is_internal_error() {
+    ctx_with_skills(|ctx| {
+        fs::write(&ctx.cfg_path, "[skills").unwrap();
+        for (method, params) in [
+            ("prompts/list", json!({})),
+            ("prompts/get", json!({"name": "tdd"})),
+        ] {
+            let r = request(ctx, method, params);
+            assert_eq!(r["error"]["code"], -32603, "{r}");
+        }
+    });
+}
+
+#[test]
+fn prompts_open_to_restricted_roles() {
+    ctx_with_skills_role(Some("worker"), |ctx| {
+        let r = request(ctx, "prompts/list", json!({}));
+        assert!(r.get("error").is_none(), "{r}");
+        assert_eq!(prompt_names(ctx).len(), 4);
+        let r = request(ctx, "prompts/get", json!({"name": "agm-worker-protocol"}));
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.starts_with("Apply the skill \"agm-worker-protocol\".\n\n"),
+            "{text}"
+        );
     });
 }
 
@@ -260,7 +477,7 @@ fn initialize_reports_release_version() {
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         )
         .unwrap();
-        assert_eq!(r["result"]["serverInfo"]["version"], "0.7.0");
+        assert_eq!(r["result"]["serverInfo"]["version"], "0.8.0");
     });
 }
 
@@ -822,7 +1039,7 @@ fn audit_and_explore_are_restricted() {
 
 #[test]
 fn restricted_role_still_reads_resources() {
-    ctx_with_skills_role(Some("worker"), |ctx| {
+    ctx_with_skills_config(Some("worker"), "builtin = false", |ctx| {
         let r = request(ctx, "resources/list", json!({}));
         assert_eq!(r["result"]["resources"].as_array().unwrap().len(), 2, "{r}");
         let uri = "skill://tdd/references/guide.md";
@@ -1250,6 +1467,38 @@ fn workflow_submit_refuses_worker_caller() {
         );
         assert!(store.task_run("abc").unwrap().is_none());
     }
+}
+
+#[test]
+fn workflow_submit_branch_entry_schema() {
+    with_ctx(|ctx| {
+        let listed =
+            handle_message(ctx, &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).unwrap();
+        let submit = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "agm_workflow_submit")
+            .unwrap();
+        assert_eq!(
+            submit["inputSchema"]["properties"]["branch_entry"]["type"],
+            "string"
+        );
+    });
+}
+
+#[test]
+fn workflow_submit_rejects_invalid_branch_entry() {
+    let repo = tempfile::tempdir().unwrap();
+    with_ctx_at(repo.path().join("providers.toml"), |ctx| {
+        let r = call(
+            ctx,
+            "agm_workflow_submit",
+            json!({"task_id": "abc", "repo_cwd": repo.path(), "branch_entry": "Bad Entry"}),
+        );
+        assert!(err_text(&r).contains("Bad Entry"), "{r}");
+        assert!(ctx.store.task_run("abc").unwrap().is_none());
+    });
 }
 
 #[test]

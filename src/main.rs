@@ -340,6 +340,9 @@ enum WorkflowCmd {
         /// Gate command that verifies the task
         #[arg(long)]
         gate: Option<String>,
+        /// Shell for the gate: cmd, pwsh, powershell, sh or bash (default: [workflow].gate_shell, then the platform shell)
+        #[arg(long, value_name = "SHELL")]
+        gate_shell: Option<String>,
         /// Tier: fast, mid, or strong
         #[arg(long)]
         tier: Option<String>,
@@ -352,6 +355,9 @@ enum WorkflowCmd {
         /// Branch name for the worktree
         #[arg(long)]
         branch: Option<String>,
+        /// BRANCHES.md entry updated when the run is ready (default: <repo dir>/<task id>; needs [workflow].update_branches = true)
+        #[arg(long, value_name = "REPO/SLUG")]
+        branch_entry: Option<String>,
         /// Base git ref for the worktree
         #[arg(long)]
         base: Option<String>,
@@ -860,7 +866,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Skills { cmd: SkillsCmd::Ls } => ops::skills_ls(&cfg()?, explicit_json),
         Cmd::Skills {
             cmd: SkillsCmd::Resolve { csv },
-        } => ops::skills_resolve(&cfg()?, &csv, explicit_json),
+        } => ops::skills_resolve(&cfg()?, &home, &csv, explicit_json),
         Cmd::Branch {
             cmd: BranchCmd::Get { entry, file },
         } => ops::branch_get(&file, &entry, json),
@@ -1156,10 +1162,12 @@ fn run(cli: Cli) -> Result<()> {
                 repo,
                 task_file,
                 gate,
+                gate_shell,
                 tier,
                 manager,
                 worktree,
                 branch,
+                branch_entry,
                 base,
                 review_template,
                 docs_template,
@@ -1172,10 +1180,12 @@ fn run(cli: Cli) -> Result<()> {
                     repo_cwd: repo,
                     task_file,
                     gate,
+                    gate_shell,
                     tier,
                     manager,
                     worktree,
                     branch,
+                    branch_entry,
                     base,
                     review_template,
                     docs_template,

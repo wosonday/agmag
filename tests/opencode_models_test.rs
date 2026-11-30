@@ -203,6 +203,7 @@ fn fake_cli(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf
     path
 }
 
+#[cfg(windows)]
 const OK_CATALOG_BODY: &str = r#"echo {"data":[{"providerID":"opencode-go","id":"fixture-kimi","limit":{"context":1000000}}]}"#;
 #[cfg(unix)]
 const OK_CATALOG_BODY_UNIX: &str = r#"printf '%s\n' '{"data":[{"providerID":"opencode-go","id":"fixture-kimi","limit":{"context":1000000}}]}'"#;

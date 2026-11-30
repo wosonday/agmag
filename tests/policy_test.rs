@@ -179,6 +179,47 @@ fn provider_block_reports_reason() -> Result<()> {
 }
 
 #[test]
+fn successor_blocked_maps_apps() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.quota_stale_min = 2;
+    let now = 1_000;
+    store.set_budget(&BudgetRow {
+        scope: "provider:claude:300".into(),
+        unit: "percent".into(),
+        soft: 80.0,
+        hard: 95.0,
+        action: "block".into(),
+    })?;
+    store.insert_quota(&QuotaSnapshot {
+        provider: "claude".into(),
+        ts_ms: now,
+        windows: vec![QuotaWindow {
+            window_minutes: 300,
+            used_percent: 97.0,
+            resets_at_s: 18_001,
+        }],
+    })?;
+    let reason = policy::successor_blocked(&store, &cfg, "claude-code", now)?
+        .expect("fresh Claude quota over the hard limit must block");
+    assert_eq!(
+        reason,
+        "provider budget provider:claude:300 exceeded the hard limit: 97% / 95% (successor session for claude-code is blocked)"
+    );
+    assert_eq!(policy::successor_blocked(&store, &cfg, "codex", now)?, None);
+    assert_eq!(
+        policy::successor_blocked(&store, &cfg, "opencode", now)?,
+        None
+    );
+    let later = now + 120_001;
+    assert_eq!(
+        policy::successor_blocked(&store, &cfg, "claude-code", later)?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
 fn provider_block_ignores_unmapped_template_notify_action_and_stale_data() -> Result<()> {
     let store = Store::open_in_memory()?;
     let mut cfg = provider_block_config();

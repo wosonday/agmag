@@ -33,12 +33,17 @@ pub struct TaskRun {
     pub stage_ms: i64,
     pub created_ms: i64,
     pub updated_ms: i64,
+    pub gate_shell: Option<String>,
+    pub docs_done: bool,
+    pub review_ref: Option<String>,
+    pub branch_entry: Option<String>,
 }
 
 const TASK_RUN_COLS: &str = "task_id, repo_cwd, task_file, worktree_path, branch, base_sha,
     tier, attempt, tier_failures, review_rounds, state, paused_from, terminal, stage_terminal,
     spawn_role, spawn_name, spawn_seq, manager, gate_cmd, review_tpl, docs_tpl, head_sha,
-    last_error, brief_extra, msg_seen_id, stage_ms, created_ms, updated_ms";
+    last_error, brief_extra, msg_seen_id, stage_ms, created_ms, updated_ms,
+    gate_shell, docs_done, review_ref, branch_entry";
 
 fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
     Ok(TaskRun {
@@ -70,6 +75,10 @@ fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
         stage_ms: r.get(25)?,
         created_ms: r.get(26)?,
         updated_ms: r.get(27)?,
+        gate_shell: r.get(28)?,
+        docs_done: r.get(29)?,
+        review_ref: r.get(30)?,
+        branch_entry: r.get(31)?,
     })
 }
 
@@ -86,7 +95,8 @@ impl Store {
             &format!(
                 "INSERT INTO task_runs ({TASK_RUN_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
+                         ?29, ?30, ?31, ?32)"
             ),
             params![
                 r.task_id,
@@ -117,6 +127,10 @@ impl Store {
                 r.stage_ms,
                 r.created_ms,
                 r.updated_ms,
+                r.gate_shell,
+                r.docs_done,
+                r.review_ref,
+                r.branch_entry,
             ],
         )?;
         Ok(())
@@ -164,8 +178,9 @@ impl Store {
                  paused_from = ?12, terminal = ?13, stage_terminal = ?14, spawn_role = ?15,
                  spawn_name = ?16, spawn_seq = ?17, manager = ?18, gate_cmd = ?19,
                  review_tpl = ?20, docs_tpl = ?21, head_sha = ?22, last_error = ?23,
-                 brief_extra = ?24, msg_seen_id = ?25, stage_ms = ?26, updated_ms = ?27
-             WHERE task_id = ?1 AND state = ?28",
+                 brief_extra = ?24, msg_seen_id = ?25, stage_ms = ?26, updated_ms = ?27,
+                 gate_shell = ?28, docs_done = ?29, review_ref = ?30, branch_entry = ?31
+             WHERE task_id = ?1 AND state = ?32",
             params![
                 r.task_id,
                 r.repo_cwd,
@@ -194,6 +209,10 @@ impl Store {
                 r.msg_seen_id,
                 r.stage_ms,
                 r.updated_ms,
+                r.gate_shell,
+                r.docs_done,
+                r.review_ref,
+                r.branch_entry,
                 expected_state,
             ],
         )? > 0)
@@ -235,5 +254,52 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A delivered (`sent`) message to one of `terminals` with id > after_id whose sender is not one of `terminals`, or a successful
+    /// `reply` action (actions.kind = 'reply', ok = 1) targeting one of them with ts_ms >= since_ms.
+    pub fn answered_since(
+        &self,
+        terminals: &[String],
+        after_id: i64,
+        since_ms: i64,
+    ) -> Result<bool> {
+        if terminals.is_empty() {
+            return Ok(false);
+        }
+        let ph = numbered_placeholders(terminals.len());
+        let after_idx = terminals.len() + 1;
+        let since_idx = terminals.len() + 1;
+        let mut binds: Vec<&dyn ToSql> = terminals.iter().map(|t| t as &dyn ToSql).collect();
+        binds.push(&after_id);
+        let message = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM messages
+                     WHERE to_t IN ({ph}) AND from_t NOT IN ({ph}) AND id > ?{after_idx}
+                       AND status = 'sent' LIMIT 1"
+                ),
+                binds.as_slice(),
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if message.is_some() {
+            return Ok(true);
+        }
+        binds.pop();
+        binds.push(&since_ms);
+        let reply = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM actions
+                     WHERE kind = 'reply' AND ok = 1 AND target IN ({ph}) AND ts_ms >= ?{since_idx} LIMIT 1"
+                ),
+                binds.as_slice(),
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(reply.is_some())
     }
 }

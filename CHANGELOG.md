@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-01
+
+### Thêm mới
+
+- Gate shell chọn được: `[workflow].gate_shell` (`cmd`, `pwsh`, `powershell`, `sh`, `bash`; bỏ trống = shell nền tảng) và `agm workflow submit --gate-shell`; agent không bao giờ chọn được shell (chỉ người dùng), và trên Windows `sh`/`bash` không bao giờ trỏ vào launcher WSL trong `%SystemRoot%`.
+- Bản ghi review: reviewer ghi `.agents/reviews/<ID>-<n>.md` và commit riêng tệp đó; commit chỉ chạm `.agents/` không còn kích hoạt một lượt gate mới.
+- Chạy lại gate sau bước docs: `[workflow].regate_after_docs` (mặc định bật) chạy lại gate khi HEAD đã đổi sau docs; gate fail chuyển `needs_attention`, không nâng tier và không sinh thêm thợ.
+- Tự cập nhật `BRANCHES.md` khi lượt chạy `ready`: `[workflow].update_branches` (mặc định tắt), `agm workflow submit --branch-entry REPO/SLUG` và `branch_entry` của `agm_workflow_submit`, đi qua đúng guard review 0.4.1; guard từ chối thì mở hộp thư kèm lệnh `agm branch set` thủ công và lượt chạy vẫn `ready`.
+- Tự tiếp tục lượt chạy `paused`: `[workflow].auto_resume = "answered"` (mặc định `"off"`) chỉ resume khi thợ đã trả lời (tin nhắn hoặc `reply` thành công); `needs_attention` không bao giờ tự resume.
+- Schema CSDL v7/v8: cột mới cho `task_runs` và chỉ mục FTS5 trigram cho `agm log --grep` (mẫu 3 ký tự trở lên, không phân biệt hoa thường theo Unicode; mẫu ngắn hơn vẫn dùng `LIKE` như trước).
+- Giải mã percent-encoding trong URI `skill://`: `%XX` được giải mã rồi kiểm lại từng đoạn trước khi chạm hệ tệp (`50%25.md` đọc được tệp `50%.md`).
+- Kỹ năng vận hành built-in `agm-worker-protocol`, `agm-reviewer-protocol`, `agm-branch-ready-protocol`: `[skills].builtin` (mặc định bật), phục vụ qua `skill://` và MCP prompts; `agm skills resolve` ghi chúng vào `AGM_HOME/skills/builtin-0.8.0`.
+- MCP `prompts`: `prompts/list` liệt kê một prompt cho mỗi kỹ năng (kể cả built-in) và `prompts/get` trả nội dung `SKILL.md`, có tham số tùy chọn `request`.
+
+### Thay đổi
+
+- Xoay vòng phiên Claude/Codex đã `manage` đứng yên chờ khi provider của phiên kế nhiệm bị budget `block` vượt ngưỡng cứng (ghi `rotation_wait`, không gửi yêu cầu bàn giao); không dừng hay ngắt phiên nào.
+- Dừng cây tiến trình trên Linux dùng pidfd: mở pidfd trước khi kiểm danh tính rồi mới gửi tín hiệu, nên PID bị tái sử dụng không bao giờ bị dừng nhầm; lỗi `pidfd_open` khác `ESRCH` thì không gửi tín hiệu.
+
+### Sửa lỗi
+
+- Đọc hạn mức Codex tự dừng tiến trình `codex app-server` do chính nó mở nếu tiến trình treo quá hạn (chỉ sau khi kiểm danh tính chính xác); mọi phiên Codex/Claude khác vẫn được bảo vệ.
+
 ## [0.7.0] - 2026-11-30
 
 ### Thêm mới

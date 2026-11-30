@@ -785,13 +785,19 @@ pub fn spawn_precheck(
 }
 
 /// Kiểm tra điều kiện mở phiên kế nhiệm cho Claude/Codex (không đòi hỏi `task` hay `template` như OpenCode worker).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit rotation context and policy inputs"
+)]
 pub fn spawn_successor_precheck(
     store: &Store,
+    cfg: &Config,
     task: Option<&str>,
     old_name: Option<&str>,
     old_addr: &str,
     rot_id: i64,
     spec: &LaunchSpec,
+    now: i64,
 ) -> Result<String> {
     if !std::path::Path::new(&spec.cwd).is_dir() {
         bail!("thư mục làm việc '{}' không còn tồn tại", spec.cwd);
@@ -800,6 +806,9 @@ pub fn spawn_successor_precheck(
         && let Some(reason) = crate::policy::spawn_blocked_by_budget(store, task_id)?
     {
         bail!("{reason}");
+    }
+    if let Some(reason) = crate::policy::successor_blocked(store, cfg, &spec.app, now)? {
+        return Err(ProviderBlocked(reason).into());
     }
     let live_names: std::collections::HashSet<String> = store
         .terminals(true)?
@@ -1389,7 +1398,7 @@ pub fn eligible_cleanups(store: &Store) -> Result<Vec<CleanupCandidate>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
-        .filter(|(c, _, _)| (!c.old_live) || (c.old_live && c.new_live))
+        .filter(|(c, _, _)| !c.old_live || c.new_live)
         .map(|(c, _, _)| c)
         .collect())
 }

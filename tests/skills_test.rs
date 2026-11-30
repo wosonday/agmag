@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use agmag::config::SkillsCfg;
 use agmag::skills::{self, Catalog, FrontMatter, ResourceError, SkillUri};
 use serde_json::{Value, json};
 
@@ -303,6 +304,69 @@ fn parse_uri_rejects_traversal_and_odd_chars() {
     }
 }
 
+#[test]
+fn parse_uri_decodes_percent_escapes() {
+    assert_eq!(
+        skills::parse_uri("skill://tdd/references/my%20notes.md").unwrap(),
+        SkillUri::File {
+            name: "tdd".into(),
+            rel: vec!["references".into(), "my notes.md".into()],
+        }
+    );
+    assert_eq!(
+        skills::parse_uri("skill://%74dd/SKILL.md").unwrap(),
+        SkillUri::File {
+            name: "tdd".into(),
+            rel: vec!["SKILL.md".into()],
+        }
+    );
+    assert_eq!(
+        skills::parse_uri("skill://tdd/references/50%25.md").unwrap(),
+        SkillUri::File {
+            name: "tdd".into(),
+            rel: vec!["references".into(), "50%.md".into()],
+        }
+    );
+    for uri in [
+        "skill://tdd/references/%4a.md",
+        "skill://tdd/references/%4A.md",
+    ] {
+        assert_eq!(
+            skills::parse_uri(uri).unwrap(),
+            SkillUri::File {
+                name: "tdd".into(),
+                rel: vec!["references".into(), "J.md".into()],
+            },
+            "{uri}"
+        );
+    }
+}
+
+#[test]
+fn parse_uri_rejects_bad_escapes() {
+    for uri in [
+        "skill://tdd/references/%",
+        "skill://tdd/references/%4",
+        "skill://tdd/references/%zz",
+        "skill://tdd/references/%2e%2e",
+        "skill://tdd/references/%2E",
+        "skill://tdd/references/a%2Fb",
+        "skill://tdd/references/a%5Cb",
+        "skill://tdd/references/a%3Ab",
+        "skill://tdd/references/a%00b",
+        "skill://tdd/references/a%0Ab",
+        "skill://tdd/references/a%FFb",
+        "skill://tdd/references/a%3Fb",
+        "skill://tdd/references/a%23b",
+    ] {
+        let result = skills::parse_uri(uri);
+        assert!(
+            matches!(result, Err(ResourceError::Invalid(_))),
+            "{uri:?}: {result:?}"
+        );
+    }
+}
+
 fn skill_with_references(root: &Path) -> (Catalog, PathBuf) {
     let dir = write_skill(root, "skill-directory", "name: tdd", "Body\r\n");
     let references = dir.join("references");
@@ -353,6 +417,18 @@ fn read_skill_md_and_reference() {
 }
 
 #[test]
+fn read_decoded_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, references) = skill_with_references(root.path());
+    std::fs::write(references.join("my notes.md"), "# My notes\n").unwrap();
+    let uri = "skill://tdd/references/my%20notes.md";
+    let content = skills::read_resource(&cat, uri).unwrap();
+    assert_eq!(content.uri, uri);
+    assert_eq!(content.mime_type, "text/markdown");
+    assert_eq!(content.text, "# My notes\n");
+}
+
+#[test]
 fn read_unknown_skill_or_missing_file_is_not_found() {
     let root = tempfile::tempdir().unwrap();
     let (cat, _) = skill_with_references(root.path());
@@ -388,8 +464,8 @@ fn read_index_json_lists_all_skills() {
     assert_eq!(
         index,
         json!({"skills": [
-            {"name": "alpha", "description": "A", "uri": "skill://alpha/SKILL.md", "dir": a},
-            {"name": "beta", "description": "B skill", "uri": "skill://beta/SKILL.md", "dir": b},
+            {"name": "alpha", "description": "A", "uri": "skill://alpha/SKILL.md", "dir": a, "builtin": false},
+            {"name": "beta", "description": "B skill", "uri": "skill://beta/SKILL.md", "dir": b, "builtin": false},
         ]}),
     );
 }
@@ -481,4 +557,173 @@ fn resolve_csv() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("nope") && error.contains("nada"), "{error}");
+}
+
+#[test]
+fn builtins_parse_and_are_named_after_their_dir() {
+    assert_eq!(skills::BUILTIN_SKILLS.len(), 3);
+    for (name, text) in skills::BUILTIN_SKILLS {
+        let fm = skills::parse_front_matter(text);
+        assert_eq!(fm.name.as_deref(), Some(name), "{name}");
+        assert!(
+            !fm.description.as_deref().unwrap_or("").trim().is_empty(),
+            "{name}"
+        );
+        assert!(skills::valid_skill_name(name), "{name}");
+    }
+}
+
+#[test]
+fn catalog_merges_builtins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("skills");
+    let disk = write_skill(
+        &root,
+        "agm-worker-protocol",
+        "name: agm-worker-protocol\ndescription: Disk copy",
+        "disk body",
+    );
+    write_skill(&root, "tdd", "name: tdd\ndescription: Test driven", "body");
+    let paths = vec![root.display().to_string()];
+
+    let cat = skills::catalog(&SkillsCfg {
+        paths: paths.clone(),
+        builtin: true,
+    });
+    assert_eq!(
+        cat.skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "agm-branch-ready-protocol",
+            "agm-reviewer-protocol",
+            "agm-worker-protocol",
+            "tdd"
+        ]
+    );
+    let worker = cat
+        .skills
+        .iter()
+        .find(|s| s.name == "agm-worker-protocol")
+        .unwrap();
+    assert!(worker.builtin.is_some());
+    assert_eq!(cat.shadowed.len(), 1);
+    assert_eq!(cat.shadowed[0].dir, disk);
+    assert!(
+        cat.warnings
+            .iter()
+            .any(|w| w.contains("shadowed by built-in")),
+        "{:?}",
+        cat.warnings
+    );
+
+    let cat = skills::catalog(&SkillsCfg {
+        paths,
+        builtin: false,
+    });
+    assert_eq!(
+        cat.skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["agm-worker-protocol", "tdd"]
+    );
+    assert!(cat.shadowed.is_empty());
+}
+
+#[test]
+fn read_builtin_resource() {
+    let cat = skills::catalog(&SkillsCfg {
+        paths: vec![],
+        builtin: true,
+    });
+    let embedded = skills::BUILTIN_SKILLS
+        .iter()
+        .find(|(name, _)| *name == "agm-worker-protocol")
+        .unwrap()
+        .1;
+    let content = skills::read_resource(&cat, "skill://agm-worker-protocol/SKILL.md").unwrap();
+    assert_eq!(content.text, embedded);
+    assert_eq!(content.mime_type, "text/markdown");
+    assert_eq!(content.uri, "skill://agm-worker-protocol/SKILL.md");
+
+    let result = skills::read_resource(&cat, "skill://agm-worker-protocol/references/x.md");
+    assert!(
+        matches!(result, Err(ResourceError::NotFound(_))),
+        "{result:?}"
+    );
+
+    let index: Value = serde_json::from_str(
+        &skills::read_resource(&cat, "skill://index.json")
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert_eq!(index["skills"][0]["builtin"], true);
+    assert_eq!(index["skills"][0]["dir"], "");
+}
+
+#[test]
+fn materialize_only_requested_builtins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builtin-0.8.0");
+    let mut cat = skills::catalog(&SkillsCfg {
+        paths: vec![],
+        builtin: true,
+    });
+    skills::materialize_builtins_where(&mut cat, &root, |_| false).unwrap();
+    assert!(!root.exists(), "no built-in requested, nothing written");
+    skills::materialize_builtins_where(&mut cat, &root, |n| n == "agm-worker-protocol").unwrap();
+    assert!(root.join("agm-worker-protocol/SKILL.md").is_file());
+    assert!(!root.join("agm-reviewer-protocol").exists());
+}
+
+#[test]
+fn materialize_writes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builtin-0.8.0");
+    let mut cat = skills::catalog(&SkillsCfg {
+        paths: vec![],
+        builtin: true,
+    });
+    let embedded = skills::BUILTIN_SKILLS
+        .iter()
+        .find(|(name, _)| *name == "agm-worker-protocol")
+        .unwrap()
+        .1;
+    let target = root.join("agm-worker-protocol/SKILL.md");
+    skills::materialize_builtins(&mut cat, &root).unwrap();
+    {
+        let skill = cat
+            .skills
+            .iter()
+            .find(|s| s.name == "agm-worker-protocol")
+            .unwrap();
+        assert_eq!(skill.dir, root.join("agm-worker-protocol"));
+        assert_eq!(skill.skill_md, target);
+        assert_eq!(skill.builtin, Some(embedded));
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), embedded);
+
+    let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    skills::materialize_builtins(&mut cat, &root).unwrap();
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().modified().unwrap(),
+        modified,
+        "an identical file must not be rewritten"
+    );
+
+    std::fs::write(&target, "stale\n").unwrap();
+    skills::materialize_builtins(&mut cat, &root).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), embedded);
+    assert_eq!(
+        cat.skills
+            .iter()
+            .find(|s| s.name == "agm-worker-protocol")
+            .unwrap()
+            .skill_md,
+        target
+    );
 }

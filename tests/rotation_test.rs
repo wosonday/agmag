@@ -4,9 +4,9 @@ use std::cell::RefCell;
 
 use agmag::config::Config;
 use agmag::git::Git;
-use agmag::model::{ContextSnapshot, Source};
+use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source};
 use agmag::rotation;
-use agmag::store::{Store, TerminalRow};
+use agmag::store::{BudgetRow, Store, TerminalRow};
 use anyhow::Result;
 use common::{FakeHc, PROVIDER_SCOPE, provider_block_config, seed_provider_block};
 
@@ -725,6 +725,116 @@ fn claude_managed_rotation_done_status_handoff_no_kill_and_inherits_launch() -> 
 
     // Phiên cũ `handed_off` không bao giờ tự xoay vòng lần nữa.
     assert!(!rotation::start(&store, "t1", None, false, 5_000)?);
+    Ok(())
+}
+
+#[test]
+fn managed_rotation_waits_while_successor_provider_blocked() -> Result<()> {
+    let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    go_idle(&store, 5);
+    let cfg = Config::builtin();
+    let hc = interactive_hc("claude-code", "idle");
+    let git = FakeGit::default();
+    block_claude_successor(&store, 1_000)?;
+
+    for now in [1_000, 2_000] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "pending");
+    }
+    assert!(hc.calls.borrow().is_empty());
+    assert!(!tmp.path().join(".agents/handoff").exists());
+    assert_one_rotation_wait(&store)?;
+
+    assert!(store.rm_budget("provider:claude:300")?);
+    rotation::tick(&store, &cfg, &hc, &git, 3_000)?;
+    assert_eq!(state(&store), "requested");
+    let calls = hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send t1 "), "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("kill ") || c.starts_with("interrupt "))
+    );
+    Ok(())
+}
+
+#[test]
+fn handoff_ready_waits_while_blocked() -> Result<()> {
+    let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    go_idle(&store, 5);
+    let cfg = Config::builtin();
+    let hc = interactive_hc("claude-code", "idle");
+    let git = FakeGit::default();
+    rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
+    assert_eq!(state(&store), "requested");
+    let rel: String = store
+        .conn()
+        .query_row("SELECT handoff_path FROM rotations", [], |r| r.get(0))?;
+    std::fs::write(
+        tmp.path().join(rel),
+        "rotation_id: 1\nCompleted work and next steps.\n<!-- agm:handoff-done -->\n",
+    )?;
+    go_idle(&store, 6);
+    hc.health.borrow_mut().busy.push("ram 99% > 95%".into());
+    rotation::tick(&store, &cfg, &hc, &git, 2_000)?;
+    assert_eq!(state(&store), "handoff_ready");
+    hc.health.borrow_mut().busy.clear();
+
+    block_claude_successor(&store, 3_000)?;
+    for now in [3_000, 4_000] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "handoff_ready");
+    }
+    assert!(!hc.calls.borrow().iter().any(|c| c.starts_with("run ")));
+    assert_one_rotation_wait(&store)?;
+
+    assert!(store.rm_budget("provider:claude:300")?);
+    rotation::tick(&store, &cfg, &hc, &git, 5_000)?;
+    assert_eq!(state(&store), "awaiting_link");
+    let calls = hc.calls.borrow();
+    assert_eq!(calls.iter().filter(|c| c.starts_with("run ")).count(), 1);
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("kill ") || c.starts_with("interrupt "))
+    );
+    Ok(())
+}
+
+fn block_claude_successor(store: &Store, now: i64) -> Result<()> {
+    store.set_budget(&BudgetRow {
+        scope: "provider:claude:300".into(),
+        unit: "percent".into(),
+        soft: 80.0,
+        hard: 95.0,
+        action: "block".into(),
+    })?;
+    store.insert_quota(&QuotaSnapshot {
+        provider: "claude".into(),
+        ts_ms: now,
+        windows: vec![QuotaWindow {
+            window_minutes: 300,
+            used_percent: 97.0,
+            resets_at_s: now / 1_000 + 18_000,
+        }],
+    })
+}
+
+fn assert_one_rotation_wait(store: &Store) -> Result<()> {
+    let mut waits = store
+        .conn()
+        .prepare("SELECT actor, target, detail, ok FROM actions WHERE kind = 'rotation_wait'")?;
+    let mut rows = waits.query([])?;
+    let row = rows.next()?.expect("rotation wait action");
+    assert_eq!(row.get::<_, String>("actor")?, agmag::policy::POLICY_ACTOR);
+    assert_eq!(row.get::<_, String>("target")?, "t1");
+    assert!(
+        row.get::<_, String>("detail")?
+            .contains("exceeded the hard limit")
+    );
+    assert!(!row.get::<_, bool>("ok")?);
+    assert!(rows.next()?.is_none(), "duplicate rotation wait action");
     Ok(())
 }
 

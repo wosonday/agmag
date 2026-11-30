@@ -30,6 +30,10 @@ fn run(task_id: &str) -> TaskRun {
         stage_ms: 600,
         created_ms: 700,
         updated_ms: 800,
+        gate_shell: None,
+        docs_done: false,
+        review_ref: None,
+        branch_entry: None,
     }
 }
 
@@ -120,6 +124,28 @@ fn cas_never_changes_created_ms_or_task_id() -> anyhow::Result<()> {
 }
 
 #[test]
+fn new_columns_round_trip_and_cas() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut row = run("abc");
+    row.gate_shell = Some("pwsh".into());
+    row.docs_done = true;
+    row.review_ref = Some(".agents/reviews/abc-1.md@0123456789ab".into());
+    row.branch_entry = Some("repo/abc".into());
+    store.insert_task_run(&row)?;
+    assert_eq!(store.task_run("abc")?, Some(row.clone()));
+
+    let mut changed = row.clone();
+    changed.state = "spawning".into();
+    changed.gate_shell = Some("cmd".into());
+    changed.docs_done = false;
+    changed.review_ref = Some(".agents/reviews/abc-2.md@abcdef012345".into());
+    changed.branch_entry = Some("repo/other".into());
+    assert!(store.cas_task_run(&changed, "queued")?);
+    assert_eq!(store.task_run("abc")?, Some(changed));
+    Ok(())
+}
+
+#[test]
 fn max_message_id_and_messages_from_since() -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;
     assert_eq!(store.max_message_id()?, 0);
@@ -151,6 +177,60 @@ fn max_message_id_and_messages_from_since() -> anyhow::Result<()> {
             .messages_from_since(&["t1') OR 1=1 --".into()], 0)?
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn answered_since_rules() -> anyhow::Result<()> {
+    let msg = |from: &str, to: &str| MessageRow {
+        ts_ms: 100,
+        from: from.into(),
+        to: to.into(),
+        kind: "BÁO CÁO".into(),
+        status: "sent".into(),
+        ..Default::default()
+    };
+
+    let store = Store::open_in_memory()?;
+    let watermark = store.add_message(&msg("ceo", "t1"))?;
+    assert!(store.answered_since(&["t1".into()], watermark - 1, 0)?);
+    assert!(!store.answered_since(&["t1".into()], watermark, 0)?);
+
+    // A message that never reached the terminal (send failed or still queued) is no answer.
+    for status in ["failed", "queued"] {
+        let store = Store::open_in_memory()?;
+        let id = store.add_message(&MessageRow {
+            status: status.into(),
+            ..msg("ceo", "t1")
+        })?;
+        assert!(
+            !store.answered_since(&["t1".into()], id - 1, 0)?,
+            "{status}"
+        );
+    }
+
+    // A message from the terminal itself is not an answer.
+    let store = Store::open_in_memory()?;
+    let own = store.add_message(&msg("t1", "t1"))?;
+    assert!(!store.answered_since(&["t1".into()], own - 1, 0)?);
+
+    // Address and name are both accepted.
+    let store = Store::open_in_memory()?;
+    let named = store.add_message(&msg("ceo", "w-a"))?;
+    assert!(store.answered_since(&["t1".into(), "w-a".into()], named - 1, 0)?);
+    assert!(!store.answered_since(&["t1".into()], named - 1, 0)?);
+
+    // A successful reply counts from `since_ms`; a failed one never counts.
+    let store = Store::open_in_memory()?;
+    store.add_message(&msg("ceo", "t1"))?;
+    store.log_action("user", "reply", "t1", "yes", true, 500)?;
+    assert!(store.answered_since(&["t1".into()], 1, 500)?);
+    assert!(!store.answered_since(&["t1".into()], 1, 501)?);
+    assert!(!store.answered_since(&["other".into()], 1, 500)?);
+
+    let store = Store::open_in_memory()?;
+    store.log_action("user", "reply", "t1", "no", false, 500)?;
+    assert!(!store.answered_since(&["t1".into()], 1, 500)?);
     Ok(())
 }
 

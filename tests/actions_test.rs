@@ -1186,11 +1186,25 @@ fn reply_only_to_agent_questions_and_done_dismisses() -> Result<()> {
 
 #[test]
 fn spawn_successor_precheck_allows_no_task_and_checks_budget() -> Result<()> {
+    use agmag::model::{QuotaSnapshot, QuotaWindow};
+    use agmag::store::BudgetRow;
+
     let tmp = tempfile::tempdir()?;
     let cwd = tmp.path().to_string_lossy().to_string();
     let store = Store::open_in_memory()?;
     let spec = agmag::launch::parse_launch_spec("codex", &["codex".into()], &cwd)?;
-    let name = actions::spawn_successor_precheck(&store, None, Some("main-codex"), "t1", 5, &spec)?;
+    let cfg = Config::builtin();
+    let now = 1_000;
+    let name = actions::spawn_successor_precheck(
+        &store,
+        &cfg,
+        None,
+        Some("main-codex"),
+        "t1",
+        5,
+        &spec,
+        now,
+    )?;
     assert_eq!(name, "main-codex-r1");
     store.set_budget(&agmag::store::BudgetRow {
         scope: "task:x".into(),
@@ -1199,7 +1213,38 @@ fn spawn_successor_precheck_allows_no_task_and_checks_budget() -> Result<()> {
         hard: 0.0,
         action: "notify".into(),
     })?;
-    assert!(actions::spawn_successor_precheck(&store, Some("x"), None, "t1", 5, &spec).is_err());
+    assert!(
+        actions::spawn_successor_precheck(&store, &cfg, Some("x"), None, "t1", 5, &spec, now)
+            .is_err()
+    );
+    store.set_budget(&BudgetRow {
+        scope: "provider:codex:300".into(),
+        unit: "percent".into(),
+        soft: 80.0,
+        hard: 95.0,
+        action: "block".into(),
+    })?;
+    store.insert_quota(&QuotaSnapshot {
+        provider: "codex".into(),
+        ts_ms: now,
+        windows: vec![QuotaWindow {
+            window_minutes: 300,
+            used_percent: 97.0,
+            resets_at_s: 18_001,
+        }],
+    })?;
+    let err = actions::spawn_successor_precheck(
+        &store,
+        &cfg,
+        None,
+        Some("main-codex"),
+        "t1",
+        5,
+        &spec,
+        now,
+    )
+    .expect_err("fresh Codex quota over the hard limit must block");
+    assert!(err.to_string().contains("exceeded the hard limit"), "{err}");
     Ok(())
 }
 

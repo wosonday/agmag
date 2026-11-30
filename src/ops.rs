@@ -164,6 +164,7 @@ pub fn daemon_loop(
     });
     let hc = HcCli::default();
     let git = GitCli;
+    let mut workflow = agmag::workflow::Engine::new(Box::new(agmag::workflow::gate::ShellGate));
     eprintln!("agm daemon: watching (every {interval}s). Ctrl+C to stop.");
     let mut last: Option<std::time::Instant> = None;
     loop {
@@ -200,6 +201,7 @@ pub fn daemon_loop(
             report("ghép terminal", correlate::link_all(store).map(|_| ()));
             report("policy", policy::tick(store, cfg, &hc, now));
             report("xoay vòng", rotation::tick(store, cfg, &hc, &git, now));
+            report("workflow", workflow.tick(store, cfg, &hc, &git, now));
         }
     }
 }

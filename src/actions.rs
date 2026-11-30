@@ -455,7 +455,9 @@ pub fn normalize_done_kind(input: &str) -> Option<String> {
 /// Validate and normalize a `--source` filter value.
 pub fn normalize_done_source(input: &str) -> Option<String> {
     match input.to_ascii_lowercase().as_str() {
-        "message" | "context" | "rotation" | "blocked" => Some(input.to_ascii_lowercase()),
+        "message" | "context" | "rotation" | "blocked" | "workflow" => {
+            Some(input.to_ascii_lowercase())
+        }
         _ => None,
     }
 }

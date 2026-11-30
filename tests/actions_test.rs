@@ -1460,6 +1460,14 @@ fn dismiss_done_bulk_range_skips_blocked_done_missing() -> anyhow::Result<()> {
 }
 
 #[test]
+fn done_source_accepts_workflow() {
+    assert_eq!(
+        agmag::actions::normalize_done_source("Workflow"),
+        Some("workflow".into())
+    );
+}
+
+#[test]
 fn dismiss_done_filters_kind_terminal_source_and_blocked_rules() -> anyhow::Result<()> {
     use agmag::actions::{DoneFilters, dismiss_done, normalize_done_kind};
     use agmag::store::Store;

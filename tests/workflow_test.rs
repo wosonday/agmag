@@ -1668,6 +1668,15 @@ fn reviewer_and_docs_can_pause_and_time_out() -> Result<()> {
 }
 
 #[test]
+fn daemon_loop_ticks_workflow_after_rotation() {
+    let src = include_str!("../src/ops.rs");
+    let rotation = src.find("rotation::tick(").expect("rotation tick");
+    let workflow = src.find("workflow.tick(").expect("workflow tick");
+    assert!(rotation < workflow);
+    assert!(src.contains("ShellGate"));
+}
+
+#[test]
 fn workflow_source_has_no_direct_kill() {
     for source in [
         include_str!("../src/workflow/mod.rs"),

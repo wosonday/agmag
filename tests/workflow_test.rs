@@ -2095,6 +2095,20 @@ fn auto_resume_off_keeps_paused() -> Result<()> {
     Ok(())
 }
 
+/// The validator accepts " Answered " (trimmed, case-insensitive); the engine must agree.
+fn auto_resume_answered_by_message_normalised() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = " Answered ".into();
+    f.cfg.workflow.validate()?;
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    Ok(())
+}
+
 #[test]
 fn auto_resume_answered_by_message() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
@@ -2106,6 +2120,7 @@ fn auto_resume_answered_by_message() -> Result<()> {
     f.tick()?;
     let row = f.row()?;
     assert_eq!(row.state, "working");
+    auto_resume_answered_by_message_normalised()?;
     assert_eq!(row.paused_from, None);
     let (actor, detail): (String, String) = f.store.conn().query_row(
         "SELECT actor, detail FROM actions WHERE kind = 'workflow_resume'",

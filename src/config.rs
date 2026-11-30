@@ -388,11 +388,16 @@ impl WorkflowCfg {
         if !self.worktree_root.is_empty() && !Path::new(&self.worktree_root).is_absolute() {
             anyhow::bail!("worktree_root must be an absolute path or empty");
         }
-        if crate::workflow::GateShell::parse(&self.gate_shell).is_none() {
-            anyhow::bail!(
+        match crate::workflow::GateShell::parse(&self.gate_shell) {
+            None => anyhow::bail!(
                 "gate_shell = {:?} must be empty or one of cmd, pwsh, powershell, sh, bash",
                 self.gate_shell
-            );
+            ),
+            #[cfg(not(windows))]
+            Some(crate::workflow::GateShell::Cmd) => {
+                anyhow::bail!("gate_shell = \"cmd\" is only available on Windows")
+            }
+            _ => {}
         }
         let auto_resume = self.auto_resume.trim();
         if !["off", "answered"]

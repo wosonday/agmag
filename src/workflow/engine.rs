@@ -253,7 +253,13 @@ fn advance(
 }
 
 fn maybe_auto_resume(store: &Store, cfg: &Config, run: &mut TaskRun, now: i64) -> Result<()> {
-    if cfg.workflow.auto_resume != "answered" {
+    // Same normalisation as `WorkflowCfg::validate` (trimmed, ASCII case-insensitive).
+    if !cfg
+        .workflow
+        .auto_resume
+        .trim()
+        .eq_ignore_ascii_case("answered")
+    {
         return Ok(());
     }
     let Some(stage) = run.paused_from.clone() else {

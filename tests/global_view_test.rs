@@ -8,7 +8,7 @@ use agmag::board::global::{
 use agmag::board::global_view::draw_global;
 use agmag::board::theme::{ThemeName, theme};
 use agmag::config::Config;
-use agmag::dashboard::{Section, Snapshot, TermView, snapshot};
+use agmag::dashboard::{Section, Snapshot, TermView, WorkflowView, snapshot};
 use agmag::report::QuotaRow;
 use agmag::store::{InboxRow, MessageRow, Store};
 use ratatui::Terminal;
@@ -543,11 +543,89 @@ fn ascii_mode_no_box_drawing() {
 
 #[test]
 fn bridged_sections_render_titles_and_body() {
-    let d = data(&[Section::Usage, Section::Budgets, Section::System]);
+    let d = data(&[
+        Section::Usage,
+        Section::Budgets,
+        Section::System,
+        Section::Workflows,
+    ]);
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((140, 40), &state, &d, false);
-    for title in ["Usage", "Budgets", "System"] {
+    for title in ["Usage", "Budgets", "System", "Workflows"] {
         assert!(has(&buf, title), "missing title {title:?}:\n{}", text(&buf));
+    }
+}
+
+fn workflow(task_id: &str, state: &str) -> WorkflowView {
+    WorkflowView {
+        task_id: task_id.into(),
+        tier: "mid".into(),
+        attempt: 1,
+        state: state.into(),
+        terminal: "worker-1".into(),
+        age_s: 30,
+        last_error: None,
+    }
+}
+
+#[test]
+fn workflows_panel_renders_at_110() {
+    let mut d = data(&[Section::Workflows]);
+    d.snap
+        .as_mut()
+        .unwrap()
+        .workflows
+        .push(workflow("abc", "gate_checking"));
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, false);
+    let (_, _, _, _) = panel_rect(&buf, "Workflows");
+    assert!(has(&buf, "abc"), "missing task id:\n{}", text(&buf));
+    assert!(has(&buf, "gate_checking"), "missing state:\n{}", text(&buf));
+}
+
+#[test]
+fn workflows_panel_ascii_mode_has_no_box_drawing() {
+    let mut d = data(&[Section::Workflows]);
+    d.snap
+        .as_mut()
+        .unwrap()
+        .workflows
+        .push(workflow("abc", "gate_checking"));
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, true);
+    let all = text(&buf);
+    for ch in "╭╮╰╯│─┌┐└┘├┤┬┴┼▸●✓✗→⏎█░◐".chars() {
+        assert!(
+            !all.contains(ch),
+            "unicode glyph {ch:?} in ascii mode:\n{all}"
+        );
+    }
+}
+
+#[test]
+fn workflows_with_terminals_and_inbox_fit_110x40() {
+    let mut d = data(&[Section::Terminals, Section::Inbox, Section::Workflows]);
+    let snap = d.snap.as_mut().unwrap();
+    snap.terminals.push(terminal("t1", "worker-1"));
+    snap.inbox.push(InboxRow {
+        id: 1,
+        ts_ms: NOW,
+        terminal: Some("t1".into()),
+        kind: Some("HỎI".into()),
+        text: "hello".into(),
+        ..InboxRow::default()
+    });
+    snap.workflows.push(workflow("abc", "gate_checking"));
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    for size in [(110, 40), (60, 20)] {
+        let buf = render(size, &state, &d, false);
+        for title in ["Terminals", "Inbox", "Workflows"] {
+            assert!(
+                has(&buf, title),
+                "missing title {title:?} at {size:?}:\n{}",
+                text(&buf)
+            );
+        }
     }
 }
 

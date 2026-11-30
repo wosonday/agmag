@@ -18,7 +18,7 @@ fn opening_migrated_db_does_not_wait_for_write_lock() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
     let has_effort: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort')",
         [],
@@ -135,7 +135,7 @@ fn migrates_v1_to_v2() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
     let has_effort: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort')",
         [],
@@ -163,7 +163,7 @@ fn migrates_v2_to_v3_idempotently() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
     let has_effort: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort')",
         [],
@@ -188,7 +188,7 @@ fn migrates_v2_to_v3_idempotently() -> anyhow::Result<()> {
 }
 
 #[test]
-fn migrates_v4_to_v5_and_keeps_v4_data() -> anyhow::Result<()> {
+fn migrates_v4_to_latest_and_keeps_v4_data() -> anyhow::Result<()> {
     use agmag::store::ApprovalGrant;
 
     let tmp = tempfile::tempdir()?;
@@ -215,7 +215,7 @@ fn migrates_v4_to_v5_and_keeps_v4_data() -> anyhow::Result<()> {
     let v: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
     let has_table: bool = store.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approval_grants')",
         [],
@@ -250,6 +250,110 @@ fn migrates_v4_to_v5_and_keeps_v4_data() -> anyhow::Result<()> {
             .map(|g| g.id),
         Some(id)
     );
+    Ok(())
+}
+
+#[test]
+fn migrates_v5_to_v6_and_keeps_v5_data() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    {
+        let c = rusqlite::Connection::open(&path)?;
+        c.execute_batch(include_str!("../src/store/schema.sql"))?;
+        c.execute_batch(include_str!("../src/store/schema_v2.sql"))?;
+        c.execute_batch(include_str!("../src/store/schema_v3.sql"))?;
+        c.execute_batch("ALTER TABLE sessions ADD COLUMN effort TEXT;")?;
+        c.execute_batch(include_str!("../src/store/schema_v5.sql"))?;
+        c.execute_batch(
+            "PRAGMA user_version = 5;
+             INSERT INTO sessions(source, path, effort) VALUES ('codex', 'v5-kept.jsonl', 'high');
+             INSERT INTO actions(ts_ms, actor, kind, target, detail, ok)
+                 VALUES (10, 'user', 'spawn', 't1', 'v5-kept-action', 1);
+             INSERT INTO approval_grants(lane, task, action, approved_by, approved_ms, reason)
+                 VALUES ('lane-a', 'task-a', 'spawn_worker', 'user', 10, 'v5-kept-grant');",
+        )?;
+        let has_runs: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_runs')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!has_runs);
+    }
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, 6);
+    for (kind, name) in [
+        ("table", "task_runs"),
+        ("index", "idx_task_runs_state"),
+        ("index", "idx_actions_ts"),
+        ("index", "idx_messages_task"),
+    ] {
+        let exists: bool = store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            [kind, name],
+            |r| r.get(0),
+        )?;
+        assert!(exists, "missing {kind} {name}");
+    }
+    let session: (String, String, String) =
+        store
+            .conn()
+            .query_row("SELECT source, path, effort FROM sessions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+    assert_eq!(
+        session,
+        ("codex".into(), "v5-kept.jsonl".into(), "high".into())
+    );
+    let action: (i64, String, String, String, String, i64) = store.conn().query_row(
+        "SELECT ts_ms, actor, kind, target, detail, ok FROM actions",
+        [],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        action,
+        (
+            10,
+            "user".into(),
+            "spawn".into(),
+            "t1".into(),
+            "v5-kept-action".into(),
+            1
+        )
+    );
+    let grants = store.approval_grants(false, 100)?;
+    assert_eq!(grants.len(), 1);
+    let grant = &grants[0];
+    assert_eq!(grant.lane.as_deref(), Some("lane-a"));
+    assert_eq!(grant.task.as_deref(), Some("task-a"));
+    assert_eq!(grant.action, "spawn_worker");
+    assert_eq!(grant.approved_by, "user");
+    assert_eq!(grant.approved_ms, 10);
+    assert_eq!(grant.reason, "v5-kept-grant");
+    Ok(())
+}
+
+#[test]
+fn v6_open_is_idempotent() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    drop(Store::open(&path)?);
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, 6);
     Ok(())
 }
 

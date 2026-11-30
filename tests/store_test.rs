@@ -178,7 +178,7 @@ fn open_creates_file() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     assert_eq!(
         store
@@ -308,6 +308,7 @@ fn dedupe_is_scoped_to_session_and_no_future_tables_exist() -> anyhow::Result<()
             "rotations",
             "sessions",
             "settings",
+            "task_runs",
             "terminals",
             "turns",
             "usage"
@@ -339,7 +340,7 @@ fn concurrent_open_on_fresh_db_all_succeed() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     Ok(())
 }

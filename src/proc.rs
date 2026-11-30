@@ -1,6 +1,7 @@
 //! Plan and terminate process trees while protecting Claude Code and Codex.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Child;
@@ -29,6 +30,11 @@ fn protected_agent(node: &ProcNode) -> Option<&'static str> {
 
 /// Validate the entire tree and return its PIDs in child-before-parent order.
 pub fn plan_kill(nodes: &[ProcNode], root: u32, root_start: Option<u64>) -> Result<Vec<u32>> {
+    let root_node = find_root(nodes, root, root_start)?;
+    plan_tree(nodes, root_node, false)
+}
+
+fn find_root(nodes: &[ProcNode], root: u32, root_start: Option<u64>) -> Result<&ProcNode> {
     let root_node = nodes
         .iter()
         .find(|node| node.pid == root)
@@ -37,6 +43,35 @@ pub fn plan_kill(nodes: &[ProcNode], root: u32, root_start: Option<u64>) -> Resu
         root_start.is_none_or(|start| start == root_node.start_time),
         "process {root} has a different start time (PID reused)"
     );
+    Ok(root_node)
+}
+
+fn plan_kill_owned_app_server(
+    nodes: &[ProcNode],
+    root: u32,
+    root_start: u64,
+    owner_pid: u32,
+    argv: &[OsString],
+) -> Result<Vec<u32>> {
+    let root_node = find_root(nodes, root, Some(root_start))?;
+    ensure!(
+        root_node.parent == Some(owner_pid)
+            && matches!(root_node.name.as_str(), "codex" | "codex.exe")
+            && protected_agent(root_node) == Some("codex")
+            && matches!(argv, [program, subcommand, transport]
+                if !program.is_empty() && subcommand == "app-server" && transport == "--stdio"),
+        "process {root} is not an owned codex app-server"
+    );
+    let plan = plan_tree(nodes, root_node, true)?;
+    check_plan_identities(nodes, &plan)?;
+    Ok(plan)
+}
+
+fn plan_tree(
+    nodes: &[ProcNode],
+    root_node: &ProcNode,
+    allow_protected_root: bool,
+) -> Result<Vec<u32>> {
     let mut children: HashMap<u32, Vec<&ProcNode>> = HashMap::new();
     for node in nodes {
         if let Some(parent) = node.parent {
@@ -51,7 +86,9 @@ pub fn plan_kill(nodes: &[ProcNode], root: u32, root_start: Option<u64>) -> Resu
         if !visited.insert(node.pid) {
             continue;
         }
-        if let Some(agent) = protected_agent(node) {
+        if !(allow_protected_root && node.pid == root_node.pid)
+            && let Some(agent) = protected_agent(node)
+        {
             anyhow::bail!("refusing to kill process {} ({agent})", node.pid);
         }
         order.push(node.pid);
@@ -133,6 +170,11 @@ pub struct KillReport {
 
 fn checked_plan(nodes: &[ProcNode], pid: u32, start_time: Option<u64>) -> Result<Vec<u32>> {
     let plan = plan_kill(nodes, pid, start_time)?;
+    check_plan_identities(nodes, &plan)?;
+    Ok(plan)
+}
+
+fn check_plan_identities(nodes: &[ProcNode], plan: &[u32]) -> Result<()> {
     let planned: HashSet<_> = plan.iter().copied().collect();
     for node in nodes.iter().filter(|node| planned.contains(&node.pid)) {
         // A missing command line can hide an agent hosted by Node or Bun.
@@ -147,7 +189,7 @@ fn checked_plan(nodes: &[ProcNode], pid: u32, start_time: Option<u64>) -> Result
             node.name
         );
     }
-    Ok(plan)
+    Ok(())
 }
 
 /// Stop a checked tree and report which original process identities are still running.
@@ -465,6 +507,182 @@ pub fn kill_child_tree(child: &mut Child) -> Option<KillReport> {
     }
     let _ = child.try_wait();
     Some(report)
+}
+
+/// Stop the quota app-server spawned by this fetch after verifying its owned child identity.
+pub(crate) fn kill_owned_codex_app_server(child: &mut Child) -> Option<KillReport> {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return None;
+    }
+    let pid = child.id();
+    let root_pid = Pid::from_u32(pid);
+    let system = process_table().ok()?;
+    let root = system.process(root_pid)?;
+    root.exe()?;
+
+    #[cfg(windows)]
+    let start = {
+        use std::os::windows::io::AsRawHandle;
+        windows_process_start(child.as_raw_handle())?
+    };
+    #[cfg(not(windows))]
+    let start = root.start_time();
+
+    let plan = plan_kill_owned_app_server(
+        &read_nodes(&system),
+        pid,
+        start,
+        std::process::id(),
+        root.cmd(),
+    )
+    .ok()?;
+    let (_, descendants) = plan.split_last()?;
+
+    let confirm_root = || {
+        let mut live = System::new().ok()?;
+        live.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[root_pid]),
+            true,
+            refresh_kind(),
+        );
+        let current = live.process(root_pid)?;
+        (is_alive(current)
+            && current.start_time() == start
+            && current.parent() == root.parent()
+            && current.name() == root.name()
+            && current.exe() == root.exe()
+            && current.cmd() == root.cmd())
+        .then_some(())
+    };
+    confirm_root()?;
+    let mut report = if !descendants.is_empty() {
+        let report = terminate_plan(&system, descendants.iter().copied()).ok()?;
+        confirm_root()?;
+        report
+    } else {
+        KillReport {
+            killed: Vec::new(),
+            survivors: Vec::new(),
+        }
+    };
+
+    // The Windows handle and the unreaped Unix child both keep the root PID reserved.
+    child.kill().ok()?;
+    child.wait().ok()?;
+    report.killed.push(pid);
+    Some(report)
+}
+
+#[cfg(test)]
+mod owned_app_server_tests {
+    use super::{ProcNode, plan_kill, plan_kill_owned_app_server};
+    use std::ffi::OsString;
+
+    fn node(pid: u32, parent: Option<u32>, name: &str, cmd: &str) -> ProcNode {
+        ProcNode {
+            pid,
+            parent,
+            name: name.into(),
+            exe: None,
+            cmd: cmd.into(),
+            start_time: 100,
+        }
+    }
+
+    fn app_server(name: &str) -> ProcNode {
+        node(2, Some(1), name, &format!("{name} app-server --stdio"))
+    }
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn owned_app_server_plan_visits_descendants_before_root() -> anyhow::Result<()> {
+        for name in ["codex", "codex.exe"] {
+            let nodes = [
+                app_server(name),
+                node(3, Some(2), "worker", ""),
+                node(4, Some(3), "worker", ""),
+                node(5, Some(1), "claude", "claude"),
+            ];
+            let args = argv(&[name, "app-server", "--stdio"]);
+            assert_eq!(
+                plan_kill_owned_app_server(&nodes, 2, 100, 1, &args)?,
+                [4, 3, 2]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owned_app_server_plan_refuses_a_different_parent() {
+        let args = argv(&["codex", "app-server", "--stdio"]);
+        assert!(plan_kill_owned_app_server(&[app_server("codex")], 2, 100, 9, &args).is_err());
+    }
+
+    #[test]
+    fn owned_app_server_plan_requires_exact_arguments() {
+        for args in [
+            &["codex"][..],
+            &["codex", "exec", "app-server --stdio"],
+            &["codex", "app-server --stdio"],
+            &["codex", "app-server", "--stdio", "--extra"],
+        ] {
+            let root = node(2, Some(1), "codex", &args.join(" "));
+            assert!(
+                plan_kill_owned_app_server(&[root], 2, 100, 1, &argv(args)).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_app_server_plan_refuses_other_names_and_codex_desktop() {
+        let args = argv(&["codex", "app-server", "--stdio"]);
+        let other = app_server("worker");
+        let mut desktop = app_server("codex");
+        desktop.exe = Some("/Applications/Codex.app/Contents/MacOS/codex".into());
+        for root in [other, desktop] {
+            assert!(plan_kill_owned_app_server(&[root], 2, 100, 1, &args).is_err());
+        }
+    }
+
+    #[test]
+    fn owned_app_server_plan_refuses_unknown_or_mismatched_start() {
+        let args = argv(&["codex", "app-server", "--stdio"]);
+        assert!(plan_kill_owned_app_server(&[app_server("codex")], 2, 99, 1, &args).is_err());
+        let mut root = app_server("codex");
+        root.start_time = 0;
+        assert!(plan_kill_owned_app_server(&[root], 2, 0, 1, &args).is_err());
+    }
+
+    #[test]
+    fn owned_app_server_plan_refuses_protected_or_unverifiable_descendants() {
+        let args = argv(&["codex", "app-server", "--stdio"]);
+        for descendant in [
+            app_server("codex"),
+            node(4, Some(3), "codex", "codex"),
+            node(4, Some(3), "claude", "claude"),
+            node(4, Some(3), "node", ""),
+        ] {
+            let nodes = [
+                app_server("codex"),
+                node(3, Some(2), "worker", ""),
+                ProcNode {
+                    pid: 4,
+                    parent: Some(3),
+                    ..descendant
+                },
+            ];
+            assert!(plan_kill_owned_app_server(&nodes, 2, 100, 1, &args).is_err());
+        }
+    }
+
+    #[test]
+    fn general_plan_still_refuses_app_server() {
+        assert!(plan_kill(&[app_server("codex")], 2, Some(100)).is_err());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

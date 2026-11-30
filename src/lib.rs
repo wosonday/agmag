@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod dashboard;
 pub mod git;
 pub mod hc;
+pub mod history;
 pub mod hook;
 pub mod ingest;
 pub mod launch;

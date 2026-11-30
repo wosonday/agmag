@@ -74,16 +74,25 @@ enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
-    /// Show conversation turns for a session ID prefix
+    /// Show conversation turns for a session ID prefix, or search actions, messages and workflow errors
     Log {
-        /// Session ID or unique prefix
-        session: String,
-        /// Maximum number of turns to show
+        /// Session ID or unique prefix (omit to search with --grep/--task/--kind)
+        session: Option<String>,
+        /// Maximum number of results to show
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Print each turn's original log line (Codex/Claude only)
         #[arg(long)]
         full: bool,
+        /// Search actions, messages and workflow errors for this substring
+        #[arg(long)]
+        grep: Option<String>,
+        /// Filter by task ID
+        #[arg(long)]
+        task: Option<String>,
+        /// Filter by kind (English message aliases accepted)
+        #[arg(long)]
+        kind: Option<String>,
     },
     /// Monitor hc events, scan logs, link terminals, enforce budgets, and rotate workers
     Daemon {
@@ -554,7 +563,10 @@ fn run(cli: Cli) -> Result<()> {
                 default_since
             })
         }
-        Cmd::Quota { .. } | Cmd::Log { .. } => Some(now - SCAN_DAYS * DAY_MS),
+        Cmd::Quota { .. }
+        | Cmd::Log {
+            session: Some(_), ..
+        } => Some(now - SCAN_DAYS * DAY_MS),
         _ => None,
     };
     let stats = if let Some(since_ms) = scan_since_ms {
@@ -1099,29 +1111,72 @@ fn run(cli: Cli) -> Result<()> {
             session,
             limit,
             full,
+            grep,
+            task,
+            kind,
         } => {
-            let turns = report::turns(&store, &session, limit)?;
-            if full {
-                let (_, path) = report::resolve_session(&store, &session)?;
-                if path.starts_with("opencode://") || path.starts_with("agy://") {
-                    anyhow::bail!(
-                        "--full chỉ dùng cho phiên Codex/Claude (log jsonl); phiên này lưu trong CSDL của {}",
-                        path.split(':').next().unwrap_or("")
-                    );
+            let filtering = grep.is_some() || task.is_some() || kind.is_some();
+            if let Some(session) = session {
+                anyhow::ensure!(
+                    !filtering,
+                    "session and --grep/--task/--kind cannot be combined"
+                );
+                let turns = report::turns(&store, &session, limit)?;
+                if full {
+                    let (_, path) = report::resolve_session(&store, &session)?;
+                    if path.starts_with("opencode://") || path.starts_with("agy://") {
+                        anyhow::bail!(
+                            "--full chỉ dùng cho phiên Codex/Claude (log jsonl); phiên này lưu trong CSDL của {}",
+                            path.split(':').next().unwrap_or("")
+                        );
+                    }
+                    let raw = turns
+                        .iter()
+                        .map(|t| raw_line(&path, t.byte_offset))
+                        .collect::<Result<Vec<_>>>()?;
+                    emit(true, &raw, || {})
+                } else {
+                    emit(json, &turns, || {
+                        let mut t = table(&["time (UTC)", "role", "summary"]);
+                        for turn in &turns {
+                            t.add_row(vec![
+                                hhmm(turn.ts_ms),
+                                format!("{:?}", turn.role).to_lowercase(),
+                                turn.summary.clone(),
+                            ]);
+                        }
+                        println!("{t}");
+                    })
                 }
-                let raw = turns
-                    .iter()
-                    .map(|t| raw_line(&path, t.byte_offset))
-                    .collect::<Result<Vec<_>>>()?;
-                emit(true, &raw, || {})
             } else {
-                emit(json, &turns, || {
-                    let mut t = table(&["time (UTC)", "role", "summary"]);
-                    for turn in &turns {
+                anyhow::ensure!(
+                    filtering && !full,
+                    "usage: agm log <SESSION> | agm log --grep TEXT [--task ID] [--kind KIND]"
+                );
+                let hits = agmag::history::search(
+                    &store,
+                    &agmag::history::LogQuery {
+                        grep,
+                        task,
+                        kind,
+                        limit,
+                    },
+                )?;
+                emit(json, &hits, || {
+                    let mut t = table(&["time (UTC)", "source", "kind", "actor → target", "text"]);
+                    for h in &hits {
+                        let text = h.text.replace(['\r', '\n'], " ");
+                        let text = if text.chars().count() > 120 {
+                            format!("{}…", text.chars().take(119).collect::<String>())
+                        } else {
+                            text
+                        };
                         t.add_row(vec![
-                            hhmm(turn.ts_ms),
-                            format!("{:?}", turn.role).to_lowercase(),
-                            turn.summary.clone(),
+                            hhmm(h.ts_ms),
+                            h.source.clone(),
+                            h.kind.clone(),
+                            format!("{} → {}", h.actor, h.target),
+                            text,
                         ]);
                     }
                     println!("{t}");

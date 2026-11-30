@@ -114,6 +114,67 @@ fn cli_log_json_returns_turns() {
     );
 }
 
+#[test]
+fn cli_log_grep_json() {
+    let tmp = sandbox(None);
+    let sent = agm_env(
+        tmp.path(),
+        &[
+            "send",
+            "user",
+            "--type",
+            "BÁO CÁO",
+            "--task",
+            "abc",
+            "hello",
+            "world",
+        ],
+        &[],
+    );
+    assert!(
+        sent.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let v = json(&agm(tmp.path(), &["log", "--grep", "hello", "--json"]));
+    let hits = v.as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["source"], "message");
+    assert_eq!(hits[0]["text"], "hello world");
+}
+
+#[test]
+fn cli_log_rejects_session_with_filters_and_requires_one() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["log", "s-1", "--grep", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let out = agm(tmp.path(), &["log"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+
+    // Session-only form is unchanged from 0.5.0.
+    let v = json(&agm(tmp.path(), &["log", "s-1", "--json"]));
+    assert!(!v.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_log_search_does_not_scan() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["log", "--grep", "x", "--json"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    let sessions: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0, "log search must not scan log files");
+}
+
 fn agm_env(tmp: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_agm"));
     c.args(args)

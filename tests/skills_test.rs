@@ -200,6 +200,42 @@ fn scan_skips_oversized_skill_md() {
 }
 
 #[test]
+fn front_matter_crlf_bom_is_identical_to_lf() {
+    let lf = "---\nname: tdd\ndescription: >\n  line one\n  line two\nother: x\n---\n\nbody";
+    let crlf_bom = format!("\u{feff}{}", lf.replace('\n', "\r\n"));
+    assert_eq!(
+        skills::parse_front_matter(&crlf_bom),
+        skills::parse_front_matter(lf)
+    );
+}
+
+#[test]
+fn block_scalar_stops_at_next_key() {
+    let parsed = fm("description: >\n  one\n  two\nname: tdd");
+    assert_eq!(parsed.description.as_deref(), Some("one two"));
+    assert_eq!(parsed.name.as_deref(), Some("tdd"));
+}
+
+#[test]
+fn scan_skill_without_description_has_empty_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("skills");
+    write_skill(&root, "bare", "name: bare\n", "body");
+
+    let cat = skills::scan(&[root.display().to_string()]);
+    assert_eq!(cat.skills.len(), 1);
+    assert_eq!(cat.skills[0].description, "");
+}
+
+#[test]
+fn short_description_truncates_by_chars_not_bytes() {
+    let long = "é".repeat(200);
+    let short = skills::short_description(&long);
+    assert_eq!(short.chars().count(), 161);
+    assert!(short.ends_with('…'), "{short}");
+}
+
+#[test]
 fn short_description_collapses_and_truncates() {
     assert_eq!(skills::short_description("a\t b\n  c"), "a b c");
     let exact = "a".repeat(160);

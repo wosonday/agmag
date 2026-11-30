@@ -16,8 +16,8 @@ use crate::store::{Store, TaskRun};
 use super::gate::{GateExec, GateJob, GateOutcome, lint_bypass_violations};
 use super::gate_feedback;
 use super::{
-    FINAL_STATES, GateShell, Tier, gate_preflight_for, parse_task_file, resolve_shell_program,
-    split_gate, valid_task_id,
+    FINAL_STATES, GateShell, TaskMeta, Tier, gate_preflight_for, parse_task_file,
+    resolve_shell_program, split_gate, valid_task_id,
 };
 use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, worker_brief};
 
@@ -1385,6 +1385,7 @@ pub fn submit_with_hc(
         ),
         None => Default::default(),
     };
+    check_task_skills(&cfg.skills, &meta, repo)?;
     let tier = req
         .tier
         .as_deref()
@@ -1496,6 +1497,68 @@ pub fn submit_with_hc(
     store.log_action(actor, "workflow_submit", &req.task_id, "queued", true, now)?;
     tx.commit()?;
     Ok(row)
+}
+
+/// Refuses a task file whose `skills:` names are not in the agm catalog or whose `skill_refs:`
+/// point at a missing `SKILL.md` / unknown `skill://` skill. `none…` skips a field; references
+/// that are neither (platform IDs such as `superpowers:tdd`) are left to the manager.
+fn check_task_skills(cfg: &crate::config::SkillsCfg, meta: &TaskMeta, repo: &Path) -> Result<()> {
+    let items = |value: &Option<String>| -> Vec<String> {
+        match value.as_deref().map(str::trim) {
+            Some(v) if !v.to_ascii_lowercase().starts_with("none") => v
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let names = items(&meta.skills);
+    let refs = items(&meta.skill_refs);
+    if names.is_empty() && refs.is_empty() {
+        return Ok(());
+    }
+    let catalog = crate::skills::catalog(cfg);
+    let known = |name: &str| catalog.skills.iter().any(|skill| skill.name == name);
+    let unknown: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !known(name))
+        .collect();
+    ensure!(
+        unknown.is_empty(),
+        "unknown skills: {} (see `agm skills ls`; add a root with [skills].paths)",
+        unknown.join(", ")
+    );
+    let missing: Vec<&str> = refs
+        .iter()
+        .map(String::as_str)
+        .filter(|item| {
+            if item.starts_with("skill://") {
+                !matches!(
+                    crate::skills::parse_uri(item),
+                    Ok(crate::skills::SkillUri::File { ref name, .. }) if known(name)
+                )
+            } else if item.to_ascii_lowercase().ends_with("skill.md") {
+                let path = Path::new(item);
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    repo.join(path)
+                };
+                !path.is_file()
+            } else {
+                false
+            }
+        })
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "skill_refs not found: {} (resolve with `agm skills resolve <names>`)",
+        missing.join(", ")
+    );
+    Ok(())
 }
 
 fn terminal_is_gone(store: &Store, hc: Option<&dyn Hc>, address: &str) -> Result<bool> {

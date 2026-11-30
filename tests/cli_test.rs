@@ -1130,6 +1130,15 @@ fn branch_get_missing_entry_fails() {
 }
 
 #[test]
+fn cli_mcp_help_mentions_role() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["mcp", "--help"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--role"), "{text}");
+}
+
+#[test]
 fn agm_mcp_answers_initialize_over_stdio() {
     use std::io::Write;
     use std::process::Stdio;

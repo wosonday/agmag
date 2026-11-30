@@ -267,7 +267,11 @@ enum Cmd {
         cmd: HookCmd,
     },
     /// Serve agm tools to MCP clients over stdio (JSON-RPC)
-    Mcp,
+    Mcp {
+        /// Restrict the tool set for this role (worker, explore, auditor, audit). The caller terminal's role in agm.db also applies; the most restrictive wins
+        #[arg(long)]
+        role: Option<String>,
+    },
     /// Inspect and resolve skills from the configured roots
     Skills {
         #[command(subcommand)]
@@ -771,7 +775,7 @@ fn run(cli: Cli) -> Result<()> {
             argv,
         } => ops::manage(&store, &target, off, cmd.as_deref(), &argv, now),
         Cmd::Cleanup { targets, all, yes } => ops::cleanup(&store, &targets, all, yes, json, now),
-        Cmd::Mcp => {
+        Cmd::Mcp { role } => {
             let hc = agmag::hc::HcCli::default();
             let git = agmag::git::GitCli;
             let ctx = agmag::mcp::McpCtx {
@@ -781,6 +785,7 @@ fn run(cli: Cli) -> Result<()> {
                 cfg_path: cfg_path.clone(),
                 caller_terminal: ops::hc_terminal(),
                 clock: now_ms,
+                role,
             };
             let stdin = std::io::stdin();
             agmag::mcp::serve(&ctx, stdin.lock(), std::io::stdout().lock())

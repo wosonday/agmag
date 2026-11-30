@@ -21,7 +21,12 @@ pub struct McpCtx<'a> {
     pub cfg_path: PathBuf,
     pub caller_terminal: Option<String>,
     pub clock: fn() -> i64,
+    pub role: Option<String>,
 }
+
+/// Role bị hạn chế: chỉ thấy và gọi được `RESTRICTED_TOOLS`.
+pub const RESTRICTED_ROLES: [&str; 4] = ["worker", "explore", "auditor", "audit"];
+pub const RESTRICTED_TOOLS: [&str; 3] = ["agm_send", "agm_quota", "agm_branch_get"];
 
 /// Lỗi khi chạy tool: tên lạ (→ lỗi JSON-RPC) hoặc tool chạy thất bại (→ isError).
 enum ToolError {
@@ -167,6 +172,34 @@ fn mcp_actor<'a>(ctx: &'a McpCtx) -> &'a str {
     match ctx.caller_terminal.as_deref().map(str::trim) {
         Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case("user") => t,
         _ => "agent",
+    }
+}
+
+fn normalize_role(role: &str) -> Option<String> {
+    let role = role.trim().to_ascii_lowercase();
+    (!role.is_empty()).then_some(role)
+}
+
+/// Cờ `--role` hoặc role của terminal gọi; role bị hạn chế nào cũng thắng (cờ không nới quyền).
+/// Lỗi đọc store → fail-closed với role "unknown".
+pub fn restricted_role(ctx: &McpCtx) -> Option<String> {
+    if let Some(role) = ctx.role.as_deref().and_then(normalize_role)
+        && RESTRICTED_ROLES.contains(&role.as_str())
+    {
+        return Some(role);
+    }
+    let terminal = ctx.caller_terminal.as_deref()?.trim();
+    if terminal.is_empty() {
+        return None;
+    }
+    match ctx.store.terminal(terminal) {
+        Ok(row) => {
+            let role = row
+                .and_then(|row| row.role.or_else(|| row.labels.get("agm.role").cloned()))
+                .and_then(|role| normalize_role(&role))?;
+            RESTRICTED_ROLES.contains(&role.as_str()).then_some(role)
+        }
+        Err(_) => Some("unknown".into()),
     }
 }
 
@@ -395,6 +428,28 @@ fn err(id: &Value, code: i64, message: &str) -> Value {
 /// Gói kết quả tools/call ở một chỗ duy nhất.
 fn tools_call(ctx: &McpCtx, id: &Value, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    // Kiểm tra role trước khi đọc tham số: lời gọi bị từ chối không đụng hc, git, file hay actions.
+    if tool_definitions().iter().any(|t| t["name"] == name)
+        && let Some(role) = restricted_role(ctx)
+        && !RESTRICTED_TOOLS.contains(&name)
+    {
+        let detail = format!("role={role}");
+        if let Err(error) = ctx.store.log_action(
+            mcp_actor(ctx),
+            "mcp_denied",
+            name,
+            &detail,
+            false,
+            (ctx.clock)(),
+        ) {
+            return err(id, -32603, &format!("{error:#}"));
+        }
+        return err(
+            id,
+            -32602,
+            &format!("tool not available for role {role}: {name}"),
+        );
+    }
     let empty = json!({});
     let args = params.get("arguments").unwrap_or(&empty);
     match call_tool(ctx, name, args) {
@@ -474,7 +529,17 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
             )
         }
         "ping" => ok(id, json!({})),
-        "tools/list" => ok(id, json!({"tools": tool_definitions()})),
+        "tools/list" => {
+            let mut tools = tool_definitions();
+            if restricted_role(ctx).is_some() {
+                tools.retain(|t| {
+                    t["name"]
+                        .as_str()
+                        .is_some_and(|name| RESTRICTED_TOOLS.contains(&name))
+                });
+            }
+            ok(id, json!({"tools": tools}))
+        }
         "tools/call" => tools_call(ctx, id, &params),
         "resources/list" => with_skill_catalog(ctx, id, |catalog| {
             ok(id, json!({"resources": skills::list_resources(catalog)}))

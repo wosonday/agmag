@@ -37,3 +37,10 @@ Files: the diff scanner in `src/workflow/gate.rs` (functions around the `+++`/`d
 - ESLint config detection checks **both** old and new paths, so deleting or renaming `.eslintrc*`/`eslint.config.*` is a violation.
 - Also unquote C-quoted paths defensively (`"b/src/\303\251.ts"`) in case the caller's git still quotes.
 - Tests first: rename `.eslintrc.json` → `lint.json` flagged; deletion of `eslint.config.js` flagged; `eslint-disable` added in a file with a non-ASCII name flagged (both quoted and unquoted header forms); a hunk content line `+++ b/not-js.txt` inside a `.ts` file does not hide a later `eslint-disable` in the same file; existing scanner tests still pass.
+
+### Task 4: Copilot review follow-ups (cancel retires docs stage; feedback only after state check)
+
+Source: Copilot review of f8e1588 (VERDICT: FAIL, 2 Major), verified by the coordinator.
+
+- `src/workflow/engine.rs` `cancel`: after the cancel CAS wins, retire **every** live stage terminal of the run (worker, reviewer **and docs**), not only role `reviewer`. `retire` keeps its guards (fresh `hc.get`, app must be `opencode`, `retire_workers`). Test: cancel a run in `docs_updating` with a live OpenCode docs terminal → that terminal is retired; a stage terminal whose fresh app is `codex` is not killed.
+- `deliver_worker_feedback` (and any other path that sends a message to a worker/reviewer after a state transition): open the `IMMEDIATE` transaction and verify the stored run still equals the expected row **before** calling `actions::send`; if it differs, return without sending. Keep the send and the follow-up state update inside that same transaction so a concurrent `cancel` either happens entirely before (nothing sent) or waits for the commit. Test: with a fake `Hc`, make the stored run change (simulated cancel) before delivery → no message row, no `hc.send` call; normal path still sends once and moves the run to `working`.

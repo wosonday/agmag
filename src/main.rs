@@ -280,7 +280,16 @@ enum Cmd {
         cmd: HookCmd,
     },
     /// Serve agm tools to MCP clients over stdio (JSON-RPC)
-    Mcp,
+    Mcp {
+        /// Restrict the tool set for this role (worker, explore, auditor, audit). The caller terminal's role in agm.db also applies; the most restrictive wins
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Inspect and resolve skills from the configured roots
+    Skills {
+        #[command(subcommand)]
+        cmd: SkillsCmd,
+    },
     /// RAM / CPU / disk of this machine and how much each agent's process tree uses (live, not stored)
     Sys {
         /// Check machine health before spawning: exit 0 ok (warnings included), 7 busy
@@ -411,6 +420,17 @@ fn parse_pair(s: &str) -> Result<String, String> {
 }
 
 #[derive(Subcommand)]
+enum SkillsCmd {
+    /// List skills found in the configured roots
+    Ls,
+    /// Print absolute SKILL.md paths for comma-separated skill names
+    Resolve {
+        /// Comma-separated skill names, in input order
+        csv: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum BudgetCmd {
     /// Set a soft/hard budget for a scope
     Set {
@@ -422,7 +442,7 @@ enum BudgetCmd {
         /// Hard limit (tokens or quota percent, depending on scope)
         #[arg(long)]
         hard: f64,
-        /// Action to take when a limit is hit (for example `notify`)
+        /// Action when the hard limit is hit: notify, interrupt or kill (task scopes; never applied to Codex/Claude), or block (provider scopes: refuse spawns of templates mapped to that provider)
         #[arg(long, default_value = "notify")]
         action: String,
     },
@@ -596,6 +616,8 @@ fn run(cli: Cli) -> Result<()> {
     let db_path = home.join("agm.db");
     let store = Store::open(&db_path)?;
     let json = cli.json || !std::io::stdout().is_terminal();
+    // Skills output follows --json only: piped sessions use `resolve` to fill skill_refs with plain paths.
+    let explicit_json = cli.json;
     let now = now_ms();
 
     let scan_since_ms = match &cli.cmd {
@@ -820,7 +842,7 @@ fn run(cli: Cli) -> Result<()> {
             argv,
         } => ops::manage(&store, &target, off, cmd.as_deref(), &argv, now),
         Cmd::Cleanup { targets, all, yes } => ops::cleanup(&store, &targets, all, yes, json, now),
-        Cmd::Mcp => {
+        Cmd::Mcp { role } => {
             let hc = agmag::hc::HcCli::default();
             let git = agmag::git::GitCli;
             let ctx = agmag::mcp::McpCtx {
@@ -830,10 +852,15 @@ fn run(cli: Cli) -> Result<()> {
                 cfg_path: cfg_path.clone(),
                 caller_terminal: ops::hc_terminal(),
                 clock: now_ms,
+                role,
             };
             let stdin = std::io::stdin();
             agmag::mcp::serve(&ctx, stdin.lock(), std::io::stdout().lock())
         }
+        Cmd::Skills { cmd: SkillsCmd::Ls } => ops::skills_ls(&cfg()?, explicit_json),
+        Cmd::Skills {
+            cmd: SkillsCmd::Resolve { csv },
+        } => ops::skills_resolve(&cfg()?, &csv, explicit_json),
         Cmd::Branch {
             cmd: BranchCmd::Get { entry, file },
         } => ops::branch_get(&file, &entry, json),

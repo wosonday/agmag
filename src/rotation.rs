@@ -410,7 +410,7 @@ fn verify_and_respawn(
         text: vec![resume_text(&task)],
     };
     // Kiểm mọi điều kiện mở phiên mới TRƯỚC khi kill (không để thợ chết mà không có người thay).
-    if let Err(e) = actions::spawn_precheck(store, cfg, &req, Some(&t.address)) {
+    if let Err(e) = actions::spawn_precheck(store, cfg, &req, Some(&t.address), now) {
         return fail(store, r, &format!("không mở được phiên mới: {e:#}"), now);
     }
     let caller = Caller::Agent(Some(POLICY_ACTOR.into()));

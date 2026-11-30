@@ -725,6 +725,7 @@ pub fn spawn_precheck(
     cfg: &Config,
     req: &SpawnReq,
     replacing: Option<&str>,
+    now: i64,
 ) -> Result<String> {
     if !valid_name(&req.task) {
         bail!(
@@ -758,6 +759,10 @@ pub fn spawn_precheck(
     }
     if let Some(reason) = crate::policy::spawn_blocked_by_budget(store, &req.task)? {
         bail!("{reason}");
+    }
+    if let Some(reason) = crate::policy::spawn_blocked_by_provider(store, cfg, &req.template, now)?
+    {
+        return Err(ProviderBlocked(reason).into());
     }
     let name = match &req.name {
         Some(n) => n.clone(),
@@ -894,6 +899,10 @@ pub fn spawn_as(
 #[error("machine busy: {0}")]
 pub struct MachineBusy(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ProviderBlocked(pub(crate) String);
+
 pub(crate) struct SpawnHealth {
     actor: String,
     warnings: Vec<String>,
@@ -953,7 +962,7 @@ pub(crate) fn spawn_checked(
     health: SpawnHealth,
     now: i64,
 ) -> Result<SpawnResult> {
-    let name = spawn_precheck(store, cfg, req, None)?;
+    let name = spawn_precheck(store, cfg, req, None, now)?;
     let role = normalize_role(&req.role)?;
     let listed = hc
         .templates()

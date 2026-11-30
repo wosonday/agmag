@@ -738,6 +738,10 @@ fn attempt_spawn(
     {
         return Ok(());
     }
+    let template = spawn_template(cfg, run, role)?;
+    if let Some(reason) = policy::spawn_blocked_by_provider(store, cfg, template, now)? {
+        return wait_for_provider(store, run, &reason, now);
+    }
     let Ok(terminals) = hc.ls(false) else {
         return Ok(());
     };
@@ -760,7 +764,7 @@ fn attempt_spawn(
         _ => bail!("unknown spawn role: {role}"),
     };
     let req = SpawnReq {
-        template: spawn_template(cfg, run, role)?.into(),
+        template: template.into(),
         task: run.task_id.clone(),
         role: role.into(),
         name: Some(name.into()),
@@ -773,6 +777,10 @@ fn attempt_spawn(
     };
     match actions::spawn_checked(store, hc, cfg, &req, health, now) {
         Ok(result) => adopt(store, cfg, run, &result.address, now),
+        // The shared precheck can see a quota update that arrived after the first check.
+        Err(ref err) if let Some(blocked) = err.downcast_ref::<actions::ProviderBlocked>() => {
+            wait_for_provider(store, run, &blocked.0, now)
+        }
         Err(err) => match classify_spawn_error(&err) {
             SpawnError::Undelivered { address, detail } => {
                 let stage = spawn_stage(role)?;
@@ -786,6 +794,33 @@ fn attempt_spawn(
             SpawnError::Other(detail) => needs_attention(store, hc, run, "spawning", &detail, now),
         },
     }
+}
+
+fn wait_for_provider(store: &Store, run: &mut TaskRun, reason: &str, now: i64) -> Result<()> {
+    if run.last_error.as_deref() == Some(reason) {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
+        return Ok(());
+    }
+    run.last_error = Some(reason.into());
+    run.updated_ms = now;
+    if store.cas_task_run(run, "spawning")? {
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_wait",
+            &run.task_id,
+            reason,
+            false,
+            now,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -811,6 +846,16 @@ fn adopt(store: &Store, cfg: &Config, run: &mut TaskRun, address: &str, now: i64
         .context("missing spawn_role")?
         .to_string();
     let template = spawn_template(cfg, run, &role)?.to_string();
+    if let Some(reason) = &run.last_error
+        && store.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM actions
+             WHERE kind = 'workflow_wait' AND target = ?1 AND detail = ?2 AND ts_ms = ?3)",
+            rusqlite::params![run.task_id, reason, run.updated_ms],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        run.last_error = None;
+    }
     run.state = spawn_stage(&role)?.into();
     if role == "worker" {
         run.terminal = Some(address.into());

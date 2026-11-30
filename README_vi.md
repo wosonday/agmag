@@ -158,7 +158,7 @@ Lệnh trong TUI (gõ rồi Enter):
 | `cleanup` · `cleanup 1,2` · `cleanup all` | Liệt kê / chọn phiên đã bàn giao để dọn (phải xác nhận `y`) |
 | `interrupt t5` · `kill t5` | Ngắt / dừng (cả hai đều phải gõ thêm `y` xác nhận) |
 | `policy off` | Tắt mọi hành động tự động |
-| `view` · `view terminals inbox` · `view default` | Xem bố cục hiện tại / chọn tối đa 3 bảng (`quota`, `usage`, `terminals`, `budgets`, `inbox`, `system`); được nhớ cho lần mở sau. RECENT MESSAGES luôn hiện và không tính vào 3 bảng |
+| `view` · `view terminals inbox workflows` · `view default` | Xem bố cục hiện tại / chọn tối đa 3 bảng (`quota`, `usage`, `terminals`, `budgets`, `workflows`, `inbox`, `system`); được nhớ cho lần mở sau. RECENT MESSAGES luôn hiện và không tính vào 3 bảng |
 | `cd` · `cd agmag` · `cd ..` | Liệt kê dự án / vào một dự án / quay lại chế độ xem toàn cục |
 | `show 1` | In đầy đủ mục hộp thư 1 |
 | `quit` | Thoát |
@@ -168,6 +168,8 @@ Mỗi lệnh vẫn nhận chữ cái đầu làm phím tắt (`r`, `d`, `s`, `c`
 Cột TERMINALS: chấm `●` tô màu theo trạng thái (xanh lá working, xanh ngọc idle/done, đỏ blocked, vàng đã bàn giao, xám đã thoát), sau đó là tên terminal, rút gọn còn 12 ký tự (không có tên thì hiện địa chỉ; lệnh nhận cả hai). `agent` là CLI, `model`/`effort` lấy từ log phiên đã ghép (Codex `effort`, Claude Code `effort`, variant của OpenCode, hậu tố tên model agy như `-high`), `where` là vị trí trong herdr giống `hc ls` (`MATHY-AI / 1`, `agmag / agm-ceo`); không có thì hiện tên thư mục làm việc. `last msg` là tin gần nhất liên quan tới terminal, ghi bằng tiếng Anh: `→ REPORT` là terminal đã gửi báo cáo, `← ASSIGN` là terminal vừa nhận việc. Màu giống RECENT MESSAGES (xanh ngọc ASSIGN, xanh lá REPORT/PASS, vàng QUESTION, đỏ ERROR/FAIL, đỏ đậm BLOCKED).
 
 Bảng điều khiển in đầy đủ mọi dòng (không cắt theo chiều cao pane); lướt chuột lên để xem phần trên. Mỗi lần vẽ lại sẽ xoá màn hình và lịch sử cuộn trước, nên không có khung cũ bị in lặp; và chỉ vẽ lại khi dữ liệu thay đổi hoặc sau khi bạn gõ lệnh, để lúc đang lướt lên đọc không bị kéo xuống mỗi lần làm mới. Chỉ hiện tối đa 3 bảng tự chọn (mặc định `quota terminals inbox`) cùng RECENT MESSAGES luôn ghim ngay trên thanh lệnh. Bề rộng pane được tự nhận; `COLUMNS` dùng để ghi đè (giới hạn 60–200). Tên, đường dẫn và tin nhắn dài được rút gọn theo bề rộng đó. Unicode được đo theo số cột terminal, không cắt giữa một cụm ký tự; chuỗi điều khiển terminal trong dữ liệu được loại bỏ. Việc rút gọn chỉ ảnh hưởng hiển thị, không đổi tin nhắn đã lưu hay đích thao tác.
+
+`view workflows` thêm bảng WORKFLOWS với các lượt chạy workflow đang hoạt động: đầu việc, tier, số lần thử, trạng thái, terminal và tuổi; dòng đầu của lỗi `needs_attention`/`paused` được in ngay bên dưới mỗi lượt. Bảng gọn ở cả 60 và 110 cột, và có dòng gợi ý khi chưa có lượt chạy nào.
 
 ### Xem theo dự án (`cd`)
 
@@ -253,7 +255,11 @@ claude mcp add -s user agm -- agm mcp
 | `agm_workflow_submit` | Gửi một lượt chạy workflow (`task_id`, `repo_cwd` tuyệt đối; tùy chọn `task_file`, `gate_cmd`, `tier`, `manager`); terminal vai trò `worker` bị từ chối |
 | `agm_workflow_status` | Liệt kê các lượt đang chạy, hoặc một lượt theo `task_id`; trả `{"runs":[…]}` |
 
-Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không bao giờ là `user`. Đối số lạ của tool bị từ chối. Chỉ bật MCP server `agm` trong profile quản lý/review (BOT-CEO, Copilot, reviewer), không bật trong profile thợ thường: `agm_spawn` có thể mở terminal giống `agm spawn`. `agm mcp` không có tool kill/interrupt/manage/cleanup (cũng không có reply/done); những việc đó chỉ người dùng làm. Cũng không có tool thêm/thu hồi grant approval: chỉ người dùng ở TTY mới làm được.
+Ngoài tool, `agm mcp` còn quảng bá capability `resources`: `resources/list` trả `skill://index.json` cùng một mục ngắn cho mỗi kỹ năng đã cấu hình, và `resources/read` đọc `skill://<name>/SKILL.md`, `skill://<name>/references/<file>` cùng chỉ mục. `resources/templates/list` là tĩnh. Kỹ năng lấy từ `[skills] paths` trong `providers.toml`; mọi đường dẫn có `..`, `\`, `:` trong một đoạn hay ký tự lạ/đã mã hoá đều bị từ chối. Không cần gọi tool nào để tìm và đọc kỹ năng.
+
+Tập tool có thể bị hạn chế bằng `agm mcp --role R`. Cờ này và vai trò của terminal được lưu trong `agm.db` được kết hợp, **chọn cái bị hạn chế nhất** (`--role` không bao giờ mở rộng quyền của DB). Các vai trò `worker`, `explore`, `auditor`, `audit` chỉ thấy và gọi được `agm_send`, `agm_quota`, `agm_branch_get` cùng toàn bộ `resources/*` — `agm_spawn`, `agm_branch_update` và `agm_workflow_submit` bị ẩn và từ chối trước khi có tác dụng phụ, chỉ ghi action `mcp_denied`. Thợ thường vì thế có thể mount `agm mcp --role worker` an toàn; profile quản lý/review (BOT-CEO, Copilot, reviewer) mount `agm mcp` để dùng toàn bộ tool.
+
+Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không bao giờ là `user`. Đối số lạ của tool bị từ chối. `agm mcp` không có tool kill/interrupt/manage/cleanup (cũng không có reply/done); những việc đó chỉ người dùng làm. Cũng không có tool thêm/thu hồi grant approval: chỉ người dùng ở TTY mới làm được.
 
 ### BRANCHES.md
 
@@ -278,12 +284,14 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Đọc / cập nhật một mục của `BRANCHES.md` dưới khóa, ghi nguyên tử |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--base REF] [--review-template T] [--docs-template T]` | Gửi việc cho engine workflow (worktree + branch do daemon tạo); in bản ghi `TaskRun` |
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | Liệt kê lượt đang chạy (`--all`: kể cả đã xong), xem mọi trường, tiếp tục lượt `paused`/`needs_attention`, hủy lượt chạy |
-| `agm mcp` | MCP server qua stdio với 10 tool (xem [MCP server](#mcp-server)) |
+| `agm skills ls [--json]` | Liệt kê kỹ năng đã cấu hình: `name`, thư mục nguồn, mô tả và URI; kỹ năng bị che và cảnh báo cũng được báo lại |
+| `agm skills resolve <CSV> [--json]` | In đường dẫn `SKILL.md` tuyệt đối theo thứ tự đầu vào cho danh sách tên cách nhau bằng dấu phẩy (dùng cho `skill_refs:` trong brief không mount MCP); tên không tồn tại thì báo lỗi |
+| `agm mcp [--role R]` | MCP server qua stdio: 10 tool cho bên gọi không bị hạn chế, hoặc 3 tool (`agm_send`, `agm_quota`, `agm_branch_get`) cùng toàn bộ `resources/*` cho vai trò bị hạn chế (xem [MCP server](#mcp-server)) |
 | `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Dừng / ngắt — Codex, Claude, app chưa rõ: **chỉ bạn**, luôn phải gõ `y` (`--yes` không áp dụng) |
 | `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Bật/tắt quản lý xoay vòng cho phiên Claude Code hoặc Codex mở tay |
 | `agm rotate <t> [--yes]` | Xoay vòng ngay: OpenCode worker (bàn giao + dừng + sinh mới) hoặc Claude/Codex đã `manage` (bàn giao + mở mới, **không** dừng phiên cũ) |
 | `agm cleanup [targets…] [--all] [--yes]` | Dọn thủ công các phiên cũ đã bàn giao (1 lần gõ xác nhận `y/N`; `--yes` vẫn được nhận để tương thích nhưng không bỏ qua bước này) |
-| `agm budget set <phạm vi> --soft X --hard Y [--action notify\|interrupt\|kill]` · `ls` · `rm <phạm vi>` | Ngân sách: `task:<ID>` (token) hoặc `provider:<tên>:<phút>` (% hạn mức) |
+| `agm budget set <phạm vi> --soft X --hard Y [--action notify\|interrupt\|kill\|block]` · `ls` · `rm <phạm vi>` | Ngân sách: `task:<ID>` (token) hoặc `provider:<tên>:<phút>` (% hạn mức); `block` chỉ dùng cho phạm vi provider (từ chối spawn template ánh xạ tới provider đó) |
 | `agm policy on\|off\|status` | Bật/tắt mọi hành động tự động (nút dừng khẩn) |
 | `agm approval add <lane> <task> <action> [--expires-ms MS] [--reason TEXT]` · `ls [--all]` · `revoke <lane> <task> <action>` · `check <action> [--lane L] [--task T]` | Ủy quyền duyệt. `add`/`revoke` chỉ dành cho người dùng ở terminal tương tác (xác định bằng caller detection, nên agent trong PTY của hc bị từ chối); add từ chối trường rỗng và hành động hard-prohibited. Action được đối chiếu/lưu không phân biệt hoa/thường (bỏ khoảng trắng rồi chuyển thường), lane/task chỉ bỏ khoảng trắng. `--expires-ms` là mốc thời gian tuyệt đối (epoch ms) và phải ở tương lai. Grant mới thay thế các grant cũ còn hiệu lực cùng lane/task/action. `check` chỉ đọc (không ghi hàng log) và in `{"decision","action","lane","task","source"}` (hoặc một dòng khi ở TTY). Mã thoát: **0** allowed, **5** requires_human, **6** hard_prohibited. Whitelist toàn cục `[policy].delegated_actions` hoặc grant lane/task còn hiệu lực mới cho phép; merge/push/deploy, đổi billing/quota, kill Claude/Codex, đổi harness và tự mở rộng grant luôn cần người |
 | `agm link <t> <session>` | Ghép tay terminal ↔ phiên khi agm không chắc |
@@ -323,10 +331,12 @@ price = { input = 2.0, output = 10.0, cache_read = 0.1, cache_write = 2.5 }   # 
 agm budget set task:login-7 --soft 2000000 --hard 5000000              # token cho một đầu việc
 agm budget set provider:codex:10080 --soft 80 --hard 95                 # % ĐÃ DÙNG của hạn mức tuần (10080 phút); TUI/quota hiển thị phần còn lại
 agm budget set task:login-7 --soft 2000000 --hard 5000000 --action kill # vượt cứng → dừng thợ OpenCode của việc đó
+agm budget set provider:codex:10080 --soft 80 --hard 95 --action block    # vượt cứng → từ chối spawn template ánh xạ tới codex
 ```
 
 - Vượt **mềm** → một mục trong hộp thư (và tin cho terminal quản lý nếu cấu hình `manager`).
 - Vượt **cứng** → hộp thư + hành động (`notify` mặc định); `agm spawn` cho đầu việc đó bị từ chối.
+- `--action block` **chỉ cho phạm vi provider**: khi vượt ngưỡng cứng, mọi spawn của template ánh xạ tới provider đó bị từ chối từ CLI, MCP, xoay vòng và engine workflow (workflow đứng yên chờ thay vì báo lỗi). Ánh xạ bằng `[templates."worker-mid"].provider = "codex"`; hạn mức cũ/thiếu dữ liệu thì không chặn. Hộp thư ghi rõ spawn đang bị chặn. Không phiên Codex/Claude nào bị dừng.
 - Mỗi mức chỉ kích hoạt **một lần**; đóng mục hộp thư không làm nó báo lại. Codex/Claude không bao giờ bị dừng tự động — chỉ có đề nghị trong hộp thư.
 
 **Xoay vòng thợ OpenCode** (thợ = sinh bằng `agm spawn` với `--role worker`):
@@ -399,7 +409,15 @@ max_review_rounds = 3              # số verdict CHƯA ĐẠT trước needs_at
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # một lần chạy gate (>= 1)
 worktree_root = ""                 # "" = <thư mục cha của repo>/<tên repo>.wt
+
+[skills]
+paths = []                         # thư mục gốc kỹ năng; mỗi con trực tiếp có SKILL.md là một kỹ năng
+
+[templates."worker-mid"]
+provider = "codex"                 # tên provider hạn mức (như trong `agm quota`); cho phép budget provider `block`
 ```
+
+Kỹ năng từ `[skills] paths` được phục vụ qua MCP dưới dạng `skill://` resource, và cũng có thể liệt kê bằng `agm skills ls|resolve`. Đường dẫn tương đối hoặc không tồn tại bị bỏ qua kèm cảnh báo; tên kỹ năng lấy từ `name` trong front matter hoặc tên thư mục. `[templates."<name>"] provider` là ánh xạ rõ ràng — agm không suy từ `command:` của template.
 
 Khi gửi workflow qua MCP hoặc từ CLI với tư cách agent, toàn bộ lệnh gate phải khớp với
 `default_gate` hoặc một mục trong `gate_allow` sau khi chuẩn hóa khoảng trắng. Workflow chạy

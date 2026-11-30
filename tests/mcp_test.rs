@@ -1,13 +1,16 @@
 mod common;
 
+use std::collections::BTreeMap;
 use std::process::Command;
 
 use agmag::git::{Git, GitCli};
 use agmag::mcp::{McpCtx, handle_message, serve};
 use agmag::store::{ApprovalGrant, Store, TaskRun, TerminalRow};
 use anyhow::Result;
-use common::FakeHc;
+use common::{FakeHc, PROVIDER_SCOPE, seed_provider_block};
 use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
 
 struct FakeGit;
 
@@ -27,6 +30,28 @@ impl Git for FakeGit {
 }
 
 fn with_ctx<R>(f: impl FnOnce(&McpCtx) -> R) -> R {
+    with_ctx_at(PathBuf::from("providers.toml"), f)
+}
+
+fn with_ctx_at<R>(cfg_path: PathBuf, f: impl FnOnce(&McpCtx) -> R) -> R {
+    with_ctx_role_at(cfg_path, None, None, f)
+}
+
+fn with_ctx_role_at<R>(
+    cfg_path: PathBuf,
+    caller_terminal: Option<&str>,
+    role: Option<&str>,
+    f: impl FnOnce(&McpCtx) -> R,
+) -> R {
+    with_ctx_hc_role_at(cfg_path, caller_terminal, role, |ctx, _| f(ctx))
+}
+
+fn with_ctx_hc_role_at<R>(
+    cfg_path: PathBuf,
+    caller_terminal: Option<&str>,
+    role: Option<&str>,
+    f: impl FnOnce(&McpCtx, &FakeHc) -> R,
+) -> R {
     let store = Store::open_in_memory().unwrap();
     let hc = FakeHc::default();
     let git = FakeGit;
@@ -34,11 +59,55 @@ fn with_ctx<R>(f: impl FnOnce(&McpCtx) -> R) -> R {
         store: &store,
         hc: &hc,
         git: &git,
-        cfg_path: std::path::PathBuf::from("providers.toml"),
-        caller_terminal: None,
+        cfg_path,
+        caller_terminal: caller_terminal.map(String::from),
         clock: || 0,
+        role: role.map(String::from),
     };
-    f(&ctx)
+    f(&ctx, &hc)
+}
+
+fn tool_names(ctx: &McpCtx) -> Vec<String> {
+    handle_message(ctx, &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}))
+        .unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const RESTRICTED: [&str; 3] = ["agm_send", "agm_quota", "agm_branch_get"];
+
+const GUIDE_TEXT: &str = "# Guide\n\nStart with a failing test.\n";
+
+fn ctx_with_skills(f: impl FnOnce(&McpCtx)) {
+    ctx_with_skills_role(None, f)
+}
+
+fn ctx_with_skills_role(role: Option<&str>, f: impl FnOnce(&McpCtx)) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("skills");
+    let skill = root.join("tdd");
+    fs::create_dir_all(skill.join("references")).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: tdd\ndescription: Test-driven development\n---\n# TDD\n",
+    )
+    .unwrap();
+    fs::write(skill.join("references/guide.md"), GUIDE_TEXT).unwrap();
+    let cfg_path = temp.path().join("providers.toml");
+    let root = root.display().to_string().replace('\\', "/");
+    fs::write(&cfg_path, format!("[skills]\npaths = [\"{root}\"]\n")).unwrap();
+    with_ctx_role_at(cfg_path, None, role, f);
+}
+
+fn request(ctx: &McpCtx, method: &str, params: Value) -> Value {
+    handle_message(
+        ctx,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -51,6 +120,135 @@ fn initialize_echoes_supported_version_else_latest() {
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(r["result"]["serverInfo"]["name"], "agm");
         assert_eq!(r["result"]["capabilities"]["tools"]["listChanged"], false);
+        assert_eq!(
+            r["result"]["capabilities"]["resources"],
+            json!({"subscribe": false, "listChanged": false})
+        );
+    });
+}
+
+#[test]
+fn resources_list_is_lightweight() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        assert_eq!(
+            r["result"],
+            json!({"resources": [
+                {
+                    "uri": "skill://index.json",
+                    "name": "skill-index",
+                    "description": "Catalog of all skills (JSON)",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "skill://tdd/SKILL.md",
+                    "name": "tdd",
+                    "description": "Test-driven development",
+                    "mimeType": "text/markdown"
+                }
+            ]})
+        );
+    });
+}
+
+#[test]
+fn resources_templates_list_has_two_templates() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "resources/templates/list", json!({}));
+        assert_eq!(
+            r["result"],
+            json!({"resourceTemplates": [
+                {
+                    "uriTemplate": "skill://{name}/SKILL.md",
+                    "name": "skill",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uriTemplate": "skill://{name}/references/{path}",
+                    "name": "skill-reference"
+                }
+            ]})
+        );
+    });
+}
+
+#[test]
+fn resources_read_returns_file_text() {
+    ctx_with_skills(|ctx| {
+        let uri = "skill://tdd/references/guide.md";
+        let r = request(ctx, "resources/read", json!({"uri": uri}));
+        assert_eq!(
+            r["result"],
+            json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_TEXT}]})
+        );
+    });
+}
+
+#[test]
+fn resources_read_traversal_is_invalid_params() {
+    ctx_with_skills(|ctx| {
+        let r = request(
+            ctx,
+            "resources/read",
+            json!({"uri": "skill://tdd/references/../../providers.toml"}),
+        );
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    });
+}
+
+#[test]
+fn resources_read_unknown_is_32002() {
+    ctx_with_skills(|ctx| {
+        for uri in [
+            "skill://unknown/SKILL.md",
+            "skill://tdd/references/missing.md",
+        ] {
+            let r = request(ctx, "resources/read", json!({"uri": uri}));
+            assert_eq!(r["error"]["code"], -32002, "{r}");
+            assert_eq!(r["error"]["message"], format!("resource not found: {uri}"));
+        }
+    });
+}
+
+#[test]
+fn resources_read_missing_uri_is_32602() {
+    ctx_with_skills(|ctx| {
+        for params in [json!({}), json!({"uri": 42})] {
+            let r = request(ctx, "resources/read", params);
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+    });
+}
+
+#[test]
+fn resources_with_broken_config_is_internal_error() {
+    ctx_with_skills(|ctx| {
+        fs::write(&ctx.cfg_path, "[skills").unwrap();
+        for method in [
+            "resources/list",
+            "resources/templates/list",
+            "resources/read",
+        ] {
+            let r = request(ctx, method, json!({"uri": "skill://index.json"}));
+            assert_eq!(r["error"]["code"], -32603, "{r}");
+            assert!(
+                r["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Parse config")
+            );
+        }
+    });
+}
+
+#[test]
+fn resources_with_no_skills_config_lists_only_index() {
+    let temp = tempfile::tempdir().unwrap();
+    with_ctx_at(temp.path().join("providers.toml"), |ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        let resources = r["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], "skill://index.json");
     });
 }
 
@@ -62,7 +260,7 @@ fn initialize_reports_release_version() {
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         )
         .unwrap();
-        assert_eq!(r["result"]["serverInfo"]["version"], "0.6.1");
+        assert_eq!(r["result"]["serverInfo"]["version"], "0.7.0");
     });
 }
 
@@ -303,6 +501,7 @@ fn approval_check_tool_returns_decision_json_and_reads_global_and_grants() {
         cfg_path,
         caller_terminal: None,
         clock: || 0,
+        role: None,
     };
 
     let r = call(
@@ -469,6 +668,203 @@ fn tool_list_is_exactly_the_current_set() {
 }
 
 #[test]
+fn worker_flag_lists_only_allowlisted_tools() {
+    with_ctx_role_at(
+        PathBuf::from("providers.toml"),
+        None,
+        Some("worker"),
+        |ctx| assert_eq!(tool_names(ctx), RESTRICTED),
+    );
+}
+
+#[test]
+fn worker_flag_blocks_spawn_and_branch_update_and_workflow_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    fs::write(&file, "original\n").unwrap();
+    let cfg_path = dir.path().join("providers.toml");
+    with_ctx_hc_role_at(cfg_path, None, Some("worker"), |ctx, hc| {
+        let calls = [
+            ("agm_spawn", json!({"template": "w", "task": "abc"})),
+            (
+                "agm_branch_update",
+                json!({
+                    "branches_file": file.to_string_lossy(),
+                    "entry": "feat/x",
+                    "fields": {"status": "wip"},
+                }),
+            ),
+            (
+                "agm_workflow_submit",
+                json!({"task_id": "abc", "repo_cwd": dir.path(), "gate_cmd": "git --version"}),
+            ),
+        ];
+        for (i, (name, args)) in calls.into_iter().enumerate() {
+            let r = call(ctx, name, args);
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+            assert!(
+                r["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not available for role worker"),
+                "{r}"
+            );
+            assert!(hc.calls.borrow().is_empty());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
+            assert!(ctx.store.task_run("abc").unwrap().is_none());
+            let denied: i64 = ctx
+                .store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM actions WHERE kind = 'mcp_denied' AND target = ?1 AND ok = 0",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(denied, 1, "{name}");
+            let total: i64 = ctx
+                .store
+                .conn()
+                .query_row("SELECT COUNT(*) FROM actions", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(total, i as i64 + 1);
+        }
+    });
+}
+
+#[test]
+fn db_role_restricts_without_flag() {
+    with_ctx_role_at(PathBuf::from("providers.toml"), Some("t9"), None, |ctx| {
+        ctx.store
+            .upsert_terminal(&TerminalRow {
+                address: "t9".into(),
+                state: "live".into(),
+                role: Some("worker".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tool_names(ctx), RESTRICTED);
+    });
+    with_ctx_role_at(PathBuf::from("providers.toml"), Some("t10"), None, |ctx| {
+        let mut labels = BTreeMap::new();
+        labels.insert("agm.role".into(), "explore".into());
+        ctx.store
+            .upsert_terminal(&TerminalRow {
+                address: "t10".into(),
+                state: "live".into(),
+                labels,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tool_names(ctx), RESTRICTED);
+    });
+}
+
+#[test]
+fn flag_cannot_widen_db_role() {
+    with_ctx_role_at(
+        PathBuf::from("providers.toml"),
+        Some("t9"),
+        Some("manager"),
+        |ctx| {
+            ctx.store
+                .upsert_terminal(&TerminalRow {
+                    address: "t9".into(),
+                    state: "live".into(),
+                    role: Some("auditor".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(tool_names(ctx), RESTRICTED);
+        },
+    );
+}
+
+#[test]
+fn flag_role_is_normalized() {
+    with_ctx_role_at(
+        PathBuf::from("providers.toml"),
+        None,
+        Some(" Worker "),
+        |ctx| assert_eq!(tool_names(ctx), RESTRICTED),
+    );
+    with_ctx_role_at(
+        PathBuf::from("providers.toml"),
+        None,
+        Some("manager"),
+        |ctx| {
+            let names = tool_names(ctx);
+            assert_eq!(names.len(), 10, "{names:?}");
+            assert!(names.iter().any(|n| n == "agm_spawn"));
+        },
+    );
+}
+
+#[test]
+fn store_error_fails_closed() {
+    with_ctx_role_at(PathBuf::from("providers.toml"), Some("t9"), None, |ctx| {
+        ctx.store
+            .conn()
+            .execute("DROP TABLE terminals", [])
+            .unwrap();
+        assert_eq!(tool_names(ctx), RESTRICTED);
+    });
+}
+
+#[test]
+fn audit_and_explore_are_restricted() {
+    for role in ["audit", "explore"] {
+        with_ctx_role_at(PathBuf::from("providers.toml"), None, Some(role), |ctx| {
+            assert_eq!(tool_names(ctx), RESTRICTED, "{role}");
+        });
+    }
+}
+
+#[test]
+fn restricted_role_still_reads_resources() {
+    ctx_with_skills_role(Some("worker"), |ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        assert_eq!(r["result"]["resources"].as_array().unwrap().len(), 2, "{r}");
+        let uri = "skill://tdd/references/guide.md";
+        let r = request(ctx, "resources/read", json!({"uri": uri}));
+        assert_eq!(r["result"]["contents"][0]["text"], GUIDE_TEXT, "{r}");
+    });
+}
+
+#[test]
+fn restricted_send_and_quota_still_work() {
+    with_ctx_role_at(
+        PathBuf::from("providers.toml"),
+        None,
+        Some("worker"),
+        |ctx| {
+            let r = call(
+                ctx,
+                "agm_send",
+                json!({"to": "user", "kind": "REPORT", "text": "xong"}),
+            );
+            assert_eq!(r["result"]["isError"], false, "{r}");
+            let r = call(ctx, "agm_quota", json!({}));
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        },
+    );
+}
+
+#[test]
+fn unknown_tool_message_unchanged_for_workers() {
+    with_ctx_role_at(
+        PathBuf::from("providers.toml"),
+        None,
+        Some("worker"),
+        |ctx| {
+            let r = call(ctx, "agm_kill", json!({}));
+            assert_eq!(r["error"]["code"], -32602);
+            assert_eq!(r["error"]["message"], "unknown tool: agm_kill");
+        },
+    );
+}
+
+#[test]
 fn send_without_terminal_id_is_from_agent_never_user() {
     with_ctx(|ctx| {
         let r = call(
@@ -521,6 +917,7 @@ fn spawn_respects_max_workers() {
         cfg_path: cfg,
         caller_terminal: None,
         clock: || 0,
+        role: None,
     };
     store
         .upsert_terminal(&TerminalRow {
@@ -548,6 +945,7 @@ fn branch_update_refuses_worker_caller() {
         cfg_path: std::path::PathBuf::from("providers.toml"),
         caller_terminal: Some("t9".into()),
         clock: || 0,
+        role: None,
     };
     store
         .upsert_terminal(&TerminalRow {
@@ -565,7 +963,14 @@ fn branch_update_refuses_worker_caller() {
         "agm_branch_update",
         json!({"branches_file": file.to_string_lossy(), "entry": "feat/x", "fields": {"status": "wip"}}),
     );
-    assert!(err_text(&r).contains("thợ"));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not available for role worker"),
+        "{r}"
+    );
     assert!(!file.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -606,6 +1011,7 @@ fn workflow_submit_rejects_unlisted_gate_from_each_agent_source() {
         cfg_path: repo.path().join("providers.toml"),
         caller_terminal: Some("ceo-1".into()),
         clock: || 0,
+        role: None,
     };
     std::fs::write(&ctx.cfg_path, "[workflow]\ndefault_gate = 'echo ok'\n").unwrap();
 
@@ -644,6 +1050,7 @@ fn workflow_submit_accepts_allow_list_and_uses_configured_spelling() {
         cfg_path: repo.path().join("providers.toml"),
         caller_terminal: None,
         clock: || 0,
+        role: None,
     };
     std::fs::write(&ctx.cfg_path, "[workflow]\ngate_allow = ['echo ok']\n").unwrap();
     let result = call(
@@ -697,6 +1104,7 @@ fn workflow_submit_tool_inserts_queued_run() {
         cfg_path: repo.path().join("providers.toml"),
         caller_terminal: Some("ceo-1".into()),
         clock: || 42,
+        role: None,
     };
     std::fs::write(
         &ctx.cfg_path,
@@ -780,6 +1188,7 @@ fn workflow_resubmit_checks_fresh_terminal_status() -> Result<()> {
             cfg_path: cfg_path.clone(),
             caller_terminal: None,
             clock: || 42,
+            role: None,
         };
         let result = call(
             &ctx,
@@ -815,6 +1224,7 @@ fn workflow_submit_refuses_worker_caller() {
         cfg_path: repo.path().join("providers.toml"),
         caller_terminal: Some("t9".into()),
         clock: || 0,
+        role: None,
     };
     for role in ["worker", " Worker "] {
         store
@@ -830,7 +1240,14 @@ fn workflow_submit_refuses_worker_caller() {
             "agm_workflow_submit",
             json!({"task_id": "abc", "repo_cwd": repo.path(), "gate_cmd": "git --version", "manager": "ceo-1"}),
         );
-        assert!(err_text(&r).contains("worker"));
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(
+            r["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not available for role worker"),
+            "{r}"
+        );
         assert!(store.task_run("abc").unwrap().is_none());
     }
 }
@@ -889,6 +1306,7 @@ fn no_tool_call_ever_kills() {
         cfg_path: std::path::PathBuf::from("providers.toml"),
         caller_terminal: None,
         clock: || 0,
+        role: None,
     };
     let dir = std::env::temp_dir().join(format!("agm-mcp-nk-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -927,6 +1345,53 @@ fn no_tool_call_ever_kills() {
         "{recorded:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_tool_call_ever_kills_for_worker_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    std::fs::write(&file, "").unwrap();
+    with_ctx_hc_role_at(
+        PathBuf::from("providers.toml"),
+        Some("t1"),
+        Some("worker"),
+        |ctx, hc| {
+            live_term(ctx.store, "t1", "live", None);
+            let file = file.to_string_lossy().to_string();
+            let calls = [
+                ("agm_send", json!({"to": "t1", "kind": "GIAO", "text": "x"})),
+                ("agm_inbox", json!({})),
+                ("agm_ps", json!({})),
+                ("agm_quota", json!({})),
+                ("agm_spawn", json!({"template": "w", "task": "abc"})),
+                (
+                    "agm_branch_get",
+                    json!({"branches_file": file, "entry": "feat/x"}),
+                ),
+                (
+                    "agm_branch_update",
+                    json!({"branches_file": file, "entry": "feat/x", "fields": {"status": "wip"}}),
+                ),
+                ("agm_approval_check", json!({"action": "spawn_worker"})),
+                (
+                    "agm_workflow_submit",
+                    json!({"task_id": "abc", "repo_cwd": dir.path(), "gate_cmd": "git --version"}),
+                ),
+                ("agm_workflow_status", json!({})),
+            ];
+            for (n, a) in calls {
+                call(ctx, n, a);
+            }
+            let recorded = hc.calls.borrow();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|c| c.starts_with("kill") || c.starts_with("interrupt")),
+                "{recorded:?}"
+            );
+        },
+    );
 }
 
 #[test]
@@ -972,6 +1437,7 @@ fn caller_terminal_user_is_never_used_as_sender() {
         cfg_path: std::path::PathBuf::from("providers.toml"),
         caller_terminal: Some("User".into()),
         clock: || 0,
+        role: None,
     };
     let r = call(
         &ctx,
@@ -1063,6 +1529,7 @@ fn send_failed_delivery_is_tool_error() {
         cfg_path: std::path::PathBuf::from("providers.toml"),
         caller_terminal: None,
         clock: || 0,
+        role: None,
     };
     live_term(&store, "t1", "live", None);
     let r = call(
@@ -1105,6 +1572,30 @@ fn serve_handles_crlf_lines() {
 }
 
 #[test]
+fn mcp_spawn_refused_by_provider_block() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("providers.toml");
+    fs::write(
+        &cfg_path,
+        "[templates.worker-mid]\nprovider = \"opencode-go\"\n",
+    )?;
+    with_ctx_hc_role_at(cfg_path, None, None, |ctx, hc| -> Result<()> {
+        seed_provider_block(ctx.store, (ctx.clock)())?;
+        let r = call(
+            ctx,
+            "agm_spawn",
+            json!({"template":"worker-mid","task":"abc"}),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let reason = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(reason.contains(PROVIDER_SCOPE), "{reason}");
+        assert!(hc.calls.borrow().is_empty());
+        assert!(ctx.store.terminals(false)?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn mcp_spawn_refuses_busy_machine_without_creating_terminal() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = FakeHc::default();
@@ -1116,6 +1607,7 @@ fn mcp_spawn_refuses_busy_machine_without_creating_terminal() -> Result<()> {
         git: &FakeGit,
         cfg_path: dir.path().join("providers.toml"),
         caller_terminal: None,
+        role: None,
         clock: || 1,
     };
     let r = call(

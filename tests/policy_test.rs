@@ -2,10 +2,12 @@ mod common;
 
 use agmag::config::Config;
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
-use agmag::policy::{self, spawn_blocked_by_budget, task_tokens};
+use agmag::policy::{self, spawn_blocked_by_budget, task_tokens, validate_budget};
 use agmag::store::{BudgetRow, Store, TerminalRow};
 use anyhow::Result;
-use common::FakeHc;
+use common::{
+    FakeHc, PROVIDER_SCOPE, insert_provider_quota, provider_block_config, seed_provider_block,
+};
 
 /// Terminal của đầu việc `task`, liên kết với một phiên đã tiêu `output` token.
 fn worker(store: &Store, addr: &str, app: &str, task: &str, output: u64) -> i64 {
@@ -51,6 +53,31 @@ fn budget(store: &Store, scope: &str, unit: &str, soft: f64, hard: f64, action: 
             action: action.into(),
         })
         .unwrap();
+}
+
+#[test]
+fn validate_budget_units_and_actions() {
+    assert_eq!(
+        validate_budget("task:a", 1.0, 2.0, "notify").unwrap(),
+        "tokens"
+    );
+    assert_eq!(
+        validate_budget("provider:codex:10080", 80.0, 95.0, "notify").unwrap(),
+        "percent"
+    );
+    assert_eq!(
+        validate_budget("provider:codex:10080", 80.0, 95.0, "block").unwrap(),
+        "percent"
+    );
+    let err = validate_budget("task:a", 1.0, 2.0, "block")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("block"), "{err}");
+    assert!(validate_budget("bogus", 1.0, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", f64::NAN, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", -1.0, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", 3.0, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", 1.0, 2.0, "explode").is_err());
 }
 
 #[test]
@@ -130,6 +157,87 @@ fn hard_action_never_kills_codex_claude() -> Result<()> {
             .iter()
             .any(|i| i.source == "request" && i.terminal.as_deref() == Some("t1"))
     );
+    Ok(())
+}
+
+#[test]
+fn provider_block_reports_reason() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let cfg = provider_block_config();
+    let now = 60_000;
+    seed_provider_block(&store, now)?;
+    let reason = policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now)?
+        .expect("provider quota over the hard limit must block");
+    assert!(
+        reason.contains(PROVIDER_SCOPE) && reason.contains("worker-mid"),
+        "{reason}"
+    );
+
+    insert_provider_quota(&store, now + 1, 95.0)?;
+    assert!(policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now + 1)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn provider_block_ignores_unmapped_template_notify_action_and_stale_data() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut cfg = provider_block_config();
+    cfg.policy.quota_stale_min = 2;
+    let now = 60_000;
+    budget(&store, PROVIDER_SCOPE, "percent", 80.0, 95.0, "block");
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now)?,
+        None,
+        "missing quota"
+    );
+
+    seed_provider_block(&store, now)?;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-fast", now)?,
+        None,
+        "unmapped template"
+    );
+    let later = now + 3 * 60_000;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", later)?,
+        None,
+        "stale quota"
+    );
+    insert_provider_quota(&store, later, 50.0)?;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", later)?,
+        None,
+        "below the hard limit"
+    );
+
+    budget(&store, PROVIDER_SCOPE, "percent", 80.0, 95.0, "notify");
+    insert_provider_quota(&store, later + 1, 97.0)?;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", later + 1)?,
+        None,
+        "notification budget"
+    );
+    Ok(())
+}
+
+#[test]
+fn budgets_tick_block_text_mentions_blocked_spawns() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let now = 60_000;
+    seed_provider_block(&store, now)?;
+    policy::tick(&store, &provider_block_config(), &hc, now)?;
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].text.contains(PROVIDER_SCOPE), "{}", inbox[0].text);
+    assert!(
+        inbox[0]
+            .text
+            .contains("spawns of templates mapped to opencode-go are blocked"),
+        "{}",
+        inbox[0].text
+    );
+    assert!(hc.calls.borrow().is_empty());
     Ok(())
 }
 

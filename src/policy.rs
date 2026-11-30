@@ -2,7 +2,7 @@
 //! phiên nằm ở `rotation.rs` (§5.9).
 //! Mọi hành động tự động tắt được bằng `agm policy off` (setting `policy = off`).
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
 
 use crate::actions::{self, Caller};
@@ -12,6 +12,30 @@ use crate::model::Source;
 use crate::store::{BudgetRow, Store, TerminalRow};
 
 pub const POLICY_ACTOR: &str = "agm-policy";
+
+/// Kiểm tra phạm vi, ngưỡng và hành động của ngân sách; trả về đơn vị của phạm vi.
+pub fn validate_budget(scope: &str, soft: f64, hard: f64, action: &str) -> Result<&'static str> {
+    let unit = match scope.split(':').collect::<Vec<_>>().as_slice() {
+        ["task", id] if !id.is_empty() => "tokens",
+        ["provider", p, w] if !p.is_empty() && w.parse::<u32>().is_ok() => "percent",
+        _ => bail!(
+            "phạm vi '{scope}' không hợp lệ: dùng task:<ID> hoặc provider:<tên>:<phút cửa sổ> (vd provider:codex:10080)"
+        ),
+    };
+    if !soft.is_finite() || !hard.is_finite() || soft < 0.0 || hard < 0.0 {
+        bail!("ngưỡng phải là số hữu hạn ≥ 0");
+    }
+    if soft > hard {
+        bail!("ngưỡng mềm ({soft}) phải ≤ ngưỡng cứng ({hard})");
+    }
+    if !matches!(action, "notify" | "interrupt" | "kill" | "block") {
+        bail!("hành động '{action}' không hợp lệ: notify | interrupt | kill | block");
+    }
+    if action == "block" && unit != "percent" {
+        bail!("hành động block chỉ hợp lệ cho phạm vi provider:<tên>:<phút>");
+    }
+    Ok(unit)
+}
 
 pub fn enabled(store: &Store) -> Result<bool> {
     Ok(store.setting("policy")?.as_deref() != Some("off"))
@@ -87,6 +111,40 @@ pub fn spawn_blocked_by_budget(store: &Store, task: &str) -> Result<Option<Strin
             return Ok(Some(format!(
                 "ngân sách {scope} đã vượt ngưỡng cứng: {v:.0} / {:.0} {}",
                 b.hard, b.unit
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn provider_budget_scope(scope: &str) -> Option<(&str, u32)> {
+    let (provider, window) = scope.strip_prefix("provider:")?.split_once(':')?;
+    Some((provider, window.parse().ok()?))
+}
+
+/// Return the reason to refuse a spawn when a mapped provider reaches a hard block limit.
+pub fn spawn_blocked_by_provider(
+    store: &Store,
+    cfg: &Config,
+    template: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    let Some(provider) = cfg
+        .templates
+        .get(template)
+        .and_then(|template| template.provider.as_deref())
+    else {
+        return Ok(None);
+    };
+    for b in store.budgets()?.into_iter().filter(|b| b.action == "block") {
+        if let Some((p, window)) = provider_budget_scope(&b.scope)
+            && p == provider
+            && let Some(v) = provider_percent(store, cfg, p, window, now_ms)?
+            && v >= b.hard
+        {
+            return Ok(Some(format!(
+                "provider budget {} exceeded the hard limit: {v:.0}% / {:.0}% (template {template} is blocked)",
+                b.scope, b.hard
             )));
         }
     }
@@ -182,10 +240,17 @@ fn budgets_tick(store: &Store, cfg: &Config, hc: &dyn Hc, now: i64) -> Result<()
         }
         store.set_setting(&key, level)?;
         if level == "hard" {
-            let text = format!(
+            let mut text = format!(
                 "Ngân sách {} đã vượt ngưỡng cứng ({:.0} {})",
                 b.scope, b.hard, b.unit
             );
+            if b.action == "block"
+                && let Some((provider, _)) = provider_budget_scope(&b.scope)
+            {
+                text.push_str(&format!(
+                    "; spawns of templates mapped to {provider} are blocked"
+                ));
+            }
             notify(store, cfg, hc, "hard", task, &text, now)?;
             if let (Some(task), "kill" | "interrupt") = (task, b.action.as_str()) {
                 let caller = Caller::Agent(Some(POLICY_ACTOR.into()));

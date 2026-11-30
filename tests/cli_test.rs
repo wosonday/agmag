@@ -61,7 +61,7 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.6.1");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.7.0");
 }
 
 #[test]
@@ -273,6 +273,47 @@ fn cli_budget_set_ls_rm() {
             .status
             .success()
     );
+}
+
+#[test]
+fn cli_budget_block_provider_only() {
+    let tmp = sandbox(None);
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "budget",
+            "set",
+            "provider:codex:10080",
+            "--soft",
+            "80",
+            "--hard",
+            "95",
+            "--action",
+            "block",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json(&agm_env(tmp.path(), &["budget", "ls", "--json"], &[]));
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["scope"] == "provider:codex:10080" && r["action"] == "block"),
+        "{v}"
+    );
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "budget", "set", "task:a", "--soft", "1", "--hard", "2", "--action", "block",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]
@@ -726,6 +767,99 @@ fn cli_cleanup_yes_without_human_confirmation_does_not_touch_terminals() {
     );
 }
 
+fn write_skill(root: &Path, dir: &str, description: &str) {
+    let d = root.join(dir);
+    fs::create_dir_all(&d).unwrap();
+    fs::write(
+        d.join("SKILL.md"),
+        format!("---\nname: {dir}\ndescription: {description}\n---\n\nbody of {dir}\n"),
+    )
+    .unwrap();
+}
+
+fn skills_sandbox() -> TempDir {
+    let tmp = sandbox(None);
+    let root = tmp.path().join("skills");
+    write_skill(&root, "a-skill", "A skill");
+    write_skill(&root, "b-skill", "B skill");
+    let paths = root.display().to_string().replace('\\', "/");
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        format!("[skills]\npaths = [\"{paths}\"]\n"),
+    )
+    .unwrap();
+    tmp
+}
+
+#[test]
+fn cli_skills_ls_json() {
+    let tmp = skills_sandbox();
+    let out = agm_env(tmp.path(), &["skills", "ls", "--json"], &[]);
+    let v = json(&out);
+    let skills = v["skills"].as_array().expect("skills array");
+    assert_eq!(skills.len(), 2);
+    assert_eq!(skills[0]["name"], "a-skill");
+    assert_eq!(skills[0]["description"], "A skill");
+    let skill_md = skills[0]["skill_md"].as_str().expect("skill_md");
+    let skill_md = Path::new(skill_md);
+    assert!(skill_md.is_absolute(), "{}", skill_md.display());
+    assert!(skill_md.is_file(), "{}", skill_md.display());
+    assert!(!skills[0]["dir"].as_str().unwrap().is_empty());
+    assert_eq!(skills[0]["uri"], "skill://a-skill/SKILL.md");
+    assert!(v["shadowed"].is_array());
+    assert!(v["warnings"].is_array());
+}
+
+#[test]
+fn cli_skills_ls_human() {
+    let tmp = skills_sandbox();
+    let out = agm_env(tmp.path(), &["skills", "ls"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("a-skill"), "{stdout}");
+    assert!(!stdout.trim_start().starts_with('{'), "{stdout}");
+}
+
+#[test]
+fn cli_skills_resolve_prints_paths_in_order() {
+    let tmp = skills_sandbox();
+    let out = agm_env(tmp.path(), &["skills", "resolve", "b-skill,a-skill"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    for (line, name) in lines.iter().zip(["b-skill", "a-skill"]) {
+        let normalized = line.replace('\\', "/");
+        assert!(normalized.ends_with(&format!("/{name}/SKILL.md")), "{line}");
+        assert!(Path::new(line).is_file(), "{line}");
+    }
+}
+
+#[test]
+fn cli_skills_resolve_unknown_fails() {
+    let tmp = skills_sandbox();
+    let out = agm_env(tmp.path(), &["skills", "resolve", "a-skill,nope,nada"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("nope") && stderr.contains("nada"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn cli_help_is_english_for_every_command() {
     let tmp = sandbox(None);
@@ -760,6 +894,9 @@ fn cli_help_is_english_for_every_command() {
         &["hook", "install"],
         &["sys"],
         &["tui"],
+        &["skills"],
+        &["skills", "ls"],
+        &["skills", "resolve"],
         &["workflow"],
         &["workflow", "submit"],
         &["workflow", "ls"],
@@ -990,6 +1127,15 @@ fn branch_get_missing_entry_fails() {
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("không có mục a/nope"));
+}
+
+#[test]
+fn cli_mcp_help_mentions_role() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["mcp", "--help"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--role"), "{text}");
 }
 
 #[test]

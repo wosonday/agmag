@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-30
+
+### Thêm mới
+
+- Skills over MCP: thêm capability `resources` (`subscribe: false`, `listChanged: false`); `resources/list` liệt kê danh mục kỹ năng (bắt đầu bằng `skill://index.json`), `resources/read` đọc `skill://<name>/SKILL.md`, `skill://<name>/references/<file>` và `skill://index.json`; mọi đường dẫn có `..` hoặc ký tự lạ đều bị từ chối (`-32602`). Thêm `[skills] paths = [...]` (quét một cấp, cùng tên thì bản đầu tiên thắng) và lệnh `agm skills ls|resolve` để lấy danh sách/đường dẫn `SKILL.md` cho phiên không mount MCP.
+- MCP lọc theo vai trò: `agm mcp --role R` kết hợp với vai trò của terminal trong `agm.db`, **chọn cái bị hạn chế nhất** (`--role` không bao giờ mở rộng quyền). Vai trò `worker`/`explore`/`auditor`/`audit` chỉ thấy và gọi được `agm_send`, `agm_quota`, `agm_branch_get` cùng toàn bộ `resources/*`; mọi tool khác (kể cả `agm_spawn`, `agm_branch_update`, `agm_workflow_submit`) bị ẩn và từ chối không có tác dụng phụ, chỉ ghi action `mcp_denied`.
+- `agm tui`: thêm bảng `workflows` chọn qua `view workflows` (nằm trong số tối đa 3 bảng), hiện lượt chạy với đầu việc, tier, số lần thử, trạng thái và terminal; render sạch ở 110 cột (chế độ chữ cũng gọn ở 60 cột).
+- `agm budget set provider:<name>:<minutes> --soft S --hard H --action block`: vượt ngưỡng cứng thì từ chối spawn các template ánh xạ tới provider đó. Ánh xạ nằm ở `[templates."<name>"] provider = "<provider>"` trong `providers.toml`; dữ liệu hạn mức cũ/stale thì không chặn.
+
+### Thay đổi
+
+- `actions::spawn_precheck` giờ cũng từ chối template của provider đang bị block, nên CLI, MCP, xoay vòng và engine workflow đều đi qua một chỗ kiểm (workflow đứng yên chờ thay vì chuyển `needs_attention`).
+
 ## [0.6.1] - 2026-11-30
 
 ### Thêm mới

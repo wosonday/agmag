@@ -1625,3 +1625,59 @@ fn exit_code_distinguishes_spawned_without_brief_from_other_errors() {
     assert_ne!(actions::EXIT_BRIEF_UNDELIVERED, 1);
     assert_ne!(actions::EXIT_BRIEF_UNDELIVERED, 2); // clap dùng 2 cho lỗi cú pháp
 }
+
+#[test]
+fn only_user_spawn_can_override_machine_busy() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    hc.health.borrow_mut().busy.push("ram 99% > 95%".into());
+    let cfg = Config::builtin();
+    let req = SpawnReq {
+        template: "worker-mid".into(),
+        task: "abc".into(),
+        role: "worker".into(),
+        ..Default::default()
+    };
+    let user = Caller::User { confirmed: false };
+    for (caller, ignore) in [(&user, false), (&Caller::Agent(None), true)] {
+        let error = actions::spawn_as(&store, &hc, &cfg, &req, caller, ignore, 1).unwrap_err();
+        assert_eq!(error.to_string(), "machine busy: ram 99% > 95%");
+    }
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.terminals(false)?.is_empty());
+    let result = actions::spawn_as(&store, &hc, &cfg, &req, &user, true, 2)?;
+    assert_eq!(result.address, "t99");
+    Ok(())
+}
+
+#[test]
+fn spawn_cpu_warning_is_advisory_and_logged_once() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let warning = "cpu avg 99% > 95% (5 samples)";
+    hc.health.borrow_mut().warnings.push(warning.into());
+    let req = SpawnReq {
+        template: "worker-mid".into(),
+        task: "abc".into(),
+        role: "worker".into(),
+        ..Default::default()
+    };
+    let result = actions::spawn_as(
+        &store,
+        &hc,
+        &Config::builtin(),
+        &req,
+        &Caller::Agent(None),
+        false,
+        1,
+    )?;
+    assert_eq!(result.address, "t99");
+    assert_eq!(result.warnings, [warning]);
+    let count: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM actions WHERE kind = 'spawn_cpu_warn' AND detail = ?1",
+        [warning],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    Ok(())
+}

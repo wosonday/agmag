@@ -58,6 +58,10 @@ impl Engine {
                 advance(store, cfg, hc, git, &mut run, now)
             };
             if let Err(err) = result {
+                if let Some(busy) = err.downcast_ref::<actions::MachineBusy>() {
+                    record_resource_wait(store, &run, busy, now)?;
+                    continue;
+                }
                 eprintln!("workflow {}: {err:#}", run.task_id);
                 store.log_action(
                     WORKFLOW_ACTOR,
@@ -121,6 +125,56 @@ impl Engine {
     }
 }
 
+fn record_resource_wait(
+    store: &Store,
+    run: &TaskRun,
+    busy: &actions::MachineBusy,
+    now: i64,
+) -> Result<()> {
+    // Use action history to keep an episode intact across daemon restarts.
+    // A stage change, resume, or resubmission starts a fresh episode.
+    store.conn().execute(
+        "INSERT INTO actions (ts_ms, actor, kind, target, detail, ok)
+         SELECT ?1, ?2, 'resource_wait', ?3, ?4, 0
+         WHERE EXISTS (
+             SELECT 1 FROM task_runs WHERE task_id = ?3 AND state = ?5 AND spawn_seq = ?6
+         ) AND COALESCE((
+             SELECT kind FROM actions WHERE target = ?3
+               AND kind IN ('resource_wait', 'workflow_spawn', 'workflow_gate', 'workflow_review',
+                            'workflow_pause', 'workflow_attention', 'workflow_resume',
+                            'workflow_submit', 'workflow_resubmit', 'workflow_cancel')
+             ORDER BY id DESC LIMIT 1
+         ), '') <> 'resource_wait'",
+        rusqlite::params![
+            now,
+            WORKFLOW_ACTOR,
+            run.task_id,
+            busy.to_string(),
+            run.state,
+            run.spawn_seq
+        ],
+    )?;
+    Ok(())
+}
+
+fn workflow_spawn_health(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    run: &TaskRun,
+    now: i64,
+) -> Result<actions::SpawnHealth> {
+    actions::check_spawn_health(
+        store,
+        hc,
+        cfg,
+        &Caller::Agent(Some(WORKFLOW_ACTOR.into())),
+        false,
+        &run.task_id,
+        now,
+    )
+}
+
 fn advance(
     store: &Store,
     cfg: &Config,
@@ -131,6 +185,7 @@ fn advance(
 ) -> Result<()> {
     match run.state.as_str() {
         "queued" => {
+            let health = workflow_spawn_health(store, cfg, hc, run, now)?;
             match git.current_branch(&run.worktree_path) {
                 Ok(branch) if branch == run.branch => {}
                 Ok(branch) => {
@@ -172,9 +227,9 @@ fn advance(
             if let Some(address) = &run.terminal {
                 retire(store, cfg, hc, address, now)?;
             }
-            begin_spawn(store, cfg, hc, run, "worker", now)
+            begin_worker_spawn(store, cfg, hc, run, health, now)
         }
-        "spawning" => attempt_spawn(store, cfg, hc, run, now),
+        "spawning" => attempt_spawn(store, cfg, hc, run, None, now),
         "working" | "reviewing" | "docs_updating" => advance_stage(store, cfg, hc, git, run, now),
         _ => Ok(()),
     }
@@ -318,7 +373,7 @@ fn review_pass(
     if save_stage(store, run, "reviewing", now)? {
         retire_stage(store, cfg, hc, run, now)?;
         if run.state == "spawning" {
-            attempt_spawn(store, cfg, hc, run, now)?;
+            attempt_spawn(store, cfg, hc, run, None, now)?;
         } else {
             publish_attention(store, hc, run, "too many spawns", now)?;
         }
@@ -534,7 +589,7 @@ fn apply_gate_outcome(
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;
     } else if run.state == "spawning" {
-        attempt_spawn(store, cfg, hc, run, now)?;
+        attempt_spawn(store, cfg, hc, run, None, now)?;
     } else if run.state == "ready" {
         publish_ready(store, cfg, hc, run, now)?;
     }
@@ -601,12 +656,12 @@ fn send_worker_feedback(
     Ok(message.status == "sent")
 }
 
-fn begin_spawn(
+fn begin_worker_spawn(
     store: &Store,
     cfg: &Config,
     hc: &dyn Hc,
     run: &mut TaskRun,
-    role: &str,
+    health: actions::SpawnHealth,
     now: i64,
 ) -> Result<()> {
     if run.spawn_seq >= 99 {
@@ -614,10 +669,10 @@ fn begin_spawn(
         return needs_attention(store, hc, run, &from, "too many spawns", now);
     }
     let expected = run.state.clone();
-    prepare_spawn(store, run, role)?;
+    prepare_spawn(store, run, "worker")?;
     run.state = "spawning".into();
     if save_stage(store, run, &expected, now)? {
-        attempt_spawn(store, cfg, hc, run, now)?;
+        attempt_spawn(store, cfg, hc, run, Some(health), now)?;
     }
     Ok(())
 }
@@ -666,6 +721,7 @@ fn attempt_spawn(
     cfg: &Config,
     hc: &dyn Hc,
     run: &mut TaskRun,
+    health: Option<actions::SpawnHealth>,
     now: i64,
 ) -> Result<()> {
     let name = run.spawn_name.as_deref().context("missing spawn_name")?;
@@ -716,8 +772,12 @@ fn attempt_spawn(
         cwd: Some(run.worktree_path.clone()),
         text: vec![brief],
     };
-    match actions::spawn(store, hc, cfg, &req, now) {
-        Ok(address) => adopt(store, cfg, run, &address, now),
+    let health = match health {
+        Some(health) => health,
+        None => workflow_spawn_health(store, cfg, hc, run, now)?,
+    };
+    match actions::spawn_checked(store, hc, cfg, &req, health, now) {
+        Ok(result) => adopt(store, cfg, run, &result.address, now),
         Err(err) => match classify_spawn_error(&err) {
             SpawnError::Undelivered { address, detail } => {
                 let stage = spawn_stage(role)?;

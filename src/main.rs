@@ -178,6 +178,9 @@ enum Cmd {
         /// Working directory for the spawned terminal
         #[arg(long)]
         cwd: Option<String>,
+        /// Bypass RAM and disk pressure checks (interactive users only)
+        #[arg(long)]
+        ignore_health: bool,
         /// Initial prompt or text passed after `--`
         #[arg(last = true)]
         text: Vec<String>,
@@ -791,6 +794,7 @@ fn run(cli: Cli) -> Result<()> {
             role,
             name,
             cwd,
+            ignore_health,
             text,
         } => ops::spawn(
             &store,
@@ -803,6 +807,7 @@ fn run(cli: Cli) -> Result<()> {
                 cwd,
                 text,
             },
+            ignore_health,
             now,
         ),
         Cmd::Kill { target, yes } => ops::stop(&store, &target, "kill", yes, now),

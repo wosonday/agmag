@@ -273,10 +273,28 @@ pub fn reply(store: &Store, id: i64, text: &str, now: i64) -> Result<()> {
 
 // ---------- sinh / dừng agent ----------
 
-pub fn spawn(store: &Store, cfg: &Config, req: &SpawnReq, now: i64) -> Result<()> {
-    match actions::spawn(store, &HcCli::default(), cfg, req, now) {
-        Ok(addr) => {
-            println!("{addr}");
+pub fn spawn(
+    store: &Store,
+    cfg: &Config,
+    req: &SpawnReq,
+    ignore_health: bool,
+    now: i64,
+) -> Result<()> {
+    let caller = caller(store, false, None)?;
+    match actions::spawn_as(
+        store,
+        &HcCli::default(),
+        cfg,
+        req,
+        &caller,
+        ignore_health,
+        now,
+    ) {
+        Ok(result) => {
+            println!("{}", result.address);
+            if !result.warnings.is_empty() {
+                eprintln!("warn: {}", result.warnings.join(", "));
+            }
             Ok(())
         }
         Err(e) => {

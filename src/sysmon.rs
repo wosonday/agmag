@@ -539,6 +539,18 @@ pub fn health_verdict(
     out
 }
 
+pub trait HealthProbe {
+    fn check(&self, policy: &Policy) -> Health;
+}
+
+pub struct SystemHealthProbe;
+
+impl HealthProbe for SystemHealthProbe {
+    fn check(&self, policy: &Policy) -> Health {
+        sample_health(policy)
+    }
+}
+
 /// One health check: RAM and disks once, then `spawn_cpu_samples` CPU readings taken
 /// `spawn_cpu_interval_ms` apart (first reading discarded), averaged into one percentage.
 pub fn sample_health(p: &Policy) -> Health {

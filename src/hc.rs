@@ -99,6 +99,9 @@ pub struct RunSpec {
 }
 
 pub trait Hc {
+    fn health_probe(&self) -> &dyn crate::sysmon::HealthProbe {
+        &crate::sysmon::SystemHealthProbe
+    }
     fn templates(&self) -> Result<Vec<Value>> {
         bail!("hc templates không được hỗ trợ")
     }

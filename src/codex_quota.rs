@@ -115,10 +115,14 @@ pub fn fetch_usage() -> Result<String> {
         .context("chạy codex app-server")?;
 
     let res = fetch_usage_inner(&mut child, &bin, deadline);
-    let _cleanup = crate::proc::kill_owned_codex_app_server(&mut child);
-    // A child whose identity could not be confirmed may still exit on stdin EOF.
+    // Not an exact owned app-server (e.g. a `codex.cmd` wrapper or a fake bin): fall back to
+    // the general cleanup, which still refuses every Codex/Claude process in the tree.
+    if crate::proc::kill_owned_codex_app_server(&mut child).is_none() {
+        crate::proc::kill_child_tree(&mut child);
+    }
+    // A child whose tree could not be cleaned may still exit on stdin EOF.
     #[cfg(unix)]
-    if _cleanup.is_none() && matches!(child.try_wait(), Ok(None)) {
+    if matches!(child.try_wait(), Ok(None)) {
         let _ = thread::Builder::new().spawn(move || {
             let _ = child.wait();
         });

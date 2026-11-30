@@ -122,6 +122,28 @@ fn provider_budget_scope(scope: &str) -> Option<(&str, u32)> {
     Some((provider, window.parse().ok()?))
 }
 
+/// Return the first hard block limit reached by fresh quota data for this provider.
+pub fn provider_budget_exceeded(
+    store: &Store,
+    cfg: &Config,
+    provider: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    for b in store.budgets()?.into_iter().filter(|b| b.action == "block") {
+        if let Some((p, window)) = provider_budget_scope(&b.scope)
+            && p == provider
+            && let Some(v) = provider_percent(store, cfg, p, window, now_ms)?
+            && v >= b.hard
+        {
+            return Ok(Some(format!(
+                "provider budget {} exceeded the hard limit: {v:.0}% / {:.0}%",
+                b.scope, b.hard
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Return the reason to refuse a spawn when a mapped provider reaches a hard block limit.
 pub fn spawn_blocked_by_provider(
     store: &Store,
@@ -136,19 +158,24 @@ pub fn spawn_blocked_by_provider(
     else {
         return Ok(None);
     };
-    for b in store.budgets()?.into_iter().filter(|b| b.action == "block") {
-        if let Some((p, window)) = provider_budget_scope(&b.scope)
-            && p == provider
-            && let Some(v) = provider_percent(store, cfg, p, window, now_ms)?
-            && v >= b.hard
-        {
-            return Ok(Some(format!(
-                "provider budget {} exceeded the hard limit: {v:.0}% / {:.0}% (template {template} is blocked)",
-                b.scope, b.hard
-            )));
-        }
-    }
-    Ok(None)
+    Ok(provider_budget_exceeded(store, cfg, provider, now_ms)?
+        .map(|reason| format!("{reason} (template {template} is blocked)")))
+}
+
+/// Return the provider budget block for a managed Claude Code or Codex successor.
+pub fn successor_blocked(
+    store: &Store,
+    cfg: &Config,
+    app: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    let provider = match app {
+        "claude-code" => "claude",
+        "codex" => "codex",
+        _ => return Ok(None),
+    };
+    Ok(provider_budget_exceeded(store, cfg, provider, now_ms)?
+        .map(|reason| format!("{reason} (successor session for {app} is blocked)")))
 }
 
 /// % ngữ cảnh của phiên: cửa sổ ghi trong CSDL (log/hook) hoặc theo cấu hình model.

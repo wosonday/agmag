@@ -152,6 +152,92 @@ fn checked_plan(nodes: &[ProcNode], pid: u32, start_time: Option<u64>) -> Result
 pub fn kill_tree(pid: u32, start_time: Option<u64>) -> Result<KillReport> {
     let system = process_table()?;
     let plan = checked_plan(&read_nodes(&system), pid, start_time)?;
+    terminate_plan(&system, plan)
+}
+
+#[cfg(windows)]
+pub(crate) fn gate_shell_exited(child: &mut Child) -> std::io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
+}
+
+#[cfg(unix)]
+pub(crate) fn gate_shell_exited(child: &mut Child) -> std::io::Result<bool> {
+    // Keep the exited shell unreaped so its PID still identifies the gate's process group.
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: info is writable and waitid only inspects the specified owned child.
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0
+        {
+            // SAFETY: successful waitid sets si_pid to the child PID, or zero if still running.
+            return Ok(unsafe { info.assume_init().si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Clean up an exited gate while its owned shell PID is still reserved.
+pub(crate) fn kill_exited_gate_tree(child: &Child) -> Result<KillReport> {
+    let system = process_table()?;
+    let mut nodes = read_nodes(&system);
+    let pid = child.id();
+    let root = exited_gate_root(child, &system, &mut nodes)?;
+    let start_time = root.start_time;
+    nodes.retain(|node| node.pid != pid);
+    nodes.push(root);
+    let plan = checked_plan(&nodes, pid, Some(start_time))?;
+    terminate_plan(&system, plan.into_iter().filter(|&node| node != pid))
+}
+
+#[cfg(windows)]
+fn exited_gate_root(child: &Child, _: &System, _: &mut [ProcNode]) -> Result<ProcNode> {
+    use std::os::windows::io::AsRawHandle;
+
+    // The child's open handle keeps its PID reserved after exit. Windows preserves parent PIDs.
+    Ok(ProcNode {
+        pid: child.id(),
+        parent: None,
+        name: "cmd.exe".into(),
+        exe: None,
+        cmd: String::new(),
+        start_time: windows_process_start(child.as_raw_handle()).context("identify gate shell")?,
+    })
+}
+
+#[cfg(unix)]
+fn exited_gate_root(child: &Child, system: &System, nodes: &mut [ProcNode]) -> Result<ProcNode> {
+    let pid = child.id();
+    let root = system
+        .process(Pid::from_u32(pid))
+        .map(read_node)
+        .context("identify unreaped gate shell")?;
+    // Unix reparents orphans. Recover the branches of the tree from the shell's private group.
+    let group: HashSet<_> = nodes
+        .iter()
+        .filter(|node| {
+            // SAFETY: getpgid only queries the process group of this positive PID.
+            unsafe { libc::getpgid(node.pid as libc::pid_t) == pid as libc::pid_t }
+        })
+        .map(|node| node.pid)
+        .collect();
+    for node in nodes {
+        if group.contains(&node.pid) && node.parent.is_none_or(|parent| !group.contains(&parent)) {
+            node.parent = Some(pid);
+        }
+    }
+    Ok(root)
+}
+
+fn terminate_plan(system: &System, plan: impl IntoIterator<Item = u32>) -> Result<KillReport> {
     let mut confirmed = System::new().context("initialize process identity check")?;
     let mut killed = Vec::new();
     let mut attempted = Vec::new();
@@ -210,10 +296,8 @@ fn terminate(process: &Process) -> bool {
 #[cfg(windows)]
 fn terminate(process: &Process) -> bool {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        TerminateProcess,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
 
     // sysinfo 0.40.4 shells out by PID on Windows. Check and terminate through one handle.
@@ -228,25 +312,25 @@ fn terminate(process: &Process) -> bool {
     if handle.is_null() {
         return false;
     }
-    // SAFETY: handle is non-null and owned here. GetProcessTimes writes to four distinct FILETIMEs.
+    // SAFETY: handle is non-null and owned here.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: the handle has PROCESS_TERMINATE rights and still refers to the checked process.
+    windows_process_start(handle.as_raw_handle()) == Some(process.start_time())
+        && unsafe { TerminateProcess(handle.as_raw_handle(), 1) != 0 }
+}
+
+#[cfg(windows)]
+fn windows_process_start(handle: std::os::windows::io::RawHandle) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-    if unsafe {
-        GetProcessTimes(
-            handle.as_raw_handle(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    } == 0
-    {
-        return false;
+    // SAFETY: GetProcessTimes checks the handle and writes to four distinct FILETIMEs.
+    if unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return None;
     }
     let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    let start = (ticks / 10_000_000).saturating_sub(11_644_473_600);
-    // SAFETY: the handle has PROCESS_TERMINATE rights and still refers to the checked process.
-    start == process.start_time() && unsafe { TerminateProcess(handle.as_raw_handle(), 1) != 0 }
+    Some((ticks / 10_000_000).saturating_sub(11_644_473_600))
 }
 
 /// Stop and reap an owned child when the process tree passes the protection check.

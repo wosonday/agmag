@@ -1,10 +1,12 @@
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+
+use crate::proc::{self, KillReport};
 
 pub struct GateJob {
     pub task_id: String,
@@ -55,8 +57,9 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
         };
         #[cfg(unix)]
         let mut command = {
+            use std::os::unix::process::CommandExt;
             let mut command = Command::new("sh");
-            command.args(["-c", &segment]);
+            command.args(["-c", &segment]).process_group(0);
             command
         };
         let mut child = command
@@ -66,40 +69,40 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("start gate segment: {segment}"))?;
-        let stdout = child.stdout.take().context("gate stdout missing")?;
-        let stderr = child.stderr.take().context("gate stderr missing")?;
-        let stdout = thread::spawn(move || read_tail(stdout));
-        let stderr = thread::spawn(move || read_tail(stderr));
         let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().context("poll gate shell")? {
-                break status;
+        let stdout = start_reader(child.stdout.take().context("gate stdout missing")?);
+        let stderr = start_reader(child.stderr.take().context("gate stderr missing")?);
+        let remaining = || job.timeout.saturating_sub(started.elapsed());
+        while !proc::gate_shell_exited(&mut child).context("poll gate shell")? {
+            let wait = remaining();
+            if wait.is_zero() {
+                return Ok(cleanup_failure(
+                    format!(
+                        "gate timed out after {} s: {segment}",
+                        job.timeout.as_secs()
+                    ),
+                    proc::kill_child_tree(&mut child),
+                ));
             }
-            if started.elapsed() >= job.timeout {
-                let report = crate::proc::kill_child_tree(&mut child);
-                let mut output = format!(
-                    "gate timed out after {} s: {segment}",
-                    job.timeout.as_secs()
-                );
-                match report {
-                    Some(report) if !report.survivors.is_empty() => {
-                        output
-                            .push_str(&format!("\nsurviving process PIDs: {:?}", report.survivors));
-                    }
-                    None => output.push_str("\ncould not verify gate process cleanup"),
-                    _ => {}
-                }
-                // Descendants may still hold the pipes; do not wait for their EOF on timeout.
-                return Ok(GateOutcome { ok: false, output });
-            }
-            thread::sleep(Duration::from_millis(200));
-        };
-        let stdout = stdout
-            .join()
-            .map_err(|_| anyhow::anyhow!("gate stdout reader panicked"))??;
-        let stderr = stderr
-            .join()
-            .map_err(|_| anyhow::anyhow!("gate stderr reader panicked"))??;
+            thread::sleep(wait.min(Duration::from_millis(200)));
+        }
+        let output = stdout.recv_timeout(remaining()).and_then(|stdout| {
+            stderr
+                .recv_timeout(remaining())
+                .map(|stderr| (stdout, stderr))
+        });
+        if matches!(output, Err(RecvTimeoutError::Timeout)) {
+            let report = proc::kill_exited_gate_tree(&child).ok();
+            child.wait().context("reap gate shell")?;
+            return Ok(cleanup_failure(
+                format!("gate output still held open after exit: {segment}"),
+                report,
+            ));
+        }
+        let status = child.wait().context("reap gate shell")?;
+        let (stdout, stderr) = output.context("gate output reader disconnected")?;
+        let stdout = stdout.context("read gate stdout")?;
+        let stderr = stderr.context("read gate stderr")?;
         outcome = GateOutcome {
             ok: status.success(),
             output: format!(
@@ -115,6 +118,25 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
         }
     }
     Ok(outcome)
+}
+
+fn cleanup_failure(mut output: String, report: Option<KillReport>) -> GateOutcome {
+    match report {
+        Some(report) if !report.survivors.is_empty() => {
+            output.push_str(&format!("\nsurviving process PIDs: {:?}", report.survivors));
+        }
+        None => output.push_str("\ncould not verify gate process cleanup"),
+        _ => {}
+    }
+    GateOutcome { ok: false, output }
+}
+
+fn start_reader(reader: impl Read + Send + 'static) -> Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(read_tail(reader));
+    });
+    rx
 }
 
 fn read_tail(mut reader: impl Read) -> io::Result<String> {

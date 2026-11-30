@@ -1,6 +1,131 @@
 use agmag::store::TaskRun;
 use agmag::workflow::gate::lint_bypass_violations;
-use agmag::workflow::{Tier, meta};
+use agmag::workflow::{GateShell, Tier, meta};
+
+#[test]
+fn gate_shell_parse_and_resolve() {
+    use GateShell::*;
+
+    for (input, shell) in [
+        ("", Platform),
+        ("cmd", Cmd),
+        (" PWSH ", Pwsh),
+        ("powershell", PowerShell),
+        ("sh", Sh),
+        ("Bash", Bash),
+    ] {
+        assert_eq!(GateShell::parse(input), Some(shell));
+        assert_eq!(GateShell::parse(shell.as_str()), Some(shell));
+        if shell != Platform {
+            assert_eq!(shell.resolve(), shell);
+        }
+    }
+    assert_eq!(GateShell::parse("fish"), None);
+    #[cfg(windows)]
+    assert_eq!(Platform.resolve(), Cmd);
+    #[cfg(unix)]
+    assert_eq!(Platform.resolve(), Sh);
+}
+
+#[test]
+fn shell_invocation_argv() {
+    let invocation =
+        |shell: GateShell| meta::shell_invocation(shell, shell.as_str().into(), "cargo test");
+    let cmd = invocation(GateShell::Cmd);
+    assert_eq!(cmd.args, ["/D", "/S", "/C"]);
+    assert_eq!(cmd.raw_arg.as_deref(), Some("\"cargo test\""));
+
+    for shell in [GateShell::Pwsh, GateShell::PowerShell] {
+        let pwsh = invocation(shell);
+        assert_eq!(
+            pwsh.args,
+            [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; cargo test; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            ]
+        );
+        assert_eq!(pwsh.raw_arg, None);
+    }
+
+    let bash = invocation(GateShell::Bash);
+    assert_eq!(bash.args, ["-c", "cargo test"]);
+    assert_eq!(bash.raw_arg, None);
+}
+
+#[test]
+fn preflight_accepts_cmdlets_only_for_powershell() {
+    for shell in [GateShell::Pwsh, GateShell::PowerShell] {
+        assert!(meta::gate_preflight_for("Get-ChildItem", shell).is_ok());
+        for invalid in ["Get--ChildItem", "Get-2ChildItem", "Get-Child-Item"] {
+            assert!(meta::gate_preflight_for(invalid, shell).is_err());
+        }
+    }
+    assert!(meta::gate_preflight_for("Get-ChildItem", GateShell::Sh).is_err());
+    assert!(meta::gate_preflight("git --version").is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn bash_never_resolves_to_system32() {
+    if let (Some(root), Some(program)) = (
+        std::env::var_os("SystemRoot"),
+        meta::resolve_shell_program(GateShell::Bash),
+    ) {
+        assert!(
+            !program
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(root.to_string_lossy().to_ascii_lowercase().as_str()),
+            "{}",
+            program.display()
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn sh_and_bash_skip_system_root_and_continue_path_search() {
+    const CASE: &str = "AGMAG_TEST_SHELL_SEARCH";
+    if let Some(expected) = std::env::var_os(CASE) {
+        for shell in [GateShell::Sh, GateShell::Bash] {
+            let program = meta::resolve_shell_program(shell).unwrap();
+            let expected =
+                std::path::PathBuf::from(&expected).join(format!("{}.EXE", shell.as_str()));
+            assert_eq!(program, expected);
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Windows");
+    let system = root.join("System32");
+    let installed = temp.path().join("Git");
+    for dir in [&system, &installed] {
+        std::fs::create_dir_all(dir).unwrap();
+        for file in ["sh.EXE", "bash.EXE"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sh_and_bash_skip_system_root_and_continue_path_search",
+        ])
+        .env(CASE, &installed)
+        .env("SystemRoot", root.with_file_name("wINDOWS"))
+        .env("PATH", std::env::join_paths([&system, &installed]).unwrap())
+        .env("PATHEXT", ".EXE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
 
 #[test]
 fn tier_parse_aliases_and_next() {

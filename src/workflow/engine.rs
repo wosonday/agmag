@@ -14,7 +14,10 @@ use crate::store::{Store, TaskRun};
 
 use super::gate::{GateExec, GateJob, GateOutcome, lint_bypass_violations};
 use super::gate_feedback;
-use super::{FINAL_STATES, Tier, gate_preflight, parse_task_file, split_gate, valid_task_id};
+use super::{
+    FINAL_STATES, GateShell, Tier, gate_preflight_for, parse_task_file, resolve_shell_program,
+    split_gate, valid_task_id,
+};
 use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, worker_brief};
 
 pub struct Engine {
@@ -112,6 +115,8 @@ impl Engine {
             task_id: run.task_id.clone(),
             cwd: run.worktree_path.clone(),
             cmd: run.gate_cmd.clone(),
+            shell: GateShell::parse(run.gate_shell.as_deref().unwrap_or(""))
+                .context("unknown gate shell")?,
             timeout: Duration::from_secs(cfg.workflow.gate_timeout_min.saturating_mul(60)),
         });
         match rx.try_recv() {
@@ -1099,6 +1104,7 @@ pub struct SubmitReq {
     pub repo_cwd: String,
     pub task_file: Option<String>,
     pub gate: Option<String>,
+    pub gate_shell: Option<String>,
     pub tier: Option<String>,
     pub manager: Option<String>,
     pub worktree: Option<String>,
@@ -1134,6 +1140,22 @@ pub fn submit_with_hc(
     actor: &str,
     now: i64,
 ) -> Result<TaskRun> {
+    ensure!(
+        req.gate_shell.is_none() || !matches!(caller, Caller::Agent(_)),
+        "gate shell can only be chosen by the user; agent runs use [workflow].gate_shell"
+    );
+    let shell_name = req
+        .gate_shell
+        .as_deref()
+        .unwrap_or(&cfg.workflow.gate_shell);
+    let shell = GateShell::parse(shell_name).with_context(|| {
+        format!("unknown gate shell: {shell_name} (use cmd, pwsh, powershell, sh or bash)")
+    })?;
+    ensure!(
+        shell == GateShell::Platform || resolve_shell_program(shell).is_some(),
+        "gate shell {} not found on PATH",
+        shell.as_str()
+    );
     ensure!(
         valid_task_id(&req.task_id),
         "invalid task_id: {}",
@@ -1190,7 +1212,7 @@ pub fn submit_with_hc(
     } else {
         gate
     };
-    gate_preflight(gate)?;
+    gate_preflight_for(gate, shell)?;
     let base_sha = git.rev_parse(&req.repo_cwd, req.base.as_deref().unwrap_or("HEAD"))?;
     let worktree = if let Some(path) = &req.worktree {
         PathBuf::from(path)
@@ -1220,6 +1242,7 @@ pub fn submit_with_hc(
         state: "queued".into(),
         manager: req.manager.clone(),
         gate_cmd: gate.into(),
+        gate_shell: (shell != GateShell::Platform).then(|| shell.as_str().into()),
         review_tpl: Some(
             req.review_template
                 .as_ref()

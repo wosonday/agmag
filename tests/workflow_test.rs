@@ -12,7 +12,7 @@ use agmag::git::Git;
 use agmag::hc::{Hc, HcFailure, RunSpec};
 use agmag::store::{MessageRow, Store, TaskRun};
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
-use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit, submit_with_hc};
+use agmag::workflow::{Engine, GateShell, SubmitReq, cancel, list, resume, submit, submit_with_hc};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -201,7 +201,7 @@ struct FakeGate(Rc<FakeGateState>);
 #[derive(Default)]
 struct FakeGateState {
     outcomes: RefCell<VecDeque<GateOutcome>>,
-    starts: Cell<usize>,
+    shells: RefCell<Vec<GateShell>>,
     sender: RefCell<Option<Sender<GateOutcome>>>,
 }
 
@@ -214,13 +214,13 @@ impl FakeGate {
     }
 
     fn starts(&self) -> usize {
-        self.0.starts.get()
+        self.0.shells.borrow().len()
     }
 }
 
 impl GateExec for FakeGate {
-    fn start(&self, _job: GateJob) -> Receiver<GateOutcome> {
-        self.0.starts.set(self.starts() + 1);
+    fn start(&self, job: GateJob) -> Receiver<GateOutcome> {
+        self.0.shells.borrow_mut().push(job.shell);
         let (tx, rx) = mpsc::channel();
         if let Some(outcome) = self.0.outcomes.borrow_mut().pop_front() {
             tx.send(outcome).unwrap();
@@ -244,7 +244,51 @@ fn request(repo: &Path) -> SubmitReq {
         base: None,
         review_template: None,
         docs_template: None,
+        ..Default::default()
     }
+}
+
+#[test]
+fn submit_gate_shell_rules() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let git = WfGit::default();
+    let mut cfg = Config::builtin();
+    let mut req = request(repo.path());
+    cfg.workflow.default_gate = req.gate.clone().unwrap();
+
+    req.gate_shell = Some("fish".into());
+    let err = submit(&store, &cfg, &git, &req, &USER, "user", 1).unwrap_err();
+    assert!(err.to_string().contains("unknown gate shell"), "{err:#}");
+
+    for override_value in ["cmd", "", "fish"] {
+        req.gate_shell = Some(override_value.into());
+        let err = submit(&store, &cfg, &git, &req, &Caller::Agent(None), "agent", 1).unwrap_err();
+        assert!(err.to_string().contains("chosen by the user"), "{err:#}");
+    }
+    assert!(store.task_runs(false)?.is_empty());
+
+    req.gate_shell = None;
+    submit(&store, &cfg, &git, &req, &USER, "user", 1)?;
+    assert_eq!(store.task_run("abc")?.unwrap().gate_shell, None);
+
+    #[cfg(windows)]
+    let configured = "cmd";
+    #[cfg(unix)]
+    let configured = "sh";
+    cfg.workflow.gate_shell = format!(" {} ", configured.to_ascii_uppercase());
+    req.task_id = "configured".into();
+    submit(&store, &cfg, &git, &req, &Caller::Agent(None), "agent", 1)?;
+    assert_eq!(
+        store.task_run("configured")?.unwrap().gate_shell.as_deref(),
+        Some(configured)
+    );
+
+    req.task_id = "platform".into();
+    req.gate_shell = Some(" ".into());
+    submit(&store, &cfg, &git, &req, &USER, "user", 1)?;
+    assert_eq!(store.task_run("platform")?.unwrap().gate_shell, None);
+    Ok(())
 }
 
 fn task_file(repo: &Path, text: &str) -> std::path::PathBuf {
@@ -1167,6 +1211,18 @@ impl GateFixture {
         }
         Ok(())
     }
+}
+
+#[test]
+fn engine_passes_gate_shell_to_job() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let mut row = f.row()?;
+    row.gate_shell = Some("pwsh".into());
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(*f.gate.0.shells.borrow(), [GateShell::Pwsh]);
+    Ok(())
 }
 
 fn report(store: &Store, from: &str, kind: &str) -> Result<i64> {

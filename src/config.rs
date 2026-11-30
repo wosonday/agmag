@@ -377,12 +377,7 @@ impl WorkflowCfg {
         if !self.worktree_root.is_empty() && !Path::new(&self.worktree_root).is_absolute() {
             anyhow::bail!("worktree_root must be an absolute path or empty");
         }
-        let gate_shell = self.gate_shell.trim();
-        if !gate_shell.is_empty()
-            && !["cmd", "pwsh", "powershell", "sh", "bash"]
-                .iter()
-                .any(|shell| gate_shell.eq_ignore_ascii_case(shell))
-        {
+        if crate::workflow::GateShell::parse(&self.gate_shell).is_none() {
             anyhow::bail!(
                 "gate_shell = {:?} must be empty or one of cmd, pwsh, powershell, sh, bash",
                 self.gate_shell

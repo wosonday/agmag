@@ -340,6 +340,9 @@ enum WorkflowCmd {
         /// Gate command that verifies the task
         #[arg(long)]
         gate: Option<String>,
+        /// Shell for the gate: cmd, pwsh, powershell, sh or bash (default: [workflow].gate_shell, then the platform shell)
+        #[arg(long, value_name = "SHELL")]
+        gate_shell: Option<String>,
         /// Tier: fast, mid, or strong
         #[arg(long)]
         tier: Option<String>,
@@ -1156,6 +1159,7 @@ fn run(cli: Cli) -> Result<()> {
                 repo,
                 task_file,
                 gate,
+                gate_shell,
                 tier,
                 manager,
                 worktree,
@@ -1172,6 +1176,7 @@ fn run(cli: Cli) -> Result<()> {
                     repo_cwd: repo,
                     task_file,
                     gate,
+                    gate_shell,
                     tier,
                     manager,
                     worktree,

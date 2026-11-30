@@ -8,10 +8,13 @@ use anyhow::{Context, Result};
 
 use crate::proc::{self, KillReport};
 
+use super::meta::{GateShell, resolve_shell_program, shell_invocation, split_gate};
+
 pub struct GateJob {
     pub task_id: String,
     pub cwd: String,
     pub cmd: String,
+    pub shell: GateShell,
     pub timeout: Duration,
 }
 
@@ -41,27 +44,31 @@ impl GateExec for ShellGate {
 }
 
 fn run_gate(job: &GateJob) -> Result<GateOutcome> {
+    let shell = job.shell.resolve();
+    let program = resolve_shell_program(shell)
+        .with_context(|| format!("gate shell {} not found on PATH", shell.as_str()))?;
     let mut outcome = GateOutcome {
         ok: true,
         output: String::new(),
     };
-    for segment in super::meta::split_gate(&job.cmd) {
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-            let mut command = Command::new("cmd");
-            command
-                .args(["/D", "/S", "/C"])
-                .raw_arg(format!("\"{segment}\""));
-            command
-        };
+    for segment in split_gate(&job.cmd) {
+        let invocation = shell_invocation(shell, program.clone(), &segment);
+        let mut command = Command::new(invocation.program);
+        command.args(invocation.args);
+        if let Some(raw_arg) = invocation.raw_arg {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.raw_arg(raw_arg);
+            }
+            #[cfg(unix)]
+            command.arg(raw_arg);
+        }
         #[cfg(unix)]
-        let mut command = {
+        {
             use std::os::unix::process::CommandExt;
-            let mut command = Command::new("sh");
-            command.args(["-c", &segment]).process_group(0);
-            command
-        };
+            command.process_group(0);
+        }
         let mut child = command
             .current_dir(&job.cwd)
             .stdin(Stdio::null())

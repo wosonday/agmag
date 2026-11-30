@@ -359,11 +359,7 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                 manager: opt_str(args, "manager")?
                     .or((actor != "agent").then_some(actor))
                     .map(String::from),
-                worktree: None,
-                branch: None,
-                base: None,
-                review_template: None,
-                docs_template: None,
+                ..Default::default()
             };
             let cfg = crate::config::Config::load(&ctx.cfg_path)?;
             let run = crate::workflow::submit_with_hc(

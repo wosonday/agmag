@@ -888,14 +888,7 @@ mod tests {
             task_id: "custom".into(),
             repo_cwd: repo.path().to_string_lossy().into_owned(),
             gate: Some("echo   custom".into()),
-            task_file: None,
-            tier: None,
-            manager: None,
-            worktree: None,
-            branch: None,
-            base: None,
-            review_template: None,
-            docs_template: None,
+            ..Default::default()
         };
         workflow_submit(
             &store,

@@ -914,6 +914,9 @@ fn cli_help_is_english_for_every_command() {
             String::from_utf8_lossy(&out.stderr)
         );
         let help = String::from_utf8(out.stdout).unwrap();
+        if *command == ["workflow", "submit"] {
+            assert!(help.contains("--gate-shell"), "{help}");
+        }
         if help.contains("--json") {
             assert!(help.contains("Print JSON"), "{args:?}: {help}");
         }

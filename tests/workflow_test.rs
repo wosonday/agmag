@@ -1245,6 +1245,7 @@ fn first_failure_sends_error_to_live_worker() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_gate()?;
     let seen = f.store.max_message_id()?;
+    f.hc.calls.borrow_mut().clear();
     f.gate.queue(false, "broken check");
     f.tick()?;
     assert!(f.hc.calls.borrow().iter().any(|call| {
@@ -1254,6 +1255,8 @@ fn first_failure_sends_error_to_live_worker() -> Result<()> {
     }));
     let feedback = f.store.messages(1)?.pop().unwrap();
     assert_eq!(feedback.status, "sent");
+    assert_eq!(feedback.id, seen + 1);
+    assert_eq!(f.hc.calls.borrow().len(), 1);
     assert_eq!(f.row()?.state, "working");
     assert_eq!(f.row()?.msg_seen_id, seen);
     assert_eq!(f.hc.runs.borrow().len(), 1);
@@ -1677,6 +1680,38 @@ fn cancelling_retires_worker_and_reviewer_as_workflow_agent() -> Result<()> {
 }
 
 #[test]
+fn cancelling_docs_retires_only_a_confirmed_opencode_stage() -> Result<()> {
+    for app in ["opencode", "codex"] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        let mut row = f.row()?;
+        row.review_tpl = None;
+        row.docs_tpl = Some("docs".into());
+        assert!(f.store.cas_task_run(&row, "working")?);
+        f.pass_gate()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "docs_updating");
+        assert_eq!(row.stage_terminal.as_deref(), Some("t2"));
+        let before = f.store.terminal("t2")?.unwrap();
+        assert_eq!(before.app.as_deref(), Some("opencode"));
+        f.hc.terminals.borrow_mut()[1]["status"]["app"] = json!(app);
+
+        let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+        assert_eq!(cancelled.state, "cancelled");
+        let calls = f.hc.calls.borrow();
+        assert!(calls.iter().any(|c| c == "kill t1"));
+        assert_eq!(calls.iter().any(|c| c == "kill t2"), app == "opencode");
+        let after = f.store.terminal("t2")?.unwrap();
+        if app == "opencode" {
+            assert_eq!(after.state, "finished");
+        } else {
+            assert_eq!(after, before);
+            assert!(action_kinds(&f.store).contains(&"retire_skipped".into()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn resubmitting_spawns_a_new_name_without_adopting_old_terminal() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     assert_eq!(f.hc.runs.borrow()[0].name.as_deref(), Some("wf-abc-w1"));
@@ -1707,6 +1742,34 @@ fn review_fail_with_finished_worker_queues_verdict() -> Result<()> {
             .iter()
             .any(|c| c.starts_with("send t1 "))
     );
+    Ok(())
+}
+
+#[test]
+fn review_feedback_is_dropped_when_cancel_wins_after_review_transition() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    let seen = stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+    f.hc.calls.borrow_mut().clear();
+    // Simulate cancellation after the review CAS, while it retires the reviewer.
+    f.store.conn().execute_batch(
+        "CREATE TRIGGER cancel_before_feedback AFTER UPDATE OF state ON terminals
+         WHEN NEW.address = 't2' AND NEW.state = 'finished'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = 'abc' AND state = 'queued';
+         END;",
+    )?;
+
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "cancelled");
+    assert_eq!(row.review_rounds, 1);
+    let calls = f.hc.calls.borrow();
+    assert!(
+        calls.iter().all(|call| !call.starts_with("send ")),
+        "feedback reached hc: {calls:?}"
+    );
+    assert_eq!(f.store.max_message_id()?, seen, "feedback was recorded");
     Ok(())
 }
 

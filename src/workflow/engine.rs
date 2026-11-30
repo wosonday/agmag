@@ -563,6 +563,14 @@ fn deliver_worker_feedback(
     feedback: &str,
     now: i64,
 ) -> Result<()> {
+    // Serialize feedback delivery with cancellation of the queued run.
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
+        return Ok(());
+    }
     let Some(address) = live_worker(store, run)? else {
         return Ok(());
     };
@@ -578,20 +586,12 @@ fn deliver_worker_feedback(
         feedback,
         now,
     )?;
-    if message.status != "sent" {
-        return Ok(());
+    if message.status == "sent" {
+        run.state = "working".into();
+        run.brief_extra = None;
+        run.msg_seen_id = seen;
+        save_stage(store, run, "queued", now)?;
     }
-    let tx = rusqlite::Transaction::new_unchecked(
-        store.conn(),
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
-    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
-        return Ok(());
-    }
-    run.state = "working".into();
-    run.brief_extra = None;
-    run.msg_seen_id = seen;
-    save_stage(store, run, "queued", now)?;
     tx.commit()?;
     Ok(())
 }
@@ -1097,9 +1097,6 @@ pub fn cancel(
         }
         if let Some(address) = &row.stage_terminal
             && row.terminal.as_ref() != Some(address)
-            && store
-                .terminal(address)?
-                .is_some_and(|t| t.role.as_deref() == Some("reviewer"))
         {
             retire(store, cfg, hc, address, now)?;
         }

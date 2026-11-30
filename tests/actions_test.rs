@@ -565,12 +565,47 @@ fn agent_cannot_kill_codex_or_claude() -> Result<()> {
 }
 
 #[test]
-fn agent_can_kill_opencode_worker() -> Result<()> {
+fn agent_cannot_kill_opencode_worker_without_fresh_app() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = FakeHc::default();
     term(&store, "t3", "opencode", Some("worker"));
-    actions::kill(&store, &hc, &Caller::Agent(Some("t9".into())), "t3", 1)?;
-    assert_eq!(hc.calls.borrow()[0], "kill t3");
+    let agent = Caller::Agent(Some("t9".into()));
+    // CSDL ghi opencode nhưng hc get không trả app → không đủ căn cứ, từ chối.
+    assert!(actions::kill(&store, &hc, &agent, "t3", 1).is_err());
+    assert!(actions::interrupt(&store, &hc, &agent, "t3", 1).is_err());
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn agent_kill_and_interrupt_require_fresh_opencode_app() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let agent = Caller::Agent(Some("t9".into()));
+    term(&store, "t3", "opencode", Some("worker"));
+    // hc get lỗi: app đã lưu opencode không được dùng để cấp quyền.
+    let failing = FakeHc {
+        fail_get: true,
+        ..Default::default()
+    };
+    assert!(actions::kill(&store, &failing, &agent, "t3", 1).is_err());
+    assert!(actions::interrupt(&store, &failing, &agent, "t3", 1).is_err());
+    assert!(failing.calls.borrow().is_empty());
+    // hc get báo codex dù CSDL ghi opencode: từ chối.
+    let codex = FakeHc {
+        apps: vec![("t3".into(), "codex".into())],
+        ..Default::default()
+    };
+    assert!(actions::kill(&store, &codex, &agent, "t3", 1).is_err());
+    assert!(actions::interrupt(&store, &codex, &agent, "t3", 1).is_err());
+    assert!(codex.calls.borrow().is_empty());
+    // hc get báo opencode: cho phép cả kill và interrupt.
+    let open = FakeHc {
+        apps: vec![("t3".into(), "opencode".into())],
+        ..Default::default()
+    };
+    actions::kill(&store, &open, &agent, "t3", 1)?;
+    actions::interrupt(&store, &open, &agent, "t3", 2)?;
+    assert_eq!(open.calls.borrow().as_slice(), ["kill t3", "interrupt t3"]);
     Ok(())
 }
 

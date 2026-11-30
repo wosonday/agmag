@@ -32,6 +32,14 @@ impl Git for FakeGit {
 
 const MIN: i64 = 60_000;
 
+/// hc báo `t1` là OpenCode đang sống — đủ để agent kill qua kiểm tra phân loại mới.
+fn opencode_hc() -> FakeHc {
+    FakeHc {
+        apps: vec![("t1".into(), "opencode".into())],
+        ..Default::default()
+    }
+}
+
 fn interactive_hc(app: &str, status: &str) -> FakeHc {
     FakeHc {
         get_responses: [(
@@ -112,7 +120,7 @@ fn rotation_requests_handoff_when_idle() -> Result<()> {
 #[test]
 fn rotation_kills_and_respawns_after_commit() -> Result<()> {
     let store = setup("opencode", "idle")?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -256,7 +264,7 @@ fn rotation_at_max_workers_replaces_old_worker() -> Result<()> {
     let store = setup("opencode", "idle")?;
     let mut cfg = Config::builtin();
     cfg.policy.max_workers = 1; // thợ cũ là thợ duy nhất
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc".into()),
         clean: true,
@@ -362,7 +370,7 @@ fn rotation_bare_opencode_uses_prompt_flag_child() -> Result<()> {
     store
         .conn()
         .execute("UPDATE terminals SET template='opencode'", [])?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -418,7 +426,7 @@ fn rotation_opencode_template_file_wins_child() -> Result<()> {
     store
         .conn()
         .execute("UPDATE terminals SET template='opencode'", [])?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -1194,6 +1202,7 @@ fn rotation_successor_without_brief_child() -> Result<()> {
     // `hc run worker-mid` lỗi thiếu sh → chạy thẳng command:, nhưng phiên mới kết thúc trước khi nhận brief.
     let hc = FakeHc {
         missing_sh_for: Some("worker-mid".into()),
+        apps: vec![("t1".into(), "opencode".into())],
         get_responses: [(
             "t99".into(),
             serde_json::json!({"address":"t99", "state":"finished"}),
@@ -1419,7 +1428,7 @@ fn rotation_waits_for_health_before_retiring_opencode_worker() -> Result<()> {
     store
         .conn()
         .execute("UPDATE terminals SET template='opencode'", [])?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc".into()),
         clean: true,

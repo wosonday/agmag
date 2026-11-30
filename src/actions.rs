@@ -290,14 +290,17 @@ fn idle_shell_foreground(v: &serde_json::Value) -> bool {
     is_interactive_shell(name) && v["status"].is_null()
 }
 
-/// App hiện tại của terminal: ưu tiên `hc get` (mới nhất), rồi CSDL. None nếu không biết.
-fn current_app(store: &Store, hc: &dyn Hc, terminal: &str) -> Option<String> {
-    let fresh = hc
-        .get(terminal)
+/// App mới nhất theo `hc get`; None nếu lệnh lỗi hoặc terminal không báo app. Không đọc CSDL.
+fn fresh_app(hc: &dyn Hc, terminal: &str) -> Option<String> {
+    hc.get(terminal)
         .ok()
         .map(|v| terminal_row_from(&v))
-        .and_then(|r| r.app);
-    fresh.or_else(|| store.terminal(terminal).ok().flatten().and_then(|t| t.app))
+        .and_then(|r| r.app)
+}
+
+/// App đã lưu trong CSDL (có thể cũ) — chỉ dùng cho hiển thị và đường người dùng.
+fn stored_app(store: &Store, terminal: &str) -> Option<String> {
+    store.terminal(terminal).ok().flatten().and_then(|t| t.app)
 }
 
 /// Xác định ai đang gọi — không chắc thì coi là agent (fail-closed):
@@ -1194,25 +1197,27 @@ fn authorize(
     verb: &str,
     now: i64,
 ) -> Result<()> {
-    let app = current_app(store, hc, target);
+    let fresh = fresh_app(hc, target);
+    let app = fresh.clone().or_else(|| stored_app(store, target));
     let shown = app.clone().unwrap_or_else(|| "không rõ app".into());
+    let fresh_shown = fresh.clone().unwrap_or_else(|| "không rõ app".into());
     let who = caller_name(caller);
     let refusal = match caller {
         Caller::User { confirmed: false } => Some("cần xác nhận (trả lời y)".to_string()),
         Caller::User { confirmed: true } => None,
-        Caller::Agent(_)
-            if app
-                .as_deref()
-                .is_some_and(|a| AGENT_KILLABLE_APPS.contains(&a)) =>
-        {
-            None
-        }
-        Caller::Agent(_) if app.as_deref().is_some_and(|a| PROTECTED_APPS.contains(&a)) => {
-            Some(format!("chỉ người dùng được {verb} phiên {shown}"))
-        }
-        Caller::Agent(_) => Some(format!(
-            "chỉ người dùng được {verb} {target} ({shown}); agent chỉ dừng được thợ OpenCode"
-        )),
+        // Agent: chỉ dựa vào phân loại mới từ `hc get`; app đã lưu không được cấp quyền.
+        Caller::Agent(_) => match fresh.as_deref() {
+            Some(a) if AGENT_KILLABLE_APPS.contains(&a) => None,
+            Some(a) if PROTECTED_APPS.contains(&a) => {
+                Some(format!("chỉ người dùng được {verb} phiên {fresh_shown}"))
+            }
+            Some(_) => Some(format!(
+                "chỉ người dùng được {verb} {target} ({fresh_shown}); agent chỉ dừng được thợ OpenCode"
+            )),
+            None => Some(format!(
+                "chỉ người dùng được {verb} {target} (không xác định được app hiện tại qua hc); agent chỉ dừng được thợ OpenCode"
+            )),
+        },
     };
     if let Some(reason) = refusal {
         store.log_action(

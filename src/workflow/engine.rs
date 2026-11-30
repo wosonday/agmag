@@ -364,6 +364,20 @@ fn save_stage(store: &Store, run: &mut TaskRun, expected: &str, now: i64) -> Res
     store.cas_task_run(run, expected)
 }
 
+/// Changes outside `.agents/` or an unverifiable HEAD require a fresh gate run.
+fn head_moved(git: &dyn Git, run: &TaskRun) -> Result<bool> {
+    let Some(gated) = run.head_sha.as_deref() else {
+        return Ok(true);
+    };
+    let Ok(head) = git.head(&run.worktree_path) else {
+        return Ok(true);
+    };
+    Ok(head != gated
+        && !git
+            .changed_outside_agents(&run.worktree_path, gated)
+            .is_ok_and(|files| files.is_empty()))
+}
+
 fn review_pass(
     store: &Store,
     cfg: &Config,
@@ -372,11 +386,15 @@ fn review_pass(
     run: &mut TaskRun,
     now: i64,
 ) -> Result<()> {
+    if let Some(head) = &run.head_sha {
+        let task_id = &run.task_id;
+        let round = run.review_rounds + 1;
+        run.review_ref = Some(format!(".agents/reviews/{task_id}-{round}.md@{head}"));
+    }
     if run.docs_tpl.is_none() {
         return finalize_ready(store, cfg, hc, git, run, now);
     }
-    let head = git.head(&run.worktree_path)?;
-    if run.head_sha.as_deref() != Some(head.as_str()) {
+    if head_moved(git, run)? {
         return regate_review(store, cfg, hc, run, now);
     }
     if run.spawn_seq >= 99 {
@@ -456,19 +474,17 @@ fn finalize_ready(
 ) -> Result<()> {
     let stage = run.state.clone();
     let dirty = !git.is_clean(&run.worktree_path)?;
-    let head = if !dirty || stage == "reviewing" {
-        Some(git.head(&run.worktree_path)?)
-    } else {
-        None
-    };
-    if stage == "reviewing" && head != run.head_sha {
+    if stage == "reviewing" && head_moved(git, run)? {
         return regate_review(store, cfg, hc, run, now);
     }
     let reason = format!("uncommitted changes after {stage}");
     if dirty {
         mark_attention(run, "gate_checking", &reason);
     } else {
-        run.head_sha = head;
+        run.head_sha = Some(match git.head(&run.worktree_path) {
+            Err(_) if stage == "reviewing" => return regate_review(store, cfg, hc, run, now),
+            head => head?,
+        });
         run.state = "ready".into();
     }
     if save_stage(store, run, &stage, now)? {

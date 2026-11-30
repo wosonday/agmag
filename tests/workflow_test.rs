@@ -138,6 +138,8 @@ struct WfGit {
     diff: RefCell<String>,
     head: RefCell<String>,
     head_on_clean_check: RefCell<Option<String>>,
+    outside: RefCell<Result<Vec<String>, String>>,
+    files_at_head: RefCell<HashMap<String, String>>,
     branch: RefCell<String>,
     worktree_adds: RefCell<Vec<(String, String, String, String)>>,
 }
@@ -149,6 +151,8 @@ impl Default for WfGit {
             diff: RefCell::new(String::new()),
             head: RefCell::new("0123456789abcdef0123456789abcdef01234567".into()),
             head_on_clean_check: RefCell::new(None),
+            outside: RefCell::new(Ok(vec!["src/lib.rs".into()])),
+            files_at_head: RefCell::new(HashMap::new()),
             branch: RefCell::new("feat/abc".into()),
             worktree_adds: RefCell::new(Vec::new()),
         }
@@ -167,6 +171,15 @@ impl Git for WfGit {
     }
     fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
         Ok(None)
+    }
+    fn changed_outside_agents(&self, _cwd: &str, _since: &str) -> Result<Vec<String>> {
+        match self.outside.borrow().as_ref() {
+            Ok(files) => Ok(files.clone()),
+            Err(s) => bail!(s.clone()),
+        }
+    }
+    fn file_at_head(&self, _cwd: &str, path: &str) -> Result<Option<String>> {
+        Ok(self.files_at_head.borrow().get(path).cloned())
     }
     fn rev_parse(&self, cwd: &str, rev: &str) -> Result<String> {
         if rev != "HEAD" && rev != "base" {
@@ -1583,6 +1596,81 @@ fn review_pass_with_moved_head_regates() -> Result<()> {
         assert_eq!(row.head_sha, gated_head);
         assert!(!action_kinds(&f.store).contains(&"workflow_ready".into()));
     }
+    Ok(())
+}
+
+#[test]
+fn review_commit_inside_agents_does_not_regate() -> Result<()> {
+    for with_docs in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        if with_docs {
+            let mut row = f.row()?;
+            row.docs_tpl = Some("docs".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        f.pass_gate()?;
+        let gated = f.row()?.head_sha.unwrap();
+        let head = "abcdef0123456789abcdef0123456789abcdef01";
+        f.git.head.replace(head.into());
+        *f.git.outside.borrow_mut() = Ok(vec![]);
+        report(&f.store, "t2", "ĐẠT")?;
+        f.tick()?;
+        if with_docs {
+            assert_eq!(f.row()?.state, "docs_updating");
+            assert_eq!(f.row()?.head_sha.as_deref(), Some(gated.as_str()));
+            report(&f.store, "t3", "BÁO CÁO")?;
+            f.tick()?;
+        }
+        let row = f.row()?;
+        assert_eq!(row.state, "ready");
+        assert_eq!(
+            row.review_ref,
+            Some(format!(".agents/reviews/abc-1.md@{gated}"))
+        );
+        assert_eq!(row.head_sha.as_deref(), Some(head));
+        assert_eq!(f.gate.starts(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn review_head_check_error_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    let gated = f.row()?.head_sha.unwrap();
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Err("boom".into());
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert_eq!(
+        row.review_ref,
+        Some(format!(".agents/reviews/abc-1.md@{gated}"))
+    );
+    Ok(())
+}
+
+#[test]
+fn second_round_review_record_number() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix first")?;
+    f.tick()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.pass_gate()?;
+    report(&f.store, "t3", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(
+        row.review_ref.as_deref(),
+        Some(".agents/reviews/abc-2.md@abcdef0123456789abcdef0123456789abcdef01")
+    );
     Ok(())
 }
 

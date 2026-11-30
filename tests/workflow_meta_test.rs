@@ -245,6 +245,20 @@ fn briefs_contain_contract() {
 }
 
 #[test]
+fn reviewer_brief_names_review_record() {
+    let run = TaskRun {
+        task_id: "abc".into(),
+        review_rounds: 1,
+        head_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        ..Default::default()
+    };
+    let brief = meta::reviewer_brief(&run, "user");
+    assert!(brief.ends_with(
+        "Review record: before sending your verdict, write .agents/reviews/abc-2.md that names commit 0123456789ab, and commit only that file."
+    ));
+}
+
+#[test]
 fn lint_bypass_flags_added_js_ts_lines_only() {
     let diff = "\
 diff --git a/src/a.ts b/src/a.ts

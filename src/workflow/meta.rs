@@ -321,7 +321,7 @@ pub fn worker_brief(run: &TaskRun, report_to: &str) -> String {
 }
 
 pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
-    format!(
+    let mut brief = format!(
         "You are the reviewer for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nBase: {}\nHead: {}\nGate: {}\n{}\nPASS: agm send {} --type \"ĐẠT\" --task {} \"<summary>\"\nFAIL: agm send {} --type \"CHƯA ĐẠT\" --task {} \"<summary>\"\nQuestion: agm send {} --type HỎI --task {} \"<question>\"",
         run.task_id,
         run.worktree_path,
@@ -337,7 +337,16 @@ pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
         run.task_id,
         report_to,
         run.task_id,
-    )
+    );
+    if let Some(head) = &run.head_sha {
+        let sha12: String = head.chars().take(12).collect();
+        let task_id = &run.task_id;
+        let round = run.review_rounds + 1;
+        brief.push_str(&format!(
+            "\nReview record: before sending your verdict, write .agents/reviews/{task_id}-{round}.md that names commit {sha12}, and commit only that file."
+        ));
+    }
+    brief
 }
 
 pub fn docs_brief(run: &TaskRun, report_to: &str) -> String {

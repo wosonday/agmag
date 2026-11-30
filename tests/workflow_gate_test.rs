@@ -74,6 +74,43 @@ fn timeout_kills_gate_process() {
 }
 
 #[test]
+fn timeout_stops_gate_grandchild_before_it_writes_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker");
+    #[cfg(windows)]
+    let (script, contents, cmd) = (
+        "delayed.cmd",
+        "@ping.exe -n 4 127.0.0.1 >NUL && echo reached >marker\r\n",
+        r"cmd.exe /D /C cmd.exe /D /C .\delayed.cmd",
+    );
+    #[cfg(unix)]
+    let (script, contents, cmd) = (
+        "delayed.sh",
+        "sleep 3 && echo reached >marker\n",
+        "sh -c 'sh delayed.sh & wait' & wait",
+    );
+    std::fs::write(dir.path().join(script), contents).unwrap();
+    let outcome = ShellGate
+        .start(GateJob {
+            task_id: "grandchild-timeout-test".into(),
+            cwd: dir.path().to_str().unwrap().into(),
+            cmd: cmd.into(),
+            timeout: Duration::from_secs(1),
+        })
+        .recv_timeout(Duration::from_secs(10));
+
+    std::thread::sleep(Duration::from_secs(5));
+    let outcome = outcome.unwrap();
+    assert!(!outcome.ok);
+    assert!(outcome.output.contains("timed out"), "{}", outcome.output);
+    assert!(
+        !marker.exists(),
+        "gate grandchild wrote the marker: {}",
+        outcome.output
+    );
+}
+
+#[test]
 fn output_is_bounded() {
     #[cfg(windows)]
     let cmd = "for /L %i in (1,1,30000) do @echo xxxxxxxxxx";

@@ -250,21 +250,24 @@ fn terminate(process: &Process) -> bool {
 }
 
 /// Stop and reap an owned child when the process tree passes the protection check.
-pub fn kill_child_tree(child: &mut Child) {
+/// Returns the termination report when cleanup can be verified.
+pub fn kill_child_tree(child: &mut Child) -> Option<KillReport> {
     if !matches!(child.try_wait(), Ok(None)) {
-        return;
+        return None;
     }
     let pid = child.id();
-    let Ok(report) = kill_tree(pid, None) else {
-        return;
-    };
+    let mut report = kill_tree(pid, None).ok()?;
     if report.killed.contains(&pid)
         || (report.survivors.contains(&pid)
             && checked_plan(&snapshot(), pid, None).is_ok()
             && child.kill().is_ok())
     {
-        let _ = child.wait();
+        if child.wait().is_ok() && report.survivors.contains(&pid) {
+            report.survivors.retain(|&survivor| survivor != pid);
+            report.killed.push(pid);
+        }
     } else {
         let _ = child.try_wait();
     }
+    Some(report)
 }

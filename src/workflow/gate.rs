@@ -76,16 +76,21 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
                 break status;
             }
             if started.elapsed() >= job.timeout {
-                child.kill().context("kill timed out gate shell")?;
-                child.wait().context("reap timed out gate shell")?;
+                let report = crate::proc::kill_child_tree(&mut child);
+                let mut output = format!(
+                    "gate timed out after {} s: {segment}",
+                    job.timeout.as_secs()
+                );
+                match report {
+                    Some(report) if !report.survivors.is_empty() => {
+                        output
+                            .push_str(&format!("\nsurviving process PIDs: {:?}", report.survivors));
+                    }
+                    None => output.push_str("\ncould not verify gate process cleanup"),
+                    _ => {}
+                }
                 // Descendants may still hold the pipes; do not wait for their EOF on timeout.
-                return Ok(GateOutcome {
-                    ok: false,
-                    output: format!(
-                        "gate timed out after {} s: {segment}",
-                        job.timeout.as_secs()
-                    ),
-                });
+                return Ok(GateOutcome { ok: false, output });
             }
             thread::sleep(Duration::from_millis(200));
         };

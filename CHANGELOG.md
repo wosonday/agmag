@@ -23,6 +23,7 @@
 
 ### Sửa lỗi
 
+- Bộ test chạy được trên Linux (CI `ubuntu-latest`): chuẩn hóa đường dẫn Unix trong `correlate` (bỏ `/` cuối, giữ đường dẫn có ổ đĩa kiểu Windows), các test dùng giả định của Windows có thêm nhánh Unix.
 - Đọc hạn mức Codex tự dừng tiến trình `codex app-server` do chính nó mở nếu tiến trình treo quá hạn (chỉ sau khi kiểm danh tính chính xác); mọi phiên Codex/Claude khác vẫn được bảo vệ.
 
 ## [0.7.0] - 2026-11-30

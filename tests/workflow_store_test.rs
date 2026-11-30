@@ -1,0 +1,167 @@
+use agmag::store::{MessageRow, Store, TaskRun};
+
+fn run(task_id: &str) -> TaskRun {
+    TaskRun {
+        task_id: task_id.into(),
+        repo_cwd: "D:/repo".into(),
+        task_file: Some("D:/repo/.agents/tasks/abc.md".into()),
+        worktree_path: "D:/repo.wt/abc".into(),
+        branch: "feat/abc".into(),
+        base_sha: "base-sha".into(),
+        tier: "mid".into(),
+        attempt: 2,
+        tier_failures: 1,
+        review_rounds: 3,
+        state: "queued".into(),
+        paused_from: Some("working".into()),
+        terminal: Some("t1".into()),
+        stage_terminal: Some("t2".into()),
+        spawn_role: Some("worker".into()),
+        spawn_name: Some("wf-abc-w4".into()),
+        spawn_seq: 4,
+        manager: Some("ceo".into()),
+        gate_cmd: "cargo test --offline".into(),
+        review_tpl: Some("reviewer".into()),
+        docs_tpl: Some("docs".into()),
+        head_sha: Some("head-sha".into()),
+        last_error: Some("gate failed".into()),
+        brief_extra: Some("retry this".into()),
+        msg_seen_id: 5,
+        stage_ms: 600,
+        created_ms: 700,
+        updated_ms: 800,
+    }
+}
+
+#[test]
+fn insert_get_roundtrip() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    assert_eq!(store.task_run("missing")?, None);
+    let row = run("abc");
+    store.insert_task_run(&row)?;
+    assert_eq!(store.task_run("abc")?, Some(row));
+    Ok(())
+}
+
+#[test]
+fn duplicate_insert_fails() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let row = run("abc");
+    store.insert_task_run(&row)?;
+    let mut duplicate = row.clone();
+    duplicate.state = "cancelled".into();
+    assert!(store.insert_task_run(&duplicate).is_err());
+    assert_eq!(store.task_run("abc")?, Some(row));
+    Ok(())
+}
+
+#[test]
+fn task_runs_active_only_filters_final_states() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut queued = run("queued");
+    queued.created_ms = 20;
+    let mut paused = run("paused");
+    paused.state = "paused".into();
+    paused.created_ms = 10;
+    let mut ready = run("ready");
+    ready.state = "ready".into();
+    ready.created_ms = 30;
+    let mut cancelled = run("cancelled");
+    cancelled.state = "cancelled".into();
+    cancelled.created_ms = 30;
+    for row in [&ready, &queued, &cancelled, &paused] {
+        store.insert_task_run(row)?;
+    }
+    assert_eq!(store.task_runs(true)?, vec![paused.clone(), queued.clone()]);
+    assert_eq!(
+        store.task_runs(false)?,
+        vec![paused, queued, cancelled, ready]
+    );
+    Ok(())
+}
+
+#[test]
+fn cas_updates_only_when_state_matches() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    store.insert_task_run(&run("abc"))?;
+    // Every mutable column differs, including clearing every nullable column.
+    let changed = TaskRun {
+        task_id: "abc".into(),
+        state: "spawning".into(),
+        created_ms: 700,
+        ..Default::default()
+    };
+    assert!(store.cas_task_run(&changed, "queued")?);
+    assert_eq!(store.task_run("abc")?, Some(changed.clone()));
+    let mut stale = run("abc");
+    stale.state = "cancelled".into();
+    assert!(!store.cas_task_run(&stale, "queued")?);
+    assert_eq!(store.task_run("abc")?, Some(changed));
+    assert!(!store.cas_task_run(&run("missing"), "queued")?);
+    Ok(())
+}
+
+#[test]
+fn cas_never_changes_created_ms_or_task_id() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let original = run("abc");
+    store.insert_task_run(&original)?;
+    let mut changed = original.clone();
+    changed.created_ms = 999;
+    changed.state = "spawning".into();
+    assert!(store.cas_task_run(&changed, "queued")?);
+    changed.created_ms = original.created_ms;
+    assert_eq!(store.task_run("abc")?, Some(changed.clone()));
+    changed.task_id = "different".into();
+    assert!(!store.cas_task_run(&changed, "spawning")?);
+    assert_eq!(store.task_run("different")?, None);
+    assert_eq!(store.task_run("abc")?.unwrap().task_id, "abc");
+    Ok(())
+}
+
+#[test]
+fn max_message_id_and_messages_from_since() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    assert_eq!(store.max_message_id()?, 0);
+    let mut messages = Vec::new();
+    for (i, from) in ["t1", "w-a", "t1", "t2"].iter().enumerate() {
+        let mut message = MessageRow {
+            ts_ms: 100 - i as i64,
+            from: (*from).into(),
+            to: "t1".into(),
+            kind: "BÁO CÁO".into(),
+            task: Some("abc".into()),
+            text: format!("report {i}"),
+            status: "sent".into(),
+            detail: Some("detail".into()),
+            ..Default::default()
+        };
+        message.id = store.add_message(&message)?;
+        messages.push(message);
+    }
+    assert_eq!(store.max_message_id()?, 4);
+    assert_eq!(
+        store.messages_from_since(&["t1".into(), "w-a".into()], 1)?,
+        vec![messages[1].clone(), messages[2].clone()]
+    );
+    assert!(store.messages_from_since(&[], 0)?.is_empty());
+    assert!(store.messages_from_since(&["t1".into()], 4)?.is_empty());
+    assert!(
+        store
+            .messages_from_since(&["t1') OR 1=1 --".into()], 0)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn delete_task_run_reports_found() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    store.insert_task_run(&run("abc"))?;
+    store.insert_task_run(&run("other"))?;
+    assert!(store.delete_task_run("abc")?);
+    assert!(!store.delete_task_run("abc")?);
+    assert_eq!(store.task_run("abc")?, None);
+    assert_eq!(store.task_run("other")?, Some(run("other")));
+    Ok(())
+}

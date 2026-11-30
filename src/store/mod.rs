@@ -9,7 +9,9 @@ use crate::model::{
 
 mod project;
 mod v2;
+mod workflow;
 pub use v2::{ApprovalGrant, BudgetRow, InboxRow, MessageRow, TerminalRow};
+pub use workflow::TaskRun;
 
 pub struct Store {
     conn: Connection,

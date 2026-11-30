@@ -1,8 +1,10 @@
-# Đặc tả nâng cấp `agm` (`agmag` v0.2.0 → v0.3.0): MCP Server + Durable Workflow Engine
+# Đặc tả nâng cấp `agm` (`agmag` v0.2.0 → v0.7.0): MCP Server + Durable Workflow Engine
 
-**Ngày:** 2026-11-22 · **Trạng thái:** Phase 1 (`agm mcp` + `agm branch`) đã triển khai thành `agm 0.4.0` ([docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)); Phase 2 đã triển khai thành `agm 0.6.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase2-workflow-design.md)); Phase 3 đã triển khai thành `agm 0.7.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase3-skills-mcp-design.md), các mục Phase 3b được liệt kê trong thiết kế đó)
+**Ngày:** 2026-11-22 · **Trạng thái:** Phase 1 (`agm mcp` + `agm branch`) đã triển khai thành `agm 0.4.0` ([docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)); Phase 2 đã triển khai thành `agm 0.6.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase2-workflow-design.md)); Phase 3 đã triển khai thành `agm 0.7.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase3-skills-mcp-design.md), các mục Phase 3b được liệt kê trong thiết kế đó).
 
-**Nền tảng nền:** `agmag` v0.2.0 → v0.4.0 (Rust 2024, `rusqlite` SQLite WAL, không async runtime, Windows 11 + Linux/WSL)
+**Đã hoãn:** Phase 2b — gate shell chọn được (`pwsh`), tự cập nhật `BRANCHES.md` khi `ready`, chạy lại gate sau docs, FTS5, tự resume `paused`. Phase 3b — skill vận hành built-in (`agm-*`), percent-decoding URI `skill://`, `resources/subscribe`/`listChanged`, suy ra provider từ `command:`, MCP `prompts`, chặn provider cho phiên kế nhiệm Claude/Codex. Chi tiết ở hai thiết kế 2026-11-30.
+
+**Nền tảng nền:** `agmag` v0.2.0 → v0.7.0 (Rust 2024, `rusqlite` SQLite WAL, không async runtime, Windows 11 + Linux/WSL)
 
 **Tài liệu liên quan:** [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) · [BOT-CEO.md](BOT-CEO.md) · [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md) · [docs/ESLINT-CI-GUARDRAILS.md](docs/ESLINT-CI-GUARDRAILS.md) · [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)
 

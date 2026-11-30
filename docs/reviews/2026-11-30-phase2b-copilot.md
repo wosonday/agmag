@@ -21,3 +21,12 @@ VERDICT: FAIL
 Triage:
 - Blocker (Unix PID reuse between identity check and signal): **accepted residual risk, Unix only**. On Windows (the supported platform here) `proc::terminate` opens a process handle, re-verifies the start time through that handle and terminates through the same handle, so there is no reuse window. On Unix `sysinfo` signals by PID; closing that window needs pidfd (a new dependency or nightly std API), which Phase 2b's no-new-dependency rule excludes. The window is microseconds and additionally requires the PID to be reused by a Claude Code/Codex process. Do not re-report; track as follow-up "pidfd-based termination on Linux".
 - Major (exit between recheck and kill_child_tree): **valid, fixed** — the timeout branch now always falls back to `kill_exited_gate_tree` when `kill_child_tree` returns None, so there is no window between two checks.
+
+## Round 4 (baa5d68)
+**Major** — `src/workflow/gate.rs:82-84`, `src/proc.rs:338-340, 219-222`: The Unix timeout fallback can lose the gate shell before cleaning up its descendants. **Failure scenario:** The exit poll sees the shell running just before the deadline; it exits before `kill_child_tree` calls `try_wait`. That call reaps the shell and returns `None`, so `kill_exited_gate_tree` cannot find the unreaped shell and misses its process-group descendants. They can survive the timeout and keep working or holding pipes open. **Fix:** Preserve the shell until exited-tree cleanup completes; on Unix, run cleanup without first reaping it.
+VERDICT: FAIL
+
+Triage (user chose "one more Unix round"): valid on Unix. Fixed by `proc::kill_gate_tree`:
+- Unix: the shell is never reaped before cleanup (exit polling already uses `waitid(WNOWAIT)`); after the protection check the gate's private process group (pgid = unreaped shell PID, which cannot be reused while unreaped) is killed at once with `killpg(SIGKILL)`; this also closes the round-3 PID-reuse window for group members. Processes that left the group (setsid) are still handled per checked PID (residual, documented).
+- Windows: unchanged behaviour (owned handle keeps identity), moved into `proc::kill_gate_tree`.
+- Verification limit: built and tested on Windows only (934 tests); the `#[cfg(unix)]` code was not compiled locally (no Unix Rust toolchain on this machine).

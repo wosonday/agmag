@@ -198,6 +198,47 @@ pub(crate) fn kill_exited_gate_tree(child: &Child) -> Result<KillReport> {
     terminate_plan(&system, plan.into_iter().filter(|&node| node != pid))
 }
 
+/// Timeout cleanup for a gate shell that may be running or may exit at any moment.
+/// Windows: the owned handle keeps the shell identity, so kill the live tree and fall
+/// back to the exited-tree cleanup when the shell exited first.
+#[cfg(windows)]
+pub(crate) fn kill_gate_tree(child: &mut Child) -> Option<KillReport> {
+    kill_child_tree(child).or_else(|| {
+        let report = kill_exited_gate_tree(child).ok();
+        let _ = child.wait();
+        report
+    })
+}
+
+/// Timeout cleanup for a gate shell that may be running or may exit at any moment.
+/// Unix: never reap the shell before cleanup. While it is unreaped its PID, which is
+/// also the gate's private process-group id, cannot be reused, so after the protection
+/// check the whole group is signalled at once with `killpg` (no per-PID reuse window
+/// for group members). Members that left the group are terminated by checked PID.
+#[cfg(unix)]
+pub(crate) fn kill_gate_tree(child: &mut Child) -> Option<KillReport> {
+    let report = kill_unreaped_gate_group(child).ok();
+    let _ = child.wait();
+    report
+}
+
+#[cfg(unix)]
+fn kill_unreaped_gate_group(child: &Child) -> Result<KillReport> {
+    let system = process_table()?;
+    let mut nodes = read_nodes(&system);
+    let pid = child.id();
+    let root = exited_gate_root(child, &system, &mut nodes)?;
+    let start_time = root.start_time;
+    nodes.retain(|node| node.pid != pid);
+    nodes.push(root);
+    // Refuses the whole tree if it contains Claude Code or Codex.
+    let plan = checked_plan(&nodes, pid, Some(start_time))?;
+    // SAFETY: killpg only signals the process group whose id is the unreaped shell PID.
+    let _ = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    // Anything outside the group (setsid escapees) or still alive is handled per PID.
+    terminate_plan(&system, plan.into_iter().filter(|&node| node != pid))
+}
+
 #[cfg(windows)]
 fn exited_gate_root(child: &Child, _: &System, _: &mut [ProcNode]) -> Result<ProcNode> {
     use std::os::windows::io::AsRawHandle;

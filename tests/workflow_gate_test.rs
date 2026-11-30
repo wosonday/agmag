@@ -74,6 +74,99 @@ fn timeout_kills_gate_process() {
 }
 
 #[test]
+fn timeout_stops_gate_grandchild_before_it_writes_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker");
+    #[cfg(windows)]
+    let (script, contents, cmd) = (
+        "delayed.cmd",
+        "@ping.exe -n 4 127.0.0.1 >NUL && echo reached >marker\r\n",
+        r"cmd.exe /D /C cmd.exe /D /C .\delayed.cmd",
+    );
+    #[cfg(unix)]
+    let (script, contents, cmd) = (
+        "delayed.sh",
+        "sleep 3 && echo reached >marker\n",
+        "sh -c 'sh delayed.sh & wait' & wait",
+    );
+    std::fs::write(dir.path().join(script), contents).unwrap();
+    let outcome = ShellGate
+        .start(GateJob {
+            task_id: "grandchild-timeout-test".into(),
+            cwd: dir.path().to_str().unwrap().into(),
+            cmd: cmd.into(),
+            timeout: Duration::from_secs(1),
+        })
+        .recv_timeout(Duration::from_secs(10));
+
+    std::thread::sleep(Duration::from_secs(5));
+    let outcome = outcome.unwrap();
+    assert!(!outcome.ok);
+    assert!(outcome.output.contains("timed out"), "{}", outcome.output);
+    assert!(
+        !marker.exists(),
+        "gate grandchild wrote the marker: {}",
+        outcome.output
+    );
+}
+
+#[test]
+fn exited_gate_times_out_when_a_descendant_holds_output_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_str().unwrap();
+    #[cfg(windows)]
+    let cmd = format!(r#"start "" /B "{exe}" --exact gate_output_holder --ignored & exit /B 0"#);
+    #[cfg(unix)]
+    let cmd = format!(
+        "'{}' --exact gate_output_holder --ignored & exit 0",
+        exe.replace('\'', "'\\''")
+    );
+
+    let started = Instant::now();
+    let outcome = ShellGate
+        .start(GateJob {
+            task_id: "held-output-test".into(),
+            cwd: dir.path().to_str().unwrap().into(),
+            cmd,
+            timeout: Duration::from_secs(2),
+        })
+        .recv_timeout(Duration::from_secs(5))
+        .expect("gate was still waiting for output after five seconds");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!outcome.ok);
+    assert!(
+        outcome
+            .output
+            .contains("gate output still held open after exit"),
+        "{}",
+        outcome.output
+    );
+
+    let pid = std::fs::read_to_string(dir.path().join("holder.pid"))
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while agmag::proc::snapshot().iter().any(|node| node.pid == pid) {
+        assert!(Instant::now() < deadline, "output holder {pid} survived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "invoked by the held-output fixture"]
+fn gate_output_holder() {
+    let marker = std::env::current_dir().unwrap().join("holder.pid");
+    std::fs::write(&marker, std::process::id().to_string()).unwrap();
+    let started = Instant::now();
+    // Dropping the fixture directory releases the holder even when the regression test fails.
+    while marker.exists() && started.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn output_is_bounded() {
     #[cfg(windows)]
     let cmd = "for /L %i in (1,1,30000) do @echo xxxxxxxxxx";

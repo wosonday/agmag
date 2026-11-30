@@ -32,6 +32,14 @@ impl Git for FakeGit {
 
 const MIN: i64 = 60_000;
 
+/// hc báo `t1` là OpenCode đang sống — đủ để agent kill qua kiểm tra phân loại mới.
+fn opencode_hc() -> FakeHc {
+    FakeHc {
+        apps: vec![("t1".into(), "opencode".into())],
+        ..Default::default()
+    }
+}
+
 fn interactive_hc(app: &str, status: &str) -> FakeHc {
     FakeHc {
         get_responses: [(
@@ -112,7 +120,7 @@ fn rotation_requests_handoff_when_idle() -> Result<()> {
 #[test]
 fn rotation_kills_and_respawns_after_commit() -> Result<()> {
     let store = setup("opencode", "idle")?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -256,7 +264,7 @@ fn rotation_at_max_workers_replaces_old_worker() -> Result<()> {
     let store = setup("opencode", "idle")?;
     let mut cfg = Config::builtin();
     cfg.policy.max_workers = 1; // thợ cũ là thợ duy nhất
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc".into()),
         clean: true,
@@ -362,7 +370,7 @@ fn rotation_bare_opencode_uses_prompt_flag_child() -> Result<()> {
     store
         .conn()
         .execute("UPDATE terminals SET template='opencode'", [])?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -418,7 +426,7 @@ fn rotation_opencode_template_file_wins_child() -> Result<()> {
     store
         .conn()
         .execute("UPDATE terminals SET template='opencode'", [])?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -627,7 +635,12 @@ fn claude_managed_rotation_done_status_handoff_no_kill_and_inherits_launch() -> 
     store.set_terminal_status("t1", Some("done"), None, None, 6, 2_000)?;
 
     // Tick 2: handoff_ready → spawn t99 với `--` trước prompt 1 dòng ASCII, KHÔNG kill t1!
+    hc.health.borrow_mut().busy.push("ram 99% > 95%".into());
     rotation::tick(&store, &Config::builtin(), &hc, &git, 2_000)?;
+    assert_eq!(state(&store), "handoff_ready");
+    assert!(!hc.calls.borrow().iter().any(|c| c.starts_with("run ")));
+    hc.health.borrow_mut().busy.clear();
+    rotation::tick(&store, &Config::builtin(), &hc, &git, 2_001)?;
     assert_eq!(state(&store), "awaiting_link");
     let calls = hc.calls.borrow().clone();
     assert!(
@@ -1189,6 +1202,7 @@ fn rotation_successor_without_brief_child() -> Result<()> {
     // `hc run worker-mid` lỗi thiếu sh → chạy thẳng command:, nhưng phiên mới kết thúc trước khi nhận brief.
     let hc = FakeHc {
         missing_sh_for: Some("worker-mid".into()),
+        apps: vec![("t1".into(), "opencode".into())],
         get_responses: [(
             "t99".into(),
             serde_json::json!({"address":"t99", "state":"finished"}),
@@ -1405,5 +1419,31 @@ fn interactive_cancel_uses_rotation_app_and_covers_claude() -> Result<()> {
         rotation::tick(&store, &Config::builtin(), &FakeHc::default(), &git, 2_000)?;
         assert_eq!(state(&store), "pending", "{app}: 45% ≥ 40% không được hủy");
     }
+    Ok(())
+}
+
+#[test]
+fn rotation_waits_for_health_before_retiring_opencode_worker() -> Result<()> {
+    let store = setup("opencode", "idle")?;
+    store
+        .conn()
+        .execute("UPDATE terminals SET template='opencode'", [])?;
+    let hc = opencode_hc();
+    let git = FakeGit {
+        touched: Some("abc".into()),
+        clean: true,
+        ..Default::default()
+    };
+    let cfg = Config::builtin();
+    rotation::tick(&store, &cfg, &hc, &git, 0)?;
+    go_idle(&store, 6);
+    hc.calls.borrow_mut().clear();
+    hc.health.borrow_mut().busy.push("ram 99% > 95%".into());
+    rotation::tick(&store, &cfg, &hc, &git, MIN)?;
+    assert_eq!(state(&store), "requested");
+    assert!(hc.calls.borrow().is_empty());
+    hc.health.borrow_mut().busy.clear();
+    rotation::tick(&store, &cfg, &hc, &git, 2 * MIN)?;
+    assert_eq!(state(&store), "done");
     Ok(())
 }

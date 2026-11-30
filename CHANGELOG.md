@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-11-30
+
+### Thêm mới
+
+- `agm sys --check [--samples N]`: kiểm sức khỏe máy trước khi spawn; in `ok` / `ok (warn: …)` / `busy: …`, thoát mã **0** (kể cả có cảnh báo) hoặc **7** khi RAM/đĩa vượt ngưỡng; `--json` trả `status`, `busy`, `warnings`, `ram_pct`, `cpu_avg_pct`, `cpu_samples`, `--samples N` đổi số lần đo CPU trong một lần gọi. CPU là trung bình của N lần cách nhau `spawn_cpu_interval_ms`, **chỉ cảnh báo, không bao giờ chặn**. Cấu hình mới trong `[policy]`: `spawn_max_ram_pct` (mặc định 95%), `spawn_warn_cpu_pct` (95%), `spawn_cpu_samples` (5, giới hạn 1–30), `spawn_cpu_interval_ms` (1000 ms, không nhỏ hơn chu kỳ tối thiểu của sysinfo), `spawn_min_free_disk_gb` (mặc định `None` = tắt); `None` ở một ngưỡng thì tắt ngưỡng đó.
+- Spawn (CLI, MCP, workflow và xoay vòng) giờ hỏi cùng một verdict trước khi mở terminal: RAM/đĩa quá ngưỡng → từ chối, ghi action `spawn_busy`; CPU cao chỉ ghi `spawn_cpu_warn`, vẫn spawn. Chỉ người dùng ở TTY mới dùng được `agm spawn --ignore-health` để bỏ qua RAM/đĩa — agent không bao giờ bypass được. Lượt workflow đang `queued`/`spawning` khi gặp Busy thì đứng yên, ghi `resource_wait` một lần cho mỗi episode rồi thử lại ở tick sau, không fail hay đổi tier.
+
+### Sửa lỗi
+
+- Dừng cây tiến trình an toàn bằng `sysinfo`, thay ba chỗ gọi `taskkill /T /F` (quota Codex, quota OpenCode, danh sách model OpenCode). Trước khi dừng, agm kiểm từng node: nếu có Claude Code hoặc Codex trong cây thì từ chối toàn bộ; kiểm cả `start_time` để không dừng nhầm PID đã tái sử dụng.
+- Gate workflow khi hết hạn giờ dừng cả cây tiến trình thay vì chỉ tiến trình con trực tiếp: `cargo`/`rustc` cháu không còn giữ khóa `target/`; tiến trình còn sống sau khi dừng được ghi vào lý do lỗi của gate.
+
 ## [0.6.0] - 2026-11-30
 
 ### Thêm mới

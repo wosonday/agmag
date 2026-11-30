@@ -112,7 +112,13 @@ fn hard_budget_blocks_spawn() -> Result<()> {
 #[test]
 fn hard_action_never_kills_codex_claude() -> Result<()> {
     let store = Store::open_in_memory()?;
-    let hc = FakeHc::default();
+    let hc = FakeHc {
+        apps: vec![
+            ("t1".into(), "codex".into()),
+            ("t2".into(), "opencode".into()),
+        ],
+        ..Default::default()
+    };
     worker(&store, "t1", "codex", "a", 300);
     worker(&store, "t2", "opencode", "a", 300);
     budget(&store, "task:a", "tokens", 100.0, 400.0, "kill");
@@ -304,7 +310,10 @@ fn policy_off_does_nothing() -> Result<()> {
 #[test]
 fn dismissed_budget_alert_does_not_fire_again() -> Result<()> {
     let store = Store::open_in_memory()?;
-    let hc = FakeHc::default();
+    let hc = FakeHc {
+        apps: vec![("t2".into(), "opencode".into())],
+        ..Default::default()
+    };
     worker(&store, "t2", "opencode", "a", 300);
     budget(&store, "task:a", "tokens", 100.0, 200.0, "kill");
     policy::tick(&store, &Config::builtin(), &hc, 1)?;

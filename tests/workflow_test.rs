@@ -19,6 +19,7 @@ const USER: Caller = Caller::User { confirmed: false };
 #[derive(Default)]
 struct WfHc {
     calls: RefCell<Vec<String>>,
+    health: RefCell<agmag::sysmon::Health>,
     runs: RefCell<Vec<RunSpec>>,
     terminals: RefCell<Vec<Value>>,
     apps: HashMap<String, String>,
@@ -27,7 +28,17 @@ struct WfHc {
     fail_send: bool,
 }
 
+impl agmag::sysmon::HealthProbe for WfHc {
+    fn check(&self, _: &agmag::config::Policy) -> agmag::sysmon::Health {
+        self.health.borrow().clone()
+    }
+}
+
 impl Hc for WfHc {
+    fn health_probe(&self) -> &dyn agmag::sysmon::HealthProbe {
+        self
+    }
+
     fn templates(&self) -> Result<Vec<Value>> {
         Ok([
             "worker-fast",
@@ -1961,4 +1972,48 @@ fn workflow_source_has_no_direct_kill() {
             assert!(!source.contains(forbidden), "{forbidden}");
         }
     }
+}
+
+#[test]
+fn workflow_waits_once_per_run_and_retries_after_health_recovers() -> Result<()> {
+    for initial_state in ["queued", "spawning"] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        let hc = WfHc::default();
+        hc.health
+            .borrow_mut()
+            .busy
+            .push("disk C: 3 GB free < 5 GB".into());
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        if initial_state == "spawning" {
+            row.state = initial_state.into();
+            row.spawn_name = Some("wf-abc-w01".into());
+            row.spawn_role = Some("worker".into());
+            row.spawn_seq = 1;
+            assert!(store.cas_task_run(&row, "queued")?);
+        }
+        for now in [10, 11] {
+            // The action history also deduplicates waits after a daemon restart.
+            engine().tick(&store, &cfg, &hc, &git, now)?;
+            let current = store.task_run("abc")?.unwrap();
+            assert_eq!(current.state, initial_state);
+            assert_eq!(current.tier, row.tier);
+            assert_eq!(current.spawn_seq, row.spawn_seq);
+            assert_eq!(current.tier_failures, 0);
+            assert!(hc.calls.borrow().is_empty());
+        }
+        let count: i64 = store.conn().query_row(
+            "SELECT COUNT(*) FROM actions WHERE kind = 'resource_wait' AND target = 'abc'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        hc.health.borrow_mut().busy.clear();
+        engine().tick(&store, &cfg, &hc, &git, 12)?;
+        assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+        assert_eq!(hc.runs.borrow().len(), 1);
+    }
+    Ok(())
 }

@@ -19,6 +19,10 @@ struct TemplateHc {
 }
 
 impl Hc for TemplateHc {
+    fn health_probe(&self) -> &dyn agmag::sysmon::HealthProbe {
+        &self.inner
+    }
+
     fn templates(&self) -> Result<Vec<Value>> {
         if std::env::var_os("AGM_TEMPLATES_UNAVAILABLE").is_some() {
             anyhow::bail!("hc templates unavailable");

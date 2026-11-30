@@ -1,9 +1,9 @@
-use agmag::config::Config;
+use agmag::config::{Config, Policy};
 use agmag::dashboard::{Section, parse_view, render_sys_report, render_view, snapshot};
 use agmag::store::Store;
 use agmag::sysmon::{
-    AgentLoad, CpuStats, DiskStats, MemStats, ProcInfo, SysStats, agent_of, attribute, human_bytes,
-    merge_disks, pct, volume_id,
+    AgentLoad, CpuStats, DiskStats, MemStats, ProcInfo, SysStats, agent_of, attribute, average,
+    health_verdict, human_bytes, merge_disks, pct, volume_id,
 };
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -444,4 +444,93 @@ fn system_is_a_selectable_view() {
     );
     assert!(Section::names().contains("system"));
     assert!(!Section::DEFAULT.contains(&Section::System));
+}
+
+fn health_policy() -> Policy {
+    Policy {
+        spawn_max_ram_pct: Some(95.0),
+        spawn_warn_cpu_pct: Some(95.0),
+        spawn_cpu_samples: 5,
+        spawn_cpu_interval_ms: 1000,
+        spawn_min_free_disk_gb: Some(5.0),
+        ..Policy::default()
+    }
+}
+
+fn disk_with_free_gb(free_gb: u64) -> DiskStats {
+    DiskStats::new("C:\\", "NTFS", 100 * GB, free_gb * GB, false)
+}
+
+#[test]
+fn health_average_of_samples() {
+    assert_eq!(average(&[]), None);
+    assert_eq!(average(&[42.0]), Some(42.0));
+    assert_eq!(average(&[90.0, 100.0, 110.0]), Some(100.0));
+
+    // A single spike averaged over five samples must not trip the CPU warning,
+    // while the same load sustained over all samples must.
+    let spike = [40.0, 99.5, 40.0, 40.0, 40.0];
+    let sustained = [97.4, 97.4, 97.4, 97.4, 97.4];
+    let spike_avg = average(&spike).unwrap();
+    let sustained_avg = average(&sustained).unwrap();
+    assert!((spike_avg - 51.9).abs() < 1e-9, "{spike_avg}");
+    assert!((sustained_avg - 97.4).abs() < 1e-9, "{sustained_avg}");
+    let p = health_policy();
+    assert!(
+        health_verdict(Some(50.0), Some(spike_avg), &[], &p)
+            .warnings
+            .is_empty()
+    );
+    assert_eq!(
+        health_verdict(Some(50.0), Some(sustained_avg), &[], &p).warnings,
+        vec!["cpu avg 97.4% > 95% (5 samples)".to_string()]
+    );
+}
+
+#[test]
+fn health_verdict_table() {
+    let p = health_policy();
+    let full = [disk_with_free_gb(50)];
+
+    let ok = health_verdict(Some(50.0), Some(60.0), &full, &p);
+    assert!(!ok.is_busy());
+    assert!(ok.busy.is_empty() && ok.warnings.is_empty());
+
+    let ram = health_verdict(Some(96.1), Some(60.0), &full, &p);
+    assert!(ram.is_busy());
+    assert_eq!(ram.busy, vec!["ram 96.1% > 95%".to_string()]);
+    assert!(ram.warnings.is_empty());
+
+    // CPU is advisory: it never makes the machine busy.
+    let cpu = health_verdict(Some(50.0), Some(97.4), &full, &p);
+    assert!(!cpu.is_busy());
+    assert_eq!(
+        cpu.warnings,
+        vec!["cpu avg 97.4% > 95% (5 samples)".to_string()]
+    );
+
+    let disk = health_verdict(Some(50.0), Some(60.0), &[disk_with_free_gb(3)], &p);
+    assert!(disk.is_busy());
+    assert_eq!(disk.busy, vec!["disk C: 3.0 GB free < 5 GB".to_string()]);
+
+    // At the threshold nothing fires; missing readings never imply busy.
+    let edge = health_verdict(Some(95.0), Some(95.0), &[disk_with_free_gb(5)], &p);
+    assert!(!edge.is_busy());
+    assert!(edge.warnings.is_empty());
+    let missing = health_verdict(None, None, &[], &p);
+    assert!(!missing.is_busy());
+    assert!(missing.busy.is_empty() && missing.warnings.is_empty());
+}
+
+#[test]
+fn health_verdict_none_disables_each_check() {
+    let p = Policy {
+        spawn_max_ram_pct: None,
+        spawn_warn_cpu_pct: None,
+        spawn_min_free_disk_gb: None,
+        ..health_policy()
+    };
+    let v = health_verdict(Some(100.0), Some(100.0), &[disk_with_free_gb(0)], &p);
+    assert!(!v.is_busy());
+    assert!(v.busy.is_empty() && v.warnings.is_empty());
 }

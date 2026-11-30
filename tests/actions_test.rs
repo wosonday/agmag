@@ -565,12 +565,47 @@ fn agent_cannot_kill_codex_or_claude() -> Result<()> {
 }
 
 #[test]
-fn agent_can_kill_opencode_worker() -> Result<()> {
+fn agent_cannot_kill_opencode_worker_without_fresh_app() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = FakeHc::default();
     term(&store, "t3", "opencode", Some("worker"));
-    actions::kill(&store, &hc, &Caller::Agent(Some("t9".into())), "t3", 1)?;
-    assert_eq!(hc.calls.borrow()[0], "kill t3");
+    let agent = Caller::Agent(Some("t9".into()));
+    // CSDL ghi opencode nhưng hc get không trả app → không đủ căn cứ, từ chối.
+    assert!(actions::kill(&store, &hc, &agent, "t3", 1).is_err());
+    assert!(actions::interrupt(&store, &hc, &agent, "t3", 1).is_err());
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn agent_kill_and_interrupt_require_fresh_opencode_app() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let agent = Caller::Agent(Some("t9".into()));
+    term(&store, "t3", "opencode", Some("worker"));
+    // hc get lỗi: app đã lưu opencode không được dùng để cấp quyền.
+    let failing = FakeHc {
+        fail_get: true,
+        ..Default::default()
+    };
+    assert!(actions::kill(&store, &failing, &agent, "t3", 1).is_err());
+    assert!(actions::interrupt(&store, &failing, &agent, "t3", 1).is_err());
+    assert!(failing.calls.borrow().is_empty());
+    // hc get báo codex dù CSDL ghi opencode: từ chối.
+    let codex = FakeHc {
+        apps: vec![("t3".into(), "codex".into())],
+        ..Default::default()
+    };
+    assert!(actions::kill(&store, &codex, &agent, "t3", 1).is_err());
+    assert!(actions::interrupt(&store, &codex, &agent, "t3", 1).is_err());
+    assert!(codex.calls.borrow().is_empty());
+    // hc get báo opencode: cho phép cả kill và interrupt.
+    let open = FakeHc {
+        apps: vec![("t3".into(), "opencode".into())],
+        ..Default::default()
+    };
+    actions::kill(&store, &open, &agent, "t3", 1)?;
+    actions::interrupt(&store, &open, &agent, "t3", 2)?;
+    assert_eq!(open.calls.borrow().as_slice(), ["kill t3", "interrupt t3"]);
     Ok(())
 }
 
@@ -1624,4 +1659,60 @@ fn exit_code_distinguishes_spawned_without_brief_from_other_errors() {
     );
     assert_ne!(actions::EXIT_BRIEF_UNDELIVERED, 1);
     assert_ne!(actions::EXIT_BRIEF_UNDELIVERED, 2); // clap dùng 2 cho lỗi cú pháp
+}
+
+#[test]
+fn only_user_spawn_can_override_machine_busy() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    hc.health.borrow_mut().busy.push("ram 99% > 95%".into());
+    let cfg = Config::builtin();
+    let req = SpawnReq {
+        template: "worker-mid".into(),
+        task: "abc".into(),
+        role: "worker".into(),
+        ..Default::default()
+    };
+    let user = Caller::User { confirmed: false };
+    for (caller, ignore) in [(&user, false), (&Caller::Agent(None), true)] {
+        let error = actions::spawn_as(&store, &hc, &cfg, &req, caller, ignore, 1).unwrap_err();
+        assert_eq!(error.to_string(), "machine busy: ram 99% > 95%");
+    }
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.terminals(false)?.is_empty());
+    let result = actions::spawn_as(&store, &hc, &cfg, &req, &user, true, 2)?;
+    assert_eq!(result.address, "t99");
+    Ok(())
+}
+
+#[test]
+fn spawn_cpu_warning_is_advisory_and_logged_once() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let warning = "cpu avg 99% > 95% (5 samples)";
+    hc.health.borrow_mut().warnings.push(warning.into());
+    let req = SpawnReq {
+        template: "worker-mid".into(),
+        task: "abc".into(),
+        role: "worker".into(),
+        ..Default::default()
+    };
+    let result = actions::spawn_as(
+        &store,
+        &hc,
+        &Config::builtin(),
+        &req,
+        &Caller::Agent(None),
+        false,
+        1,
+    )?;
+    assert_eq!(result.address, "t99");
+    assert_eq!(result.warnings, [warning]);
+    let count: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM actions WHERE kind = 'spawn_cpu_warn' AND detail = ?1",
+        [warning],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    Ok(())
 }

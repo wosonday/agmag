@@ -23,7 +23,17 @@ struct FallbackHc {
     runs: Cell<usize>,
 }
 
+impl agmag::sysmon::HealthProbe for FallbackHc {
+    fn check(&self, _: &agmag::config::Policy) -> agmag::sysmon::Health {
+        agmag::sysmon::Health::default()
+    }
+}
+
 impl Hc for FallbackHc {
+    fn health_probe(&self) -> &dyn agmag::sysmon::HealthProbe {
+        self
+    }
+
     fn templates(&self) -> Result<Vec<Value>> {
         Ok(vec![json!({"name": "worker-fast"})])
     }

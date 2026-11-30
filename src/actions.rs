@@ -290,14 +290,17 @@ fn idle_shell_foreground(v: &serde_json::Value) -> bool {
     is_interactive_shell(name) && v["status"].is_null()
 }
 
-/// App hiện tại của terminal: ưu tiên `hc get` (mới nhất), rồi CSDL. None nếu không biết.
-fn current_app(store: &Store, hc: &dyn Hc, terminal: &str) -> Option<String> {
-    let fresh = hc
-        .get(terminal)
+/// App mới nhất theo `hc get`; None nếu lệnh lỗi hoặc terminal không báo app. Không đọc CSDL.
+fn fresh_app(hc: &dyn Hc, terminal: &str) -> Option<String> {
+    hc.get(terminal)
         .ok()
         .map(|v| terminal_row_from(&v))
-        .and_then(|r| r.app);
-    fresh.or_else(|| store.terminal(terminal).ok().flatten().and_then(|t| t.app))
+        .and_then(|r| r.app)
+}
+
+/// App đã lưu trong CSDL (có thể cũ) — chỉ dùng cho hiển thị và đường người dùng.
+fn stored_app(store: &Store, terminal: &str) -> Option<String> {
+    store.terminal(terminal).ok().flatten().and_then(|t| t.app)
 }
 
 /// Xác định ai đang gọi — không chắc thì coi là agent (fail-closed):
@@ -865,13 +868,93 @@ pub fn refresh_created_ms(hc: &dyn Hc, row: &mut TerminalRow, now: i64) {
 
 /// Sinh agent qua `hc run --bg --outlive-parent` sau khi kiểm hạn mức. Trả địa chỉ terminal mới.
 pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64) -> Result<String> {
-    let role = normalize_role(&req.role)?;
-    let normalized = SpawnReq {
-        role: role.clone(),
-        ..req.clone()
-    };
-    let req = &normalized;
+    Ok(spawn_as(store, hc, cfg, req, &Caller::Agent(None), false, now)?.address)
+}
+
+#[derive(Debug)]
+pub struct SpawnResult {
+    pub address: String,
+    pub warnings: Vec<String>,
+}
+
+pub fn spawn_as(
+    store: &Store,
+    hc: &dyn Hc,
+    cfg: &Config,
+    req: &SpawnReq,
+    caller: &Caller,
+    ignore_health: bool,
+    now: i64,
+) -> Result<SpawnResult> {
+    let health = check_spawn_health(store, hc, cfg, caller, ignore_health, &req.task, now)?;
+    spawn_checked(store, hc, cfg, req, health, now)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("machine busy: {0}")]
+pub struct MachineBusy(String);
+
+pub(crate) struct SpawnHealth {
+    actor: String,
+    warnings: Vec<String>,
+}
+
+impl SpawnHealth {
+    pub(crate) fn record_warnings(&self, store: &Store, target: &str, now: i64) -> Result<()> {
+        if !self.warnings.is_empty() {
+            store.log_action(
+                &self.actor,
+                "spawn_cpu_warn",
+                target,
+                &self.warnings.join(", "),
+                true,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn detail(&self, mut detail: String) -> String {
+        if !self.warnings.is_empty() {
+            detail.push_str("; warn: ");
+            detail.push_str(&self.warnings.join(", "));
+        }
+        detail
+    }
+}
+
+pub(crate) fn check_spawn_health(
+    store: &Store,
+    hc: &dyn Hc,
+    cfg: &Config,
+    caller: &Caller,
+    ignore_health: bool,
+    target: &str,
+    now: i64,
+) -> Result<SpawnHealth> {
+    let health = hc.health_probe().check(&cfg.policy);
+    let actor = caller_name(caller);
+    if health.is_busy() && !(ignore_health && matches!(caller, Caller::User { .. })) {
+        let error = MachineBusy(health.busy.join(", "));
+        store.log_action(&actor, "spawn_busy", target, &error.to_string(), false, now)?;
+        return Err(error.into());
+    }
+    Ok(SpawnHealth {
+        actor,
+        warnings: health.warnings,
+    })
+}
+
+pub(crate) fn spawn_checked(
+    store: &Store,
+    hc: &dyn Hc,
+    cfg: &Config,
+    req: &SpawnReq,
+    health: SpawnHealth,
+    now: i64,
+) -> Result<SpawnResult> {
     let name = spawn_precheck(store, cfg, req, None)?;
+    let role = normalize_role(&req.role)?;
     let listed = hc
         .templates()
         .map(|ts| ts.iter().any(|t| t["name"].as_str() == Some(&req.template)))
@@ -892,7 +975,7 @@ pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64)
         cwd: req.cwd.clone(),
         labels: [
             ("agm.task".to_string(), req.task.clone()),
-            ("agm.role".to_string(), req.role.clone()),
+            ("agm.role".to_string(), role.clone()),
         ]
         .into(),
     };
@@ -916,10 +999,11 @@ pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64)
         "agm",
         "spawn",
         &name,
-        &format!("{} task={} role={}", req.template, req.task, req.role),
+        &health.detail(format!("{} task={} role={role}", req.template, req.task)),
         res.is_ok(),
         now,
     )?;
+    health.record_warnings(store, &name, now)?;
     let v = res?;
     let mut row = terminal_row_from(&v);
     if row.address.is_empty() {
@@ -927,13 +1011,16 @@ pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64)
     }
     row.template = Some(req.template.clone());
     row.task.get_or_insert(req.task.clone());
-    row.role.get_or_insert(req.role.clone());
+    row.role.get_or_insert(role);
     stamp_created_ms(hc, &mut row, now);
     store.upsert_terminal(&row)?;
     if let Some((brief, app)) = brief {
         send_spawn_brief(store, hc, &row.address, &brief, app.as_deref(), now)?;
     }
-    Ok(row.address)
+    Ok(SpawnResult {
+        address: row.address,
+        warnings: health.warnings,
+    })
 }
 
 /// Verify a successor's brief transport before rotation is allowed to kill anything.
@@ -1110,25 +1197,27 @@ fn authorize(
     verb: &str,
     now: i64,
 ) -> Result<()> {
-    let app = current_app(store, hc, target);
+    let fresh = fresh_app(hc, target);
+    let app = fresh.clone().or_else(|| stored_app(store, target));
     let shown = app.clone().unwrap_or_else(|| "không rõ app".into());
+    let fresh_shown = fresh.clone().unwrap_or_else(|| "không rõ app".into());
     let who = caller_name(caller);
     let refusal = match caller {
         Caller::User { confirmed: false } => Some("cần xác nhận (trả lời y)".to_string()),
         Caller::User { confirmed: true } => None,
-        Caller::Agent(_)
-            if app
-                .as_deref()
-                .is_some_and(|a| AGENT_KILLABLE_APPS.contains(&a)) =>
-        {
-            None
-        }
-        Caller::Agent(_) if app.as_deref().is_some_and(|a| PROTECTED_APPS.contains(&a)) => {
-            Some(format!("chỉ người dùng được {verb} phiên {shown}"))
-        }
-        Caller::Agent(_) => Some(format!(
-            "chỉ người dùng được {verb} {target} ({shown}); agent chỉ dừng được thợ OpenCode"
-        )),
+        // Agent: chỉ dựa vào phân loại mới từ `hc get`; app đã lưu không được cấp quyền.
+        Caller::Agent(_) => match fresh.as_deref() {
+            Some(a) if AGENT_KILLABLE_APPS.contains(&a) => None,
+            Some(a) if PROTECTED_APPS.contains(&a) => {
+                Some(format!("chỉ người dùng được {verb} phiên {fresh_shown}"))
+            }
+            Some(_) => Some(format!(
+                "chỉ người dùng được {verb} {target} ({fresh_shown}); agent chỉ dừng được thợ OpenCode"
+            )),
+            None => Some(format!(
+                "chỉ người dùng được {verb} {target} (không xác định được app hiện tại qua hc); agent chỉ dừng được thợ OpenCode"
+            )),
+        },
     };
     if let Some(reason) = refusal {
         store.log_action(

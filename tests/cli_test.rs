@@ -61,7 +61,7 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.6.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.6.1");
 }
 
 #[test]
@@ -1508,4 +1508,24 @@ fn cli_workflow_submit_rejects_prose_gate() {
         &[],
     ));
     assert!(rows.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_sys_check_json_shape() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["sys", "--check", "--json", "--samples", "1"]);
+    let code = out.status.code().expect("exit code");
+    assert!(
+        code == 0 || code == 7,
+        "unexpected exit {code}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let expected = if code == 7 { "busy" } else { "ok" };
+    assert_eq!(v["status"], expected);
+    assert_eq!(!v["busy"].as_array().unwrap().is_empty(), code == 7);
+    assert!(v["warnings"].is_array());
+    assert!(v["ram_pct"].is_null() || v["ram_pct"].is_f64());
+    assert!(v["cpu_avg_pct"].is_null() || v["cpu_avg_pct"].is_f64());
+    assert_eq!(v["cpu_samples"], 1);
 }

@@ -27,3 +27,4 @@ pub mod report;
 pub mod rotation;
 pub mod store;
 pub mod sysmon;
+pub mod workflow;

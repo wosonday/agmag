@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
 ### Thêm mới
 
+- `agm workflow submit|ls|show|resume|cancel`: engine chạy trong `agm daemon`, lưu bản ghi `task_runs` và chuyển trạng thái `queued`/`spawning`/`working`/`reviewing`/`docs_updating` tới `ready`, `paused` hoặc `needs_attention`; gate token 0 và chặn `eslint-disable` trước khi tốn token hay sinh reviewer, tự nâng tier sau 2 lần gate fail, spawn an toàn sau khi daemon khởi động lại, tạm dừng/tiếp tục và cấu hình `[workflow]`.
+- MCP: thêm `agm_workflow_submit` và `agm_workflow_status` (10 tool; terminal vai trò `worker` bị từ chối submit).
+- `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]`: tìm kiếm nhanh qua actions, tin nhắn và lỗi workflow; giữ nguyên `agm log <SESSION> [--limit N] [--full]`.
+- Schema CSDL v6 với bảng `task_runs` (migration từ v5 từng bước, không mất dữ liệu cũ).
 - Bảng dự án TUI: bắt chuột (nhấn để chọn/focus, cuộn, nhấp đúp mở hoặc soạn trả lời inbox), giữ Shift+kéo để chọn chữ; `AGM_MOUSE=0` để tắt.
 - Màn tổng `agm tui`: chuột nhấn để chọn/focus, cuộn để đổi lựa chọn hoặc cuộn panel, nhấp đúp mở bảng dự án của terminal hoặc điền sẵn `reply <id> `; kéo viền để đổi tỉ lệ panel (lưu `tui_layout`), nhấp đúp viền hoặc `layout reset` để trả lại tỉ lệ tự động; `?` hiện trợ giúp.
 

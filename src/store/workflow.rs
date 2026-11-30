@@ -1,0 +1,239 @@
+use anyhow::Result;
+use rusqlite::{OptionalExtension, Row, ToSql, params};
+
+use super::{MessageRow, Store};
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct TaskRun {
+    pub task_id: String,
+    pub repo_cwd: String,
+    pub task_file: Option<String>,
+    pub worktree_path: String,
+    pub branch: String,
+    pub base_sha: String,
+    pub tier: String,
+    pub attempt: i64,
+    pub tier_failures: i64,
+    pub review_rounds: i64,
+    pub state: String,
+    pub paused_from: Option<String>,
+    pub terminal: Option<String>,
+    pub stage_terminal: Option<String>,
+    pub spawn_role: Option<String>,
+    pub spawn_name: Option<String>,
+    pub spawn_seq: i64,
+    pub manager: Option<String>,
+    pub gate_cmd: String,
+    pub review_tpl: Option<String>,
+    pub docs_tpl: Option<String>,
+    pub head_sha: Option<String>,
+    pub last_error: Option<String>,
+    pub brief_extra: Option<String>,
+    pub msg_seen_id: i64,
+    pub stage_ms: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+const TASK_RUN_COLS: &str = "task_id, repo_cwd, task_file, worktree_path, branch, base_sha,
+    tier, attempt, tier_failures, review_rounds, state, paused_from, terminal, stage_terminal,
+    spawn_role, spawn_name, spawn_seq, manager, gate_cmd, review_tpl, docs_tpl, head_sha,
+    last_error, brief_extra, msg_seen_id, stage_ms, created_ms, updated_ms";
+
+fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
+    Ok(TaskRun {
+        task_id: r.get(0)?,
+        repo_cwd: r.get(1)?,
+        task_file: r.get(2)?,
+        worktree_path: r.get(3)?,
+        branch: r.get(4)?,
+        base_sha: r.get(5)?,
+        tier: r.get(6)?,
+        attempt: r.get(7)?,
+        tier_failures: r.get(8)?,
+        review_rounds: r.get(9)?,
+        state: r.get(10)?,
+        paused_from: r.get(11)?,
+        terminal: r.get(12)?,
+        stage_terminal: r.get(13)?,
+        spawn_role: r.get(14)?,
+        spawn_name: r.get(15)?,
+        spawn_seq: r.get(16)?,
+        manager: r.get(17)?,
+        gate_cmd: r.get(18)?,
+        review_tpl: r.get(19)?,
+        docs_tpl: r.get(20)?,
+        head_sha: r.get(21)?,
+        last_error: r.get(22)?,
+        brief_extra: r.get(23)?,
+        msg_seen_id: r.get(24)?,
+        stage_ms: r.get(25)?,
+        created_ms: r.get(26)?,
+        updated_ms: r.get(27)?,
+    })
+}
+
+fn numbered_placeholders(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Store {
+    pub fn insert_task_run(&self, r: &TaskRun) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO task_runs ({TASK_RUN_COLS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
+            ),
+            params![
+                r.task_id,
+                r.repo_cwd,
+                r.task_file,
+                r.worktree_path,
+                r.branch,
+                r.base_sha,
+                r.tier,
+                r.attempt,
+                r.tier_failures,
+                r.review_rounds,
+                r.state,
+                r.paused_from,
+                r.terminal,
+                r.stage_terminal,
+                r.spawn_role,
+                r.spawn_name,
+                r.spawn_seq,
+                r.manager,
+                r.gate_cmd,
+                r.review_tpl,
+                r.docs_tpl,
+                r.head_sha,
+                r.last_error,
+                r.brief_extra,
+                r.msg_seen_id,
+                r.stage_ms,
+                r.created_ms,
+                r.updated_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_run(&self, task_id: &str) -> Result<Option<TaskRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {TASK_RUN_COLS} FROM task_runs WHERE task_id = ?1"),
+                [task_id],
+                task_run_from,
+            )
+            .optional()?)
+    }
+
+    pub fn task_runs(&self, active_only: bool) -> Result<Vec<TaskRun>> {
+        let filter = if active_only {
+            "WHERE state NOT IN ('ready', 'cancelled')"
+        } else {
+            ""
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TASK_RUN_COLS} FROM task_runs {filter} ORDER BY created_ms, task_id"
+        ))?;
+        Ok(stmt
+            .query_map([], task_run_from)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_task_run(&self, task_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM task_runs WHERE task_id = ?1", [task_id])?
+            > 0)
+    }
+
+    /// Writes all mutable columns only if the stored state still matches.
+    /// A losing writer returns false without changing the row.
+    pub fn cas_task_run(&self, r: &TaskRun, expected_state: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE task_runs SET
+                 repo_cwd = ?2, task_file = ?3, worktree_path = ?4, branch = ?5, base_sha = ?6,
+                 tier = ?7, attempt = ?8, tier_failures = ?9, review_rounds = ?10, state = ?11,
+                 paused_from = ?12, terminal = ?13, stage_terminal = ?14, spawn_role = ?15,
+                 spawn_name = ?16, spawn_seq = ?17, manager = ?18, gate_cmd = ?19,
+                 review_tpl = ?20, docs_tpl = ?21, head_sha = ?22, last_error = ?23,
+                 brief_extra = ?24, msg_seen_id = ?25, stage_ms = ?26, updated_ms = ?27
+             WHERE task_id = ?1 AND state = ?28",
+            params![
+                r.task_id,
+                r.repo_cwd,
+                r.task_file,
+                r.worktree_path,
+                r.branch,
+                r.base_sha,
+                r.tier,
+                r.attempt,
+                r.tier_failures,
+                r.review_rounds,
+                r.state,
+                r.paused_from,
+                r.terminal,
+                r.stage_terminal,
+                r.spawn_role,
+                r.spawn_name,
+                r.spawn_seq,
+                r.manager,
+                r.gate_cmd,
+                r.review_tpl,
+                r.docs_tpl,
+                r.head_sha,
+                r.last_error,
+                r.brief_extra,
+                r.msg_seen_id,
+                r.stage_ms,
+                r.updated_ms,
+                expected_state,
+            ],
+        )? > 0)
+    }
+
+    pub fn max_message_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Messages from the listed senders after the watermark, oldest id first.
+    pub fn messages_from_since(&self, from: &[String], after_id: i64) -> Result<Vec<MessageRow>> {
+        if from.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = numbered_placeholders(from.len());
+        let after_idx = from.len() + 1;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, ts_ms, from_t, to_t, kind, task, text, status, detail FROM messages
+             WHERE from_t IN ({ph}) AND id > ?{after_idx} ORDER BY id"
+        ))?;
+        let mut binds: Vec<&dyn ToSql> = from.iter().map(|f| f as &dyn ToSql).collect();
+        binds.push(&after_id);
+        Ok(stmt
+            .query_map(binds.as_slice(), |r| {
+                Ok(MessageRow {
+                    id: r.get(0)?,
+                    ts_ms: r.get(1)?,
+                    from: r.get(2)?,
+                    to: r.get(3)?,
+                    kind: r.get(4)?,
+                    task: r.get(5)?,
+                    text: r.get(6)?,
+                    status: r.get(7)?,
+                    detail: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}

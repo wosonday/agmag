@@ -100,6 +100,8 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub policy: Policy,
+    #[serde(default)]
+    pub workflow: WorkflowCfg,
     /// Danh mục model OpenCode (chỉ đọc, cache trong tiến trình). Không nằm trong providers.toml.
     #[serde(skip)]
     pub opencode_models: Option<crate::opencode_models::ModelCatalog>,
@@ -226,6 +228,94 @@ impl Policy {
     }
 }
 
+/// Cấu hình engine workflow (`[workflow]`); mặc định giữ nguyên các giá trị trong design.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkflowCfg {
+    pub fast_template: String,
+    pub mid_template: String,
+    pub strong_template: String,
+    pub reviewer_template: String,
+    pub docs_template: String,
+    pub default_gate: String,
+    #[serde(default)]
+    pub gate_allow: Vec<String>,
+    pub block_lint_bypass: bool,
+    pub retire_workers: bool,
+    pub max_review_rounds: u32,
+    pub stage_timeout_min: u64,
+    pub gate_timeout_min: u64,
+    pub worktree_root: String,
+}
+
+impl Default for WorkflowCfg {
+    fn default() -> Self {
+        Self {
+            fast_template: "worker-fast".into(),
+            mid_template: "worker-mid".into(),
+            strong_template: "worker-strong".into(),
+            reviewer_template: "reviewer".into(),
+            docs_template: String::new(),
+            default_gate: String::new(),
+            gate_allow: Vec::new(),
+            block_lint_bypass: true,
+            retire_workers: true,
+            max_review_rounds: 3,
+            stage_timeout_min: 120,
+            gate_timeout_min: 30,
+            worktree_root: String::new(),
+        }
+    }
+}
+
+impl WorkflowCfg {
+    /// Reject names `hc::load_template` would call unsafe and timeouts that would hang a stage forever.
+    pub fn validate(&self) -> Result<()> {
+        for (key, name) in [
+            ("fast_template", self.fast_template.as_str()),
+            ("mid_template", self.mid_template.as_str()),
+            ("strong_template", self.strong_template.as_str()),
+        ] {
+            Self::validate_template(key, name, false)?;
+        }
+        for (key, name) in [
+            ("reviewer_template", self.reviewer_template.as_str()),
+            ("docs_template", self.docs_template.as_str()),
+        ] {
+            Self::validate_template(key, name, true)?;
+        }
+        if self.max_review_rounds == 0 {
+            anyhow::bail!("max_review_rounds must be >= 1");
+        }
+        if self.stage_timeout_min == 0 {
+            anyhow::bail!("stage_timeout_min must be >= 1");
+        }
+        if self.gate_timeout_min == 0 {
+            anyhow::bail!("gate_timeout_min must be >= 1");
+        }
+        if !self.worktree_root.is_empty() && !Path::new(&self.worktree_root).is_absolute() {
+            anyhow::bail!("worktree_root must be an absolute path or empty");
+        }
+        Ok(())
+    }
+
+    fn validate_template(key: &str, name: &str, allow_empty: bool) -> Result<()> {
+        if name.is_empty() {
+            if allow_empty {
+                return Ok(());
+            }
+            anyhow::bail!("{key} must not be empty");
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            anyhow::bail!("{key} = {name:?} contains unsafe characters");
+        }
+        Ok(())
+    }
+}
+
 fn default_quota_stale_min() -> u64 {
     60
 }
@@ -252,6 +342,9 @@ impl Config {
         cfg.policy
             .validate()
             .with_context(|| format!("Invalid [policy] in {}", path.display()))?;
+        cfg.workflow
+            .validate()
+            .with_context(|| format!("Invalid [workflow] in {}", path.display()))?;
         Ok(cfg)
     }
 

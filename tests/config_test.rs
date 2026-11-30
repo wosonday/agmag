@@ -1,4 +1,4 @@
-use agmag::config::{Billing, Config, Price, context_pct, cost_usd};
+use agmag::config::{Billing, Config, Price, WorkflowCfg, context_pct, cost_usd};
 use agmag::model::{Source, Usage};
 
 #[test]
@@ -384,4 +384,102 @@ fn invalid_ctx_thresholds_are_rejected() {
         std::fs::write(&path, format!("[policy]\n{policy}\n")).unwrap();
         assert!(Config::load(&path).is_ok(), "{policy}");
     }
+}
+
+/// Old providers.toml files have no [workflow] section: the defaults must keep loading them.
+#[test]
+fn workflow_defaults_when_section_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(cfg.workflow, WorkflowCfg::default());
+    let w = &cfg.workflow;
+    assert_eq!(w.fast_template, "worker-fast");
+    assert_eq!(w.mid_template, "worker-mid");
+    assert_eq!(w.strong_template, "worker-strong");
+    assert_eq!(w.reviewer_template, "reviewer");
+    assert_eq!(w.docs_template, "");
+    assert_eq!(w.default_gate, "");
+    assert!(w.block_lint_bypass);
+    assert!(w.retire_workers);
+    assert_eq!(w.max_review_rounds, 3);
+    assert_eq!(w.stage_timeout_min, 120);
+    assert_eq!(w.gate_timeout_min, 30);
+    assert_eq!(w.worktree_root, "");
+}
+
+#[test]
+fn workflow_gate_allow_defaults_for_builtin_and_old_config() {
+    assert!(WorkflowCfg::default().gate_allow.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[workflow]\ndefault_gate = 'echo old'\n").unwrap();
+    let workflow = Config::load(&path).unwrap().workflow;
+    assert!(workflow.gate_allow.is_empty());
+    assert_eq!(workflow.default_gate, "echo old");
+}
+
+#[test]
+fn workflow_section_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    let root = dir.path().join("wt");
+    std::fs::write(
+        &path,
+        format!(
+            "[workflow]\nfast_template = \"f1\"\nmid_template = \"m2\"\nstrong_template = \"s3\"\nreviewer_template = \"r4\"\ndocs_template = \"d5\"\ndefault_gate = \"git --version\"\nblock_lint_bypass = false\nretire_workers = false\nmax_review_rounds = 7\nstage_timeout_min = 45\ngate_timeout_min = 9\nworktree_root = '{}'\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let w = Config::load(&path).unwrap().workflow;
+    assert_eq!(w.fast_template, "f1");
+    assert_eq!(w.mid_template, "m2");
+    assert_eq!(w.strong_template, "s3");
+    assert_eq!(w.reviewer_template, "r4");
+    assert_eq!(w.docs_template, "d5");
+    assert_eq!(w.default_gate, "git --version");
+    assert!(!w.block_lint_bypass);
+    assert!(!w.retire_workers);
+    assert_eq!(w.max_review_rounds, 7);
+    assert_eq!(w.stage_timeout_min, 45);
+    assert_eq!(w.gate_timeout_min, 9);
+    assert_eq!(w.worktree_root, root.to_string_lossy());
+}
+
+#[test]
+fn workflow_unknown_key_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[workflow]\nbogus = 1\n").unwrap();
+    assert!(Config::load(&path).is_err());
+}
+
+#[test]
+fn workflow_invalid_values_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for entry in [
+        "fast_template = \"\"",
+        "mid_template = \"a b\"",
+        "max_review_rounds = 0",
+        "stage_timeout_min = 0",
+        "gate_timeout_min = 0",
+        "worktree_root = \"relative/dir\"",
+    ] {
+        std::fs::write(
+            &path,
+            format!("[policy]\nmax_workers = 2\n[workflow]\n{entry}\n"),
+        )
+        .unwrap();
+        let err = Config::load(&path).expect_err(entry);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("[workflow]"), "{entry}: {msg}");
+    }
+}
+
+#[test]
+fn builtin_config_has_default_workflow() {
+    assert_eq!(Config::builtin().workflow, WorkflowCfg::default());
 }

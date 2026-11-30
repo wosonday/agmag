@@ -33,6 +33,7 @@
 - **Recommended threshold:** if `codex 7d` has under **20–30% left** (`agm quota` shows the remaining share), reserve Codex for genuine blockers. For `worker-strong`, use a capable Go model within allocation or another approved source; never fall back to unapproved pay-as-you-go APIs.
 - Fast/mid may share Flash Go; changing templates is not a capability upgrade. Pro Go needs its own coding trial for suitable strong work; use a different Reviewer family when Pro authored code. [Background NVIDIA](NVIDIA-BACKGROUND.md) supplies synthesis/proposals, not workers or review gates.
 - Note in `agm`: quota consumed by OpenCode via `openai/gpt-6.1-sol` does not appear in OpenCode's own DB; it surfaces on the next `rate_limits` entry written by Codex CLI for whichever account Codex CLI is signed into. `agm quota` does **not** track or separate the remaining 5h / 7d quota of a second OpenAI account stored only in OpenCode.
+- **Quota exhausted on both OpenAI accounts (verified 2026-11-30):** route core tasks to `opencode-go/deepseek-v4.1-flash` and free OpenCode Zen models. A Codex probe costs ~15k tokens, so check availability once instead of probing per task.
 
 ### Switching OpenAI Accounts in OpenCode (v2.4.2)
 

@@ -26,6 +26,7 @@ struct WfHc {
     terminals: RefCell<Vec<Value>>,
     apps: HashMap<String, String>,
     on_ls: Option<Box<dyn Fn() -> Result<()>>>,
+    fail_get: Cell<bool>,
     fail_ls: bool,
     fail_run: bool,
     fail_send: bool,
@@ -72,6 +73,9 @@ impl Hc for WfHc {
     }
 
     fn get(&self, address: &str) -> Result<Value> {
+        if self.fail_get.replace(false) {
+            bail!("get failed for {address}");
+        }
         self.terminals
             .borrow()
             .iter()
@@ -1395,7 +1399,8 @@ fn retire_disabled_never_kills() -> Result<()> {
     f.cfg.workflow.retire_workers = false;
     f.fail_twice()?;
     f.tick()?;
-    assert_eq!(f.row()?.state, "working");
+    assert_eq!(f.row()?.state, "needs_attention");
+    assert_eq!(f.hc.runs.borrow().len(), 1);
     assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill")));
     Ok(())
 }
@@ -1898,13 +1903,43 @@ fn queued_review_feedback_survives_an_earlier_reviewer_pause() -> Result<()> {
 }
 
 #[test]
-fn queued_review_feedback_briefs_replacement_if_worker_is_unavailable() -> Result<()> {
-    for live_status in [None, Some("finished"), Some("claude-code")] {
+fn queued_review_feedback_pauses_if_old_worker_is_unverified() -> Result<()> {
+    for reason in ["get failed for t1", "reported app codex"] {
         let mut f = queued_review_feedback()?;
-        match live_status {
-            None => f.hc.terminals.borrow_mut()[0]["address"] = json!("missing"),
-            Some("finished") => f.hc.terminals.borrow_mut()[0]["state"] = json!("finished"),
-            Some(app) => f.hc.terminals.borrow_mut()[0]["status"]["app"] = json!(app),
+        if reason == "get failed for t1" {
+            f.hc.fail_get.set(true);
+        } else {
+            f.hc.terminals.borrow_mut()[0]["status"]["app"] = json!("codex");
+        }
+        let inbox_before = f.store.inbox(true)?.len();
+        f.tick()?;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "needs_attention", "{reason}");
+        assert_eq!(row.paused_from.as_deref(), Some("queued"));
+        assert_eq!(row.terminal.as_deref(), Some("t1"));
+        assert_eq!(row.brief_extra.as_deref(), Some("fix review issue"));
+        let error = row.last_error.as_deref().unwrap();
+        assert!(error.starts_with("old worker t1 unverified: "), "{error}");
+        assert!(error.contains(reason), "{error}");
+        let inbox = f.store.inbox(true)?;
+        assert_eq!(inbox.len(), inbox_before + 1);
+        assert!(inbox.iter().any(|item| item.text.contains(error)));
+        assert_eq!(f.hc.runs.borrow().len(), 2);
+        assert!(f.hc.calls.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_briefs_replacement_if_worker_is_confirmed_gone() -> Result<()> {
+    for state in [None, Some("finished"), Some("removed")] {
+        let mut f = queued_review_feedback()?;
+        f.cfg.policy.max_workers = 1;
+        if let Some(state) = state {
+            f.hc.terminals.borrow_mut()[0]["state"] = json!(state);
+        } else {
+            f.store.finish_terminal("t1", None, f.now)?;
         }
         f.tick()?;
         let row = f.row()?;

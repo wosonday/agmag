@@ -6,6 +6,8 @@ use agmag::store::{ApprovalGrant, Store, TerminalRow};
 use anyhow::Result;
 use common::FakeHc;
 use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
 
 struct FakeGit;
 
@@ -22,6 +24,10 @@ impl Git for FakeGit {
 }
 
 fn with_ctx<R>(f: impl FnOnce(&McpCtx) -> R) -> R {
+    with_ctx_at(PathBuf::from("providers.toml"), f)
+}
+
+fn with_ctx_at<R>(cfg_path: PathBuf, f: impl FnOnce(&McpCtx) -> R) -> R {
     let store = Store::open_in_memory().unwrap();
     let hc = FakeHc::default();
     let git = FakeGit;
@@ -29,11 +35,38 @@ fn with_ctx<R>(f: impl FnOnce(&McpCtx) -> R) -> R {
         store: &store,
         hc: &hc,
         git: &git,
-        cfg_path: std::path::PathBuf::from("providers.toml"),
+        cfg_path,
         caller_terminal: None,
         clock: || 0,
     };
     f(&ctx)
+}
+
+const GUIDE_TEXT: &str = "# Guide\n\nStart with a failing test.\n";
+
+fn ctx_with_skills(f: impl FnOnce(&McpCtx)) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("skills");
+    let skill = root.join("tdd");
+    fs::create_dir_all(skill.join("references")).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: tdd\ndescription: Test-driven development\n---\n# TDD\n",
+    )
+    .unwrap();
+    fs::write(skill.join("references/guide.md"), GUIDE_TEXT).unwrap();
+    let cfg_path = temp.path().join("providers.toml");
+    let root = root.display().to_string().replace('\\', "/");
+    fs::write(&cfg_path, format!("[skills]\npaths = [\"{root}\"]\n")).unwrap();
+    with_ctx_at(cfg_path, f);
+}
+
+fn request(ctx: &McpCtx, method: &str, params: Value) -> Value {
+    handle_message(
+        ctx,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -46,6 +79,135 @@ fn initialize_echoes_supported_version_else_latest() {
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(r["result"]["serverInfo"]["name"], "agm");
         assert_eq!(r["result"]["capabilities"]["tools"]["listChanged"], false);
+        assert_eq!(
+            r["result"]["capabilities"]["resources"],
+            json!({"subscribe": false, "listChanged": false})
+        );
+    });
+}
+
+#[test]
+fn resources_list_is_lightweight() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        assert_eq!(
+            r["result"],
+            json!({"resources": [
+                {
+                    "uri": "skill://index.json",
+                    "name": "skill-index",
+                    "description": "Catalog of all skills (JSON)",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "skill://tdd/SKILL.md",
+                    "name": "tdd",
+                    "description": "Test-driven development",
+                    "mimeType": "text/markdown"
+                }
+            ]})
+        );
+    });
+}
+
+#[test]
+fn resources_templates_list_has_two_templates() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "resources/templates/list", json!({}));
+        assert_eq!(
+            r["result"],
+            json!({"resourceTemplates": [
+                {
+                    "uriTemplate": "skill://{name}/SKILL.md",
+                    "name": "skill",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uriTemplate": "skill://{name}/references/{path}",
+                    "name": "skill-reference"
+                }
+            ]})
+        );
+    });
+}
+
+#[test]
+fn resources_read_returns_file_text() {
+    ctx_with_skills(|ctx| {
+        let uri = "skill://tdd/references/guide.md";
+        let r = request(ctx, "resources/read", json!({"uri": uri}));
+        assert_eq!(
+            r["result"],
+            json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_TEXT}]})
+        );
+    });
+}
+
+#[test]
+fn resources_read_traversal_is_invalid_params() {
+    ctx_with_skills(|ctx| {
+        let r = request(
+            ctx,
+            "resources/read",
+            json!({"uri": "skill://tdd/references/../../providers.toml"}),
+        );
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    });
+}
+
+#[test]
+fn resources_read_unknown_is_32002() {
+    ctx_with_skills(|ctx| {
+        for uri in [
+            "skill://unknown/SKILL.md",
+            "skill://tdd/references/missing.md",
+        ] {
+            let r = request(ctx, "resources/read", json!({"uri": uri}));
+            assert_eq!(r["error"]["code"], -32002, "{r}");
+            assert_eq!(r["error"]["message"], format!("resource not found: {uri}"));
+        }
+    });
+}
+
+#[test]
+fn resources_read_missing_uri_is_32602() {
+    ctx_with_skills(|ctx| {
+        for params in [json!({}), json!({"uri": 42})] {
+            let r = request(ctx, "resources/read", params);
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+    });
+}
+
+#[test]
+fn resources_with_broken_config_is_internal_error() {
+    ctx_with_skills(|ctx| {
+        fs::write(&ctx.cfg_path, "[skills").unwrap();
+        for method in [
+            "resources/list",
+            "resources/templates/list",
+            "resources/read",
+        ] {
+            let r = request(ctx, method, json!({"uri": "skill://index.json"}));
+            assert_eq!(r["error"]["code"], -32603, "{r}");
+            assert!(
+                r["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Parse config")
+            );
+        }
+    });
+}
+
+#[test]
+fn resources_with_no_skills_config_lists_only_index() {
+    let temp = tempfile::tempdir().unwrap();
+    with_ctx_at(temp.path().join("providers.toml"), |ctx| {
+        let r = request(ctx, "resources/list", json!({}));
+        let resources = r["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], "skill://index.json");
     });
 }
 

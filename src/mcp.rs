@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use crate::config::Config;
 use crate::git::Git;
 use crate::hc::Hc;
+use crate::skills::{self, ResourceError};
 use crate::store::Store;
 
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -334,6 +336,44 @@ fn tools_call(ctx: &McpCtx, id: &Value, params: &Value) -> Value {
     }
 }
 
+fn with_skill_catalog(
+    ctx: &McpCtx,
+    id: &Value,
+    respond: impl FnOnce(&skills::Catalog) -> Value,
+) -> Value {
+    match Config::load(&ctx.cfg_path) {
+        Ok(cfg) => respond(&skills::scan(&cfg.skills.paths)),
+        Err(error) => err(id, -32603, &format!("{error:#}")),
+    }
+}
+
+fn resources_read(ctx: &McpCtx, id: &Value, params: &Value) -> Value {
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return err(id, -32602, "uri must be a string");
+    };
+    // Reject malformed requests before loading config or scanning any skill roots.
+    if let Err(error) = skills::parse_uri(uri) {
+        return err(id, -32602, &error.to_string());
+    }
+    with_skill_catalog(ctx, id, |catalog| {
+        match skills::read_resource(catalog, uri) {
+            Ok(content) => ok(
+                id,
+                json!({"contents": [{
+                    "uri": content.uri,
+                    "mimeType": content.mime_type,
+                    "text": content.text,
+                }]}),
+            ),
+            Err(ResourceError::Invalid(message)) => err(id, -32602, &message),
+            Err(ResourceError::NotFound(_)) => {
+                err(id, -32002, &format!("resource not found: {uri}"))
+            }
+            Err(ResourceError::Io(message)) => err(id, -32603, &message),
+        }
+    })
+}
+
 pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
     let id = msg.get("id")?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -348,7 +388,10 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
                 id,
                 json!({
                     "protocolVersion": ver,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {
+                        "tools": {"listChanged": false},
+                        "resources": {"subscribe": false, "listChanged": false},
+                    },
                     "serverInfo": {"name": "agm", "version": env!("CARGO_PKG_VERSION")},
                 }),
             )
@@ -356,6 +399,26 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({"tools": tool_definitions()})),
         "tools/call" => tools_call(ctx, id, &params),
+        "resources/list" => with_skill_catalog(ctx, id, |catalog| {
+            ok(id, json!({"resources": skills::list_resources(catalog)}))
+        }),
+        "resources/templates/list" => with_skill_catalog(ctx, id, |_| {
+            ok(
+                id,
+                json!({"resourceTemplates": [
+                    {
+                        "uriTemplate": "skill://{name}/SKILL.md",
+                        "name": "skill",
+                        "mimeType": "text/markdown",
+                    },
+                    {
+                        "uriTemplate": "skill://{name}/references/{path}",
+                        "name": "skill-reference",
+                    },
+                ]}),
+            )
+        }),
+        "resources/read" => resources_read(ctx, id, &params),
         _ => err(id, -32601, &format!("method not found: {method}")),
     })
 }

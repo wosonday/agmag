@@ -1461,9 +1461,19 @@ fn approval_emit_failure_exits_1_not_swallowed() {
     )
     .unwrap();
     // stdout là handle chỉ-đọc: ghi JSON phải trả Err thay vì panic, và lỗi đó không được nuốt.
-    let readonly = tmp.path().join("home/stdout-readonly.txt");
-    fs::write(&readonly, b"x").unwrap();
-    let handle = fs::File::open(&readonly).unwrap();
+    #[cfg(windows)]
+    let handle = {
+        let readonly = tmp.path().join("home/stdout-readonly.txt");
+        fs::write(&readonly, b"x").unwrap();
+        fs::File::open(&readonly).unwrap()
+    };
+    // Closing the reader leaves a valid stdout descriptor that fails writes with EPIPE.
+    #[cfg(unix)]
+    let handle = {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
     let status = Command::new(env!("CARGO_BIN_EXE_agm"))
         .args(["approval", "check", "continue_review", "--json"])
         .env("AGM_HOME", tmp.path().join("home"))

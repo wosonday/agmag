@@ -514,7 +514,7 @@ fn rotation_listed_template_with_bad_disk_fallback_child() -> Result<()> {
         return Ok(());
     }
     let store = setup("opencode", "idle")?;
-    let hc = FakeHc::default();
+    let hc = opencode_hc();
     let git = FakeGit {
         touched: Some("abc123".into()),
         clean: true,
@@ -536,7 +536,10 @@ fn rotation_listed_template_with_bad_disk_fallback_child() -> Result<()> {
         assert_eq!(store.terminal("t1")?.unwrap().state, "live");
     } else {
         // Listed template is enough off Windows; disk fallback is not required for preflight.
-        assert_eq!(state(&store), "done");
+        let detail: String = store
+            .conn()
+            .query_row("SELECT detail FROM rotations", [], |r| r.get(0))?;
+        assert_eq!(state(&store), "done", "{detail}");
         assert!(hc.calls.borrow().iter().any(|c| c.starts_with("kill")));
     }
     Ok(())

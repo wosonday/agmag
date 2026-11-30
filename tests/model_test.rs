@@ -10,7 +10,7 @@ fn sanitizer_removes_private_data_and_preserves_structure() {
         "{\"text\":\"secret\",\"input\":{\"a\":\"secret\"},\"output\":[\"secret\",12]}\n",
         "{\"text\":\"not included\"}\n",
     )).unwrap();
-    let status = std::process::Command::new("python")
+    let status = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg("-I")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

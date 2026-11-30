@@ -386,7 +386,8 @@ mid_template = "worker-mid"
 strong_template = "worker-strong"
 reviewer_template = "reviewer"     # "" = không có bước review
 docs_template = ""                 # "" = không có bước docs (mặc định)
-default_gate = ""                  # "" = không có; chỉ dùng khi việc không có gate:/verify:
+default_gate = ""                  # "" = không có; dùng khi chưa cung cấp lệnh gate
+gate_allow = []                    # các lệnh gate đầy đủ bổ sung mà agent được phép gửi
 block_lint_bypass = true
 retire_workers = true
 max_review_rounds = 3              # số verdict CHƯA ĐẠT trước needs_attention (>= 1)
@@ -394,6 +395,10 @@ stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # một lần chạy gate (>= 1)
 worktree_root = ""                 # "" = <thư mục cha của repo>/<tên repo>.wt
 ```
+
+Khi gửi workflow qua MCP hoặc từ CLI với tư cách agent, toàn bộ lệnh gate phải khớp với
+`default_gate` hoặc một mục trong `gate_allow` sau khi chuẩn hóa khoảng trắng. Workflow chạy
+lệnh theo đúng cấu hình. Người dùng ở terminal tương tác có thể gửi lệnh gate riêng.
 
 Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
 

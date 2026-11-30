@@ -1353,6 +1353,11 @@ fn workflow_repo(tmp: &Path) -> String {
 fn cli_workflow_submit_ls_show_cancel() {
     let tmp = sandbox(None);
     let repo = workflow_repo(tmp.path());
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[workflow]\ndefault_gate = 'git --version'\n",
+    )
+    .unwrap();
     let submit = json(&agm_env(
         tmp.path(),
         &[
@@ -1402,6 +1407,11 @@ fn cli_workflow_submit_ls_show_cancel() {
 fn cli_workflow_resume_rejects_queued() {
     let tmp = sandbox(None);
     let repo = workflow_repo(tmp.path());
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[workflow]\ndefault_gate = 'git --version'\n",
+    )
+    .unwrap();
     let submitted = agm_env(
         tmp.path(),
         &[
@@ -1428,9 +1438,45 @@ fn cli_workflow_resume_rejects_queued() {
 }
 
 #[test]
+fn cli_workflow_submit_from_non_tty_rejects_unlisted_gate() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "echo custom",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("gate command not allow-listed for agent callers: echo custom"),
+        "{err}"
+    );
+    let rows = json(&agm_env(
+        tmp.path(),
+        &["workflow", "ls", "--all", "--json"],
+        &[],
+    ));
+    assert!(rows.as_array().unwrap().is_empty());
+}
+
+#[test]
 fn cli_workflow_submit_rejects_prose_gate() {
     let tmp = sandbox(None);
     let repo = workflow_repo(tmp.path());
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[workflow]\ngate_allow = ['Run the checks']\n",
+    )
+    .unwrap();
     let out = agm_env(
         tmp.path(),
         &[
@@ -1450,6 +1496,11 @@ fn cli_workflow_submit_rejects_prose_gate() {
         Some(1),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("gate command not found: Run the checks"),
+        "{err}"
     );
     let rows = json(&agm_env(
         tmp.path(),

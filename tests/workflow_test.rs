@@ -4,6 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use agmag::actions::Caller;
 use agmag::config::Config;
 use agmag::git::Git;
 use agmag::hc::{Hc, RunSpec};
@@ -12,6 +13,8 @@ use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
 use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+
+const USER: Caller = Caller::User { confirmed: false };
 
 #[derive(Default)]
 struct WfHc {
@@ -244,7 +247,7 @@ fn submit_reads_task_file_and_defaults() -> Result<()> {
     let git = WfGit::default();
     let mut req = request(repo.path());
     req.gate = None;
-    let row = submit(&store, &Config::builtin(), &git, &req, "ceo", 100)?;
+    let row = submit(&store, &Config::builtin(), &git, &req, &USER, "ceo", 100)?;
     assert_eq!(row.state, "queued");
     assert_eq!(row.tier, "mid");
     assert_eq!(row.gate_cmd, "git --version");
@@ -298,7 +301,7 @@ fn submit_gate_precedence() -> Result<()> {
         let mut req = request(repo.path());
         req.gate = explicit.map(str::to_string);
         assert_eq!(
-            submit(&store, &cfg, &WfGit::default(), &req, "user", 1)?.gate_cmd,
+            submit(&store, &cfg, &WfGit::default(), &req, &USER, "user", 1)?.gate_cmd,
             expected
         );
     }
@@ -348,6 +351,7 @@ fn submit_rejects_bad_input() -> Result<()> {
                 &Config::builtin(),
                 &WfGit::default(),
                 &req,
+                &USER,
                 "user",
                 1
             )
@@ -362,6 +366,7 @@ fn submit_rejects_bad_input() -> Result<()> {
         &Config::builtin(),
         &WfGit::default(),
         &good,
+        &USER,
         "user",
         1,
     )?;
@@ -377,16 +382,16 @@ fn submit_refuses_active_duplicate_but_replaces_final() -> Result<()> {
     let cfg = Config::builtin();
     let git = WfGit::default();
     let req = request(repo.path());
-    let first = submit(&store, &cfg, &git, &req, "user", 1)?;
-    let err = submit(&store, &cfg, &git, &req, "user", 2).unwrap_err();
+    let first = submit(&store, &cfg, &git, &req, &USER, "user", 1)?;
+    let err = submit(&store, &cfg, &git, &req, &USER, "user", 2).unwrap_err();
     assert!(err.to_string().contains("queued"));
     assert_eq!(store.task_run("abc")?, Some(first));
     cancel(&store, "abc", "user", 3)?;
     let mut invalid = request(repo.path());
     invalid.gate = None;
-    assert!(submit(&store, &cfg, &git, &invalid, "user", 4).is_err());
+    assert!(submit(&store, &cfg, &git, &invalid, &USER, "user", 4).is_err());
     assert_eq!(store.task_run("abc")?.unwrap().state, "cancelled");
-    let row = submit(&store, &cfg, &git, &req, "user", 5)?;
+    let row = submit(&store, &cfg, &git, &req, &USER, "user", 5)?;
     assert_eq!(row.state, "queued");
     assert_eq!(row.created_ms, 5);
     assert_eq!(
@@ -401,7 +406,10 @@ fn submit_refuses_active_duplicate_but_replaces_final() -> Result<()> {
     let mut ready = row;
     ready.state = "ready".into();
     assert!(store.cas_task_run(&ready, "queued")?);
-    assert_eq!(submit(&store, &cfg, &git, &req, "user", 6)?.state, "queued");
+    assert_eq!(
+        submit(&store, &cfg, &git, &req, &USER, "user", 6)?.state,
+        "queued"
+    );
     Ok(())
 }
 
@@ -417,6 +425,7 @@ fn resume_and_cancel_rules() -> Result<()> {
         &Config::builtin(),
         &WfGit::default(),
         &request(repo.path()),
+        &USER,
         "user",
         1,
     )?;
@@ -480,6 +489,7 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
             &Config::builtin(),
             &WfGit::default(),
             &request(repo.path()),
+            &USER,
             "user",
             1,
         )?;
@@ -509,7 +519,7 @@ fn queued(store: &Store, cfg: &Config, git: &WfGit, root: &Path, id: &str) -> Re
     let mut req = request(root);
     req.task_id = id.into();
     req.worktree = Some(root.join("wt").join(id).to_str().unwrap().into());
-    submit(store, cfg, git, &req, "ceo", 1)
+    submit(store, cfg, git, &req, &USER, "ceo", 1)
 }
 
 fn spawning(store: &Store, mut row: TaskRun, role: &str, name: &str) -> Result<TaskRun> {

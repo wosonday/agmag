@@ -897,6 +897,7 @@ pub fn submit(
     cfg: &Config,
     git: &dyn Git,
     req: &SubmitReq,
+    caller: &Caller,
     actor: &str,
     now: i64,
 ) -> Result<TaskRun> {
@@ -944,6 +945,18 @@ pub fn submit(
         .or(meta.verify.as_deref())
         .unwrap_or(&cfg.workflow.default_gate);
     ensure!(!split_gate(gate).is_empty(), "no gate command");
+    let gate = if matches!(caller, Caller::Agent(_)) {
+        let mut allowed = std::iter::once(cfg.workflow.default_gate.as_str())
+            .chain(cfg.workflow.gate_allow.iter().map(String::as_str));
+        // Whitespace can change shell semantics, so execute only the configured spelling.
+        allowed
+            .clone()
+            .find(|entry| *entry == gate)
+            .or_else(|| allowed.find(|entry| entry.split_whitespace().eq(gate.split_whitespace())))
+            .with_context(|| format!("gate command not allow-listed for agent callers: {gate}"))?
+    } else {
+        gate
+    };
     gate_preflight(gate)?;
     let base_sha = git.rev_parse(&req.repo_cwd, req.base.as_deref().unwrap_or("HEAD"))?;
     let worktree = if let Some(path) = &req.worktree {

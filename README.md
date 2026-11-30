@@ -391,7 +391,8 @@ mid_template = "worker-mid"
 strong_template = "worker-strong"
 reviewer_template = "reviewer"     # "" = no review stage
 docs_template = ""                 # "" = no docs stage (default)
-default_gate = ""                  # "" = none; used only when the task has no gate:/verify:
+default_gate = ""                  # "" = none; fallback when no gate is supplied
+gate_allow = []                    # additional full gate commands agents may submit
 block_lint_bypass = true
 retire_workers = true
 max_review_rounds = 3              # CHƯA ĐẠT verdicts before needs_attention (>= 1)
@@ -399,6 +400,10 @@ stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # one gate run (>= 1)
 worktree_root = ""                 # "" = <parent of repo>/<repo dir name>.wt
 ```
+
+MCP and agent CLI submissions require the full gate command to match `default_gate` or a
+`gate_allow` entry after whitespace normalization. The workflow runs the configured spelling.
+Interactive users can submit custom gates.
 
 Models without a declared price or context window show `?` — agm never invents a 0.
 

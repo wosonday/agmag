@@ -1086,7 +1086,7 @@ fn run(cli: Cli) -> Result<()> {
                     review_template,
                     docs_template,
                 },
-                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                &ops::caller(&store, false, None)?,
                 json,
                 now,
             ),

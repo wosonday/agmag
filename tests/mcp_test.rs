@@ -21,6 +21,9 @@ impl Git for FakeGit {
     fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    fn rev_parse(&self, _cwd: &str, _spec: &str) -> Result<String> {
+        Ok("abc".into())
+    }
 }
 
 fn with_ctx<R>(f: impl FnOnce(&McpCtx) -> R) -> R {
@@ -592,6 +595,70 @@ fn branch_update_writes_for_non_worker() {
 }
 
 #[test]
+fn workflow_submit_rejects_unlisted_gate_from_each_agent_source() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let hc = FakeHc::default();
+    let ctx = McpCtx {
+        store: &store,
+        hc: &hc,
+        git: &FakeGit,
+        cfg_path: repo.path().join("providers.toml"),
+        caller_terminal: Some("ceo-1".into()),
+        clock: || 0,
+    };
+    std::fs::write(&ctx.cfg_path, "[workflow]\ndefault_gate = 'echo ok'\n").unwrap();
+
+    let injected = "echo ok; whoami";
+    let direct = json!({"task_id": "direct", "repo_cwd": repo.path(), "gate_cmd": injected});
+    let result = call(&ctx, "agm_workflow_submit", direct);
+    assert_eq!(
+        err_text(&result),
+        format!("gate command not allow-listed for agent callers: {injected}")
+    );
+    for key in ["gate", "verify"] {
+        let task_file = repo.path().join(format!("{key}.md"));
+        std::fs::write(&task_file, format!("{key}: {injected}\n")).unwrap();
+        let result = call(
+            &ctx,
+            "agm_workflow_submit",
+            json!({"task_id": key, "repo_cwd": repo.path(), "task_file": task_file}),
+        );
+        assert_eq!(
+            err_text(&result),
+            format!("gate command not allow-listed for agent callers: {injected}")
+        );
+    }
+    assert!(store.task_runs(false).unwrap().is_empty());
+}
+
+#[test]
+fn workflow_submit_accepts_allow_list_and_uses_configured_spelling() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let hc = FakeHc::default();
+    let ctx = McpCtx {
+        store: &store,
+        hc: &hc,
+        git: &FakeGit,
+        cfg_path: repo.path().join("providers.toml"),
+        caller_terminal: None,
+        clock: || 0,
+    };
+    std::fs::write(&ctx.cfg_path, "[workflow]\ngate_allow = ['echo ok']\n").unwrap();
+    let result = call(
+        &ctx,
+        "agm_workflow_submit",
+        json!({"task_id": "allowed", "repo_cwd": repo.path(), "gate_cmd": "echo\nok"}),
+    );
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert_eq!(
+        store.task_run("allowed").unwrap().unwrap().gate_cmd,
+        "echo ok"
+    );
+}
+
+#[test]
 fn workflow_submit_tool_inserts_queued_run() {
     let repo = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
@@ -631,16 +698,22 @@ fn workflow_submit_tool_inserts_queued_run() {
         caller_terminal: Some("ceo-1".into()),
         clock: || 42,
     };
+    std::fs::write(
+        &ctx.cfg_path,
+        "[workflow]\ndefault_gate = 'git --version'\n",
+    )
+    .unwrap();
     let r = call(
         &ctx,
         "agm_workflow_submit",
-        json!({"task_id": "abc", "repo_cwd": repo.path(), "gate_cmd": "git --version"}),
+        json!({"task_id": "abc", "repo_cwd": repo.path()}),
     );
     assert_eq!(r["result"]["isError"], false, "{r}");
     let run = store.task_run("abc").unwrap().unwrap();
     assert_eq!(run.state, "queued");
     assert_eq!(run.manager.as_deref(), Some("ceo-1"));
     assert_eq!(run.created_ms, 42);
+    assert_eq!(run.gate_cmd, "git --version");
     assert_eq!(r["result"]["structuredContent"], json!(run));
 
     let r = call(

@@ -472,6 +472,10 @@ Models without a declared price or context window show `?` — agm never invents
 
 ## 13. Development
 
+CI runs on GitHub Actions for every push and pull request. Linux and Windows run `cargo fmt --check`,
+`cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --no-fail-fast`; a Linux
+harness job runs `python scripts/lint_harness.py` and the markdown/routing pytest suites.
+
 ```powershell
 cargo test                                    # ~190 tests
 cargo clippy --all-targets

@@ -397,10 +397,6 @@ fn verify_and_respawn(
     else {
         return wait_or_fail(&format!("không có commit mới chạm .agents/log/{task}.md"));
     };
-    store.conn().execute(
-        "UPDATE rotations SET commit_sha = ?2 WHERE id = ?1",
-        params![r.id, commit],
-    )?;
     let mut req = SpawnReq {
         template,
         task: task.clone(),
@@ -417,16 +413,22 @@ fn verify_and_respawn(
     if let Err(e) = actions::spawn_precheck(store, cfg, &req, Some(&t.address)) {
         return fail(store, r, &format!("không mở được phiên mới: {e:#}"), now);
     }
+    let caller = Caller::Agent(Some(POLICY_ACTOR.into()));
+    // Sample before retiring the old worker and reuse the verdict for its successor.
+    let health = match actions::check_spawn_health(store, hc, cfg, &caller, false, &t.address, now)
+    {
+        Ok(health) => health,
+        Err(e) if e.is::<actions::MachineBusy>() => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if let Err(e) = actions::prepare_rotation_spawn(hc, &mut req) {
         return fail(store, r, &format!("không mở được phiên mới: {e:#}"), now);
     }
-    if let Err(e) = actions::kill(
-        store,
-        hc,
-        &Caller::Agent(Some(POLICY_ACTOR.into())),
-        &t.address,
-        now,
-    ) {
+    store.conn().execute(
+        "UPDATE rotations SET commit_sha = ?2 WHERE id = ?1",
+        params![r.id, commit],
+    )?;
+    if let Err(e) = actions::kill(store, hc, &caller, &t.address, now) {
         return fail(store, r, &format!("kill phiên cũ lỗi: {e:#}"), now);
     }
     // Đã kill: từ đây không được dừng giữa chừng vì lỗi CSDL — phải thử mở phiên mới.
@@ -441,8 +443,9 @@ fn verify_and_respawn(
             now,
         );
     }
-    match actions::spawn(store, hc, cfg, &req, now) {
-        Ok(addr) => {
+    match actions::spawn_checked(store, hc, cfg, &req, health, now) {
+        Ok(result) => {
+            let addr = result.address;
             store.conn().execute(
                 "UPDATE rotations SET new_terminal = ?2, state = 'done', detail = ?3, updated_ms = ?4 WHERE id = ?1",
                 params![r.id, addr, format!("{} → {addr} (commit {commit})", t.address), now],
@@ -729,6 +732,15 @@ fn advance_interactive(
             if let Some(role) = &t.role {
                 labels.insert("agm.role".into(), role.clone());
             }
+            let caller = Caller::Agent(Some(POLICY_ACTOR.into()));
+            let health = match actions::check_spawn_health(
+                store, hc, cfg, &caller, false, &t.address, now,
+            ) {
+                Ok(health) => health,
+                Err(e) if e.is::<actions::MachineBusy>() => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            health.record_warnings(store, &new_name, now)?;
             set_state(store, r.id, "spawning", Some("đang mở phiên kế nhiệm"), now)?;
             let run_spec = RunSpec {
                 argv,
@@ -764,7 +776,7 @@ fn advance_interactive(
                         POLICY_ACTOR,
                         "spawn_successor",
                         &row.address,
-                        &format!("rotation #{}", r.id),
+                        &health.detail(format!("rotation #{}", r.id)),
                         true,
                         now,
                     )?;

@@ -260,7 +260,7 @@ fn initialize_reports_release_version() {
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         )
         .unwrap();
-        assert_eq!(r["result"]["serverInfo"]["version"], "0.6.0");
+        assert_eq!(r["result"]["serverInfo"]["version"], "0.6.1");
     });
 }
 
@@ -1569,4 +1569,52 @@ fn serve_handles_crlf_lines() {
         assert_eq!(lines[1]["id"], 2);
         assert!(lines[0].get("error").is_none());
     });
+}
+
+#[test]
+fn mcp_spawn_refuses_busy_machine_without_creating_terminal() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    hc.health.borrow_mut().busy.push("ram 99% > 95%".into());
+    let dir = tempfile::tempdir()?;
+    let ctx = McpCtx {
+        store: &store,
+        hc: &hc,
+        git: &FakeGit,
+        cfg_path: dir.path().join("providers.toml"),
+        caller_terminal: None,
+        role: None,
+        clock: || 1,
+    };
+    let r = call(
+        &ctx,
+        "agm_spawn",
+        json!({"template":"worker-mid","task":"abc","ignore_health":true}),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ignore_health")
+    );
+    let r = call(
+        &ctx,
+        "agm_spawn",
+        json!({"template":"worker-mid","task":"abc"}),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert_eq!(
+        r["result"]["content"][0]["text"],
+        "machine busy: ram 99% > 95%"
+    );
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.terminals(false)?.is_empty());
+    let count: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM actions WHERE kind = 'spawn_busy' AND ok = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    Ok(())
 }

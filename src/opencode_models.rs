@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -114,12 +114,12 @@ pub fn load_with(bin: &str) -> Result<ModelCatalog> {
     let text = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(text)) => text,
         Ok(Err(err)) => {
-            kill_tree(&mut child);
+            crate::proc::kill_child_tree(&mut child);
             return Err(err.into());
         }
         Err(_) => {
             // Do not join the reader: a child that still holds stdout would block it forever.
-            kill_tree(&mut child);
+            crate::proc::kill_child_tree(&mut child);
             bail!("`{bin} api GET /api/model` timed out after 5 s");
         }
     };
@@ -128,12 +128,12 @@ pub fn load_with(bin: &str) -> Result<ModelCatalog> {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                kill_tree(&mut child);
+                crate::proc::kill_child_tree(&mut child);
                 bail!("`{bin} api GET /api/model` timed out after 5 s");
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(err) => {
-                kill_tree(&mut child);
+                crate::proc::kill_child_tree(&mut child);
                 return Err(err.into());
             }
         }
@@ -143,20 +143,4 @@ pub fn load_with(bin: &str) -> Result<ModelCatalog> {
         bail!("`{bin} api GET /api/model` exited with {status}");
     }
     ModelCatalog::from_json(&text)
-}
-
-/// Diệt cả cây tiến trình. Trên Windows `opencode` là shim `.cmd` → `node.exe`; giết riêng `cmd.exe`
-/// sẽ để tiến trình con giữ stdout và treo luồng đọc.
-fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    {
-        let pid = child.id().to_string();
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", pid.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }

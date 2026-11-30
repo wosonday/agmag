@@ -865,13 +865,93 @@ pub fn refresh_created_ms(hc: &dyn Hc, row: &mut TerminalRow, now: i64) {
 
 /// Sinh agent qua `hc run --bg --outlive-parent` sau khi kiểm hạn mức. Trả địa chỉ terminal mới.
 pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64) -> Result<String> {
-    let role = normalize_role(&req.role)?;
-    let normalized = SpawnReq {
-        role: role.clone(),
-        ..req.clone()
-    };
-    let req = &normalized;
+    Ok(spawn_as(store, hc, cfg, req, &Caller::Agent(None), false, now)?.address)
+}
+
+#[derive(Debug)]
+pub struct SpawnResult {
+    pub address: String,
+    pub warnings: Vec<String>,
+}
+
+pub fn spawn_as(
+    store: &Store,
+    hc: &dyn Hc,
+    cfg: &Config,
+    req: &SpawnReq,
+    caller: &Caller,
+    ignore_health: bool,
+    now: i64,
+) -> Result<SpawnResult> {
+    let health = check_spawn_health(store, hc, cfg, caller, ignore_health, &req.task, now)?;
+    spawn_checked(store, hc, cfg, req, health, now)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("machine busy: {0}")]
+pub struct MachineBusy(String);
+
+pub(crate) struct SpawnHealth {
+    actor: String,
+    warnings: Vec<String>,
+}
+
+impl SpawnHealth {
+    pub(crate) fn record_warnings(&self, store: &Store, target: &str, now: i64) -> Result<()> {
+        if !self.warnings.is_empty() {
+            store.log_action(
+                &self.actor,
+                "spawn_cpu_warn",
+                target,
+                &self.warnings.join(", "),
+                true,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn detail(&self, mut detail: String) -> String {
+        if !self.warnings.is_empty() {
+            detail.push_str("; warn: ");
+            detail.push_str(&self.warnings.join(", "));
+        }
+        detail
+    }
+}
+
+pub(crate) fn check_spawn_health(
+    store: &Store,
+    hc: &dyn Hc,
+    cfg: &Config,
+    caller: &Caller,
+    ignore_health: bool,
+    target: &str,
+    now: i64,
+) -> Result<SpawnHealth> {
+    let health = hc.health_probe().check(&cfg.policy);
+    let actor = caller_name(caller);
+    if health.is_busy() && !(ignore_health && matches!(caller, Caller::User { .. })) {
+        let error = MachineBusy(health.busy.join(", "));
+        store.log_action(&actor, "spawn_busy", target, &error.to_string(), false, now)?;
+        return Err(error.into());
+    }
+    Ok(SpawnHealth {
+        actor,
+        warnings: health.warnings,
+    })
+}
+
+pub(crate) fn spawn_checked(
+    store: &Store,
+    hc: &dyn Hc,
+    cfg: &Config,
+    req: &SpawnReq,
+    health: SpawnHealth,
+    now: i64,
+) -> Result<SpawnResult> {
     let name = spawn_precheck(store, cfg, req, None)?;
+    let role = normalize_role(&req.role)?;
     let listed = hc
         .templates()
         .map(|ts| ts.iter().any(|t| t["name"].as_str() == Some(&req.template)))
@@ -892,7 +972,7 @@ pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64)
         cwd: req.cwd.clone(),
         labels: [
             ("agm.task".to_string(), req.task.clone()),
-            ("agm.role".to_string(), req.role.clone()),
+            ("agm.role".to_string(), role.clone()),
         ]
         .into(),
     };
@@ -916,10 +996,11 @@ pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64)
         "agm",
         "spawn",
         &name,
-        &format!("{} task={} role={}", req.template, req.task, req.role),
+        &health.detail(format!("{} task={} role={role}", req.template, req.task)),
         res.is_ok(),
         now,
     )?;
+    health.record_warnings(store, &name, now)?;
     let v = res?;
     let mut row = terminal_row_from(&v);
     if row.address.is_empty() {
@@ -927,13 +1008,16 @@ pub fn spawn(store: &Store, hc: &dyn Hc, cfg: &Config, req: &SpawnReq, now: i64)
     }
     row.template = Some(req.template.clone());
     row.task.get_or_insert(req.task.clone());
-    row.role.get_or_insert(req.role.clone());
+    row.role.get_or_insert(role);
     stamp_created_ms(hc, &mut row, now);
     store.upsert_terminal(&row)?;
     if let Some((brief, app)) = brief {
         send_spawn_brief(store, hc, &row.address, &brief, app.as_deref(), now)?;
     }
-    Ok(row.address)
+    Ok(SpawnResult {
+        address: row.address,
+        warnings: health.warnings,
+    })
 }
 
 /// Verify a successor's brief transport before rotation is allowed to kill anything.

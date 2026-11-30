@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+
+use crate::config::Policy;
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind,
     ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
@@ -473,4 +475,112 @@ pub fn read_once() -> Option<SysStats> {
     let mut s = SysSampler::new()?;
     std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(500)));
     Some(s.sample())
+}
+
+/// Spawn verdict. RAM and disk pressure block; CPU pressure is advisory (`warnings`) only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Health {
+    pub busy: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Health {
+    pub fn is_busy(&self) -> bool {
+        !self.busy.is_empty()
+    }
+}
+
+/// The verdict plus the readings behind it, for `agm sys --check --json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HealthSnapshot {
+    pub health: Health,
+    pub ram_pct: Option<f64>,
+    pub cpu_avg_pct: Option<f64>,
+    pub cpu_samples: usize,
+}
+
+/// Mean of the samples, `None` when there is nothing to average.
+pub fn average(samples: &[f64]) -> Option<f64> {
+    (!samples.is_empty()).then(|| samples.iter().sum::<f64>() / samples.len() as f64)
+}
+
+/// Pure verdict over readings that may be missing: missing data never blocks, `None` disables a check.
+pub fn health_verdict(
+    ram_pct: Option<f64>,
+    cpu_avg_pct: Option<f64>,
+    disks: &[DiskStats],
+    p: &Policy,
+) -> Health {
+    let mut out = Health::default();
+    if let (Some(used), Some(limit)) = (ram_pct, p.spawn_max_ram_pct)
+        && used > limit
+    {
+        out.busy.push(format!("ram {used:.1}% > {limit}%"));
+    }
+    if let (Some(avg), Some(limit)) = (cpu_avg_pct, p.spawn_warn_cpu_pct)
+        && avg > limit
+    {
+        out.warnings.push(format!(
+            "cpu avg {avg:.1}% > {limit}% ({} samples)",
+            p.spawn_cpu_samples
+        ));
+    }
+    if let Some(min_gb) = p.spawn_min_free_disk_gb {
+        for d in disks.iter().filter(|d| !d.removable && d.total_bytes > 0) {
+            let free_gb = d.available_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            if free_gb < min_gb {
+                out.busy.push(format!(
+                    "disk {} {free_gb:.1} GB free < {min_gb} GB",
+                    d.label()
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub trait HealthProbe {
+    fn check(&self, policy: &Policy) -> Health;
+}
+
+pub struct SystemHealthProbe;
+
+impl HealthProbe for SystemHealthProbe {
+    fn check(&self, policy: &Policy) -> Health {
+        sample_health(policy)
+    }
+}
+
+/// One health check: RAM and disks once, then `spawn_cpu_samples` CPU readings taken
+/// `spawn_cpu_interval_ms` apart (first reading discarded), averaged into one percentage.
+pub fn sample_health(p: &Policy) -> Health {
+    sample_health_snapshot(p).health
+}
+
+/// Same check as [`sample_health`], keeping the values for CLI output.
+pub fn sample_health_snapshot(p: &Policy) -> HealthSnapshot {
+    let n = p.spawn_cpu_samples.clamp(1, 30) as usize;
+    let interval = Duration::from_millis(p.spawn_cpu_interval_ms).max(MINIMUM_CPU_UPDATE_INTERVAL);
+    let mut ram_pct = None;
+    let mut disks = Vec::new();
+    let mut samples = Vec::new();
+    let mut sampler = SysSampler::new();
+    if let Some(s) = sampler.as_mut() {
+        let first = s.sample(); // primes the CPU counters
+        ram_pct = first.memory.and_then(|m| m.used_percent);
+        disks = first.disks;
+        for _ in 0..n {
+            std::thread::sleep(interval);
+            if let Some(cpu) = s.sample().cpu {
+                samples.push(cpu.usage_percent);
+            }
+        }
+    }
+    let cpu_avg_pct = average(&samples);
+    HealthSnapshot {
+        health: health_verdict(ram_pct, cpu_avg_pct, &disks, p),
+        ram_pct,
+        cpu_avg_pct,
+        cpu_samples: samples.len(),
+    }
 }

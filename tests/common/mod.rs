@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub struct FakeHc {
     pub calls: RefCell<Vec<String>>,
+    pub health: RefCell<agmag::sysmon::Health>,
     pub fail_send: bool,
     /// app mà `hc get` báo cho từng terminal (status.app); thiếu → không có app.
     pub apps: Vec<(String, String)>,
@@ -18,7 +19,17 @@ pub struct FakeHc {
     pub missing_sh_for: Option<String>,
 }
 
+impl agmag::sysmon::HealthProbe for FakeHc {
+    fn check(&self, _: &agmag::config::Policy) -> agmag::sysmon::Health {
+        self.health.borrow().clone()
+    }
+}
+
 impl Hc for FakeHc {
+    fn health_probe(&self) -> &dyn agmag::sysmon::HealthProbe {
+        self
+    }
+
     fn templates(&self) -> Result<Vec<Value>> {
         Ok(vec![json!({"name":"worker-mid", "command":"opencode"})])
     }

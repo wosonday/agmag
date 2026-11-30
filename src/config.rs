@@ -200,6 +200,16 @@ pub struct Policy {
     /// Phút giữa hai lần daemon đọc hạn mức OpenCode Go (`opencode api …/usage/limits`); 0 = tắt.
     #[serde(default = "default_opencode_quota_poll_min")]
     pub opencode_quota_poll_min: u64,
+    /// RAM đã dùng tối đa (%): từ đó từ chối spawn. None = tắt kiểm tra RAM.
+    pub spawn_max_ram_pct: Option<f64>,
+    /// CPU trung bình (%) chỉ để cảnh báo, không bao giờ chặn spawn. None = tắt cảnh báo CPU.
+    pub spawn_warn_cpu_pct: Option<f64>,
+    /// Số lần đo CPU (1..=30) trước khi lấy trung bình.
+    pub spawn_cpu_samples: u32,
+    /// Khoảng cách giữa hai lần đo CPU (ms), tối thiểu là `MINIMUM_CPU_UPDATE_INTERVAL`.
+    pub spawn_cpu_interval_ms: u64,
+    /// Dung lượng trống tối thiểu mỗi ổ đĩa (GB): từ đó từ chối spawn. None = tắt kiểm tra đĩa.
+    pub spawn_min_free_disk_gb: Option<f64>,
 }
 
 impl Default for Policy {
@@ -219,6 +229,11 @@ impl Default for Policy {
             quota_stale_min: 60,
             codex_quota_poll_min: 15,
             opencode_quota_poll_min: 15,
+            spawn_max_ram_pct: Some(95.0),
+            spawn_warn_cpu_pct: Some(95.0),
+            spawn_cpu_samples: 5,
+            spawn_cpu_interval_ms: 1000,
+            spawn_min_free_disk_gb: None,
         }
     }
 }
@@ -266,6 +281,21 @@ impl Policy {
             if warn > rotate {
                 anyhow::bail!("{warn_key} = {warn} must not exceed {rotate_key} = {rotate}");
             }
+        }
+        for (key, value) in [
+            ("spawn_max_ram_pct", self.spawn_max_ram_pct),
+            ("spawn_warn_cpu_pct", self.spawn_warn_cpu_pct),
+        ] {
+            if let Some(v) = value
+                && (!v.is_finite() || !(1.0..=100.0).contains(&v))
+            {
+                anyhow::bail!("{key} = {v} must be a number in [1, 100]");
+            }
+        }
+        if let Some(v) = self.spawn_min_free_disk_gb
+            && (!v.is_finite() || v < 0.0)
+        {
+            anyhow::bail!("spawn_min_free_disk_gb = {v} must be >= 0");
         }
         Ok(())
     }

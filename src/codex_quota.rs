@@ -115,12 +115,13 @@ pub fn fetch_usage() -> Result<String> {
         .context("chạy codex app-server")?;
 
     let res = fetch_usage_inner(&mut child, &bin, deadline);
-    if res.is_err() {
-        // Quá hạn/lỗi: diệt cả cây tiến trình; không join luồng đọc (con có thể còn giữ stdout).
-        kill_tree(&mut child);
-    } else {
-        let _ = child.kill();
-        let _ = child.wait();
+    crate::proc::kill_child_tree(&mut child);
+    // A protected app-server can exit on stdin EOF. Reap it without extending the fetch deadline.
+    #[cfg(unix)]
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = thread::Builder::new().spawn(move || {
+            let _ = child.wait();
+        });
     }
     res
 }
@@ -203,21 +204,6 @@ fn wait_for_id(
             }
         }
     }
-}
-
-/// Diệt cả cây tiến trình (shim `.cmd`/wrapper có thể giữ con giữ stdout).
-fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    {
-        let pid = child.id().to_string();
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", pid.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 pub type Fetch = Arc<dyn Fn() -> Result<String> + Send + Sync>;

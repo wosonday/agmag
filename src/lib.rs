@@ -22,6 +22,7 @@ pub mod opencode_models;
 pub mod opencode_quota;
 pub mod parse;
 pub mod policy;
+pub mod proc;
 pub mod project;
 pub mod project_render;
 pub mod report;

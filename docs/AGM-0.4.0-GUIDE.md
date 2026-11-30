@@ -292,7 +292,7 @@ Khi bị từ chối, tệp **không đổi một byte**. Lần thử vẫn đư
 | `agm_inbox` | `all` (bool) | `{"items": [...]}` | Mặc định chỉ lấy mục đang mở. |
 | `agm_ps` | `all` (bool) | `{"terminals": [...]}` | Mặc định chỉ lấy terminal đang sống. |
 | `agm_quota` | `task` | `{"quota": [...], "task": {"id", "tokens"} \| null}` | Đọc DB do `agm daemon` giữ mới; không quét log, không refresh. `providers.toml` hỏng thì báo lỗi. |
-| `agm_spawn` | **`template`**, **`task`**, `role` (mặc định `worker`), `name`, `cwd`, `text` | `{"address": "t…"}` | Giống `agm spawn`: kiểm `max_workers` và ngân sách `task:<ID>`. `role` được chuẩn hóa. |
+| `agm_spawn` | **`template`**, **`task`**, `role` (mặc định `worker`), `name`, `cwd`, `text` | `{"address": "t…"}` | Giống `agm spawn`: kiểm `max_workers`, ngân sách `task:<ID>` và (từ 0.6.1) sức khỏe máy — RAM/đĩa quá ngưỡng trả `isError: true` (`machine busy: …`), không có cờ bypass cho agent. `role` được chuẩn hóa. |
 | `agm_branch_get` | **`branches_file`** (tuyệt đối, tên tệp `BRANCHES.md`), **`entry`** | `{"entry", "found", "fields"}` | Tệp chưa có thì trả `found: false`. |
 | `agm_branch_update` | **`branches_file`** (tuyệt đối), **`entry`**, **`fields`** (object chuỗi→chuỗi), `worktree` | Toàn bộ trường của mục sau khi ghi, cùng `created` | Quy tắc như `agm branch set`; thợ bị từ chối. |
 
@@ -368,6 +368,8 @@ Lưu ý: tin gửi qua MCP mà **không có** `HC_TERMINAL_ID` sẽ mang ngườ
 | `agm reply` trên mục MCP không rõ terminal báo lỗi rõ ràng. | Dùng `agm done <#>` cho những mục đó. |
 | Git của bước kiểm `ready` chạy **trước** khi lấy khóa. | Git chậm không còn làm khóa bị thu hồi giữa chừng. |
 | Đổi tên tệp thử lại khi gặp Windows mã 5/32/33. | Ít lỗi chập chờn hơn khi Defender quét `BRANCHES.md`. |
+| Từ 0.6.1, spawn kiểm sức khỏe máy: `[policy].spawn_max_ram_pct` (95%), `spawn_warn_cpu_pct` (95%, chỉ cảnh báo), `spawn_cpu_samples` (5), `spawn_cpu_interval_ms` (1000), `spawn_min_free_disk_gb` (mặc định tắt). | RAM/đĩa quá ngưỡng → từ chối, ghi `spawn_busy`; CPU cao chỉ ghi `spawn_cpu_warn`. Xem bằng `agm sys --check [--samples N]` (mã thoát **0** / **7** khi busy). Chỉ người dùng TTY có `agm spawn --ignore-health`; agent, workflow và xoay vòng không bypass được. Lượt workflow gặp Busy thì đứng yên, ghi `resource_wait` một lần rồi thử lại. |
+| Gate workflow hết hạn giờ dừng cả cây tiến trình bằng `sysinfo` (thay `taskkill /T /F`), từ chối nếu trong cây có Claude Code/Codex. | Không còn tiến trình `cargo`/`rustc` cháu giữ khóa `target/`; agm không bao giờ dừng phiên Claude/Codex. |
 
 ---
 
@@ -385,6 +387,7 @@ Lưu ý: tin gửi qua MCP mà **không có** `HC_TERMINAL_ID` sẽ mang ngườ
 | `agm_send` trả `isError` "gửi tới … thất bại" | Terminal đích không tồn tại hoặc không nhận input | `agm_ps` xem địa chỉ hoặc tên đúng; tin vẫn được lưu với trạng thái `failed`. |
 | `agm_quota` trả số liệu cũ | `agm daemon` không chạy | Chạy lại daemon (§3), hoặc gõ `agm quota --refresh` ở CLI. |
 | Thấy thư mục `.agents/.runtime/locks/branches.stale-*` | Còn sót lại sau một lần thu hồi khóa | Vô hại; xóa tay được khi không có ai đang ghi. |
+| Spawn báo `machine busy: …` | RAM hoặc đĩa vượt ngưỡng `[policy].spawn_max_ram_pct` / `spawn_min_free_disk_gb` | `agm sys --check` xem lý do rồi đợi tải giảm; chỉ người dùng TTY mới thêm `--ignore-health`. |
 
 ---
 

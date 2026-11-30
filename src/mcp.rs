@@ -288,8 +288,21 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                     .collect(),
             };
             let cfg = crate::config::Config::load(&ctx.cfg_path)?;
-            let address = crate::actions::spawn(ctx.store, ctx.hc, &cfg, &req, (ctx.clock)())?;
-            Ok(json!({"address": address}))
+            let caller = crate::actions::Caller::Agent(Some(mcp_actor(ctx).into()));
+            let result = crate::actions::spawn_as(
+                ctx.store,
+                ctx.hc,
+                &cfg,
+                &req,
+                &caller,
+                false,
+                (ctx.clock)(),
+            )?;
+            if result.warnings.is_empty() {
+                Ok(json!({"address": result.address}))
+            } else {
+                Ok(json!({"address": result.address, "warnings": result.warnings}))
+            }
         }
         "agm_branch_update" => {
             let file = abs_branches_file(req_str(args, "branches_file")?)?;

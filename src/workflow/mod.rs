@@ -1,6 +1,8 @@
+pub mod engine;
 pub mod gate;
 pub mod meta;
 
+pub use engine::*;
 pub use meta::*;
 
 /// Caller used by the workflow engine when it stops a terminal.

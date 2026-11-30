@@ -61,7 +61,65 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.7.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.8.0");
+}
+
+#[test]
+fn release_version_is_consistent_across_version_files() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let version = "0.8.0";
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        manifest.contains(&format!("version = \"{version}\"")),
+        "Cargo.toml package version must be {version}"
+    );
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let agmag = lock
+        .split("[[package]]")
+        .find(|entry| entry.contains("name = \"agmag\""))
+        .expect("agmag entry in Cargo.lock");
+    assert!(
+        agmag.contains(&format!("version = \"{version}\"")),
+        "Cargo.lock agmag entry must be {version}"
+    );
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    assert!(
+        changelog.contains(&format!("## [{version}]")),
+        "CHANGELOG.md must have a [{version}] section"
+    );
+}
+
+#[test]
+fn release_docs_cover_phase4_features() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+    for name in ["README.md", "README_vi.md"] {
+        let doc = read(name);
+        for token in [
+            "gate_shell",
+            "regate_after_docs",
+            "update_branches",
+            "auto_resume",
+            "builtin",
+            "--gate-shell",
+            "--branch-entry",
+            "prompts",
+            "FTS5",
+            "builtin-0.8.0",
+        ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+    let guide = read("docs/AGM-0.4.0-GUIDE.md");
+    assert!(guide.contains("## 11. agm 0.8.0 (Phase 4)"));
+    assert!(guide.contains("#11-agm-080-phase-4"));
+    for n in 1..=9 {
+        let heading = format!("### 11.{n}.");
+        assert!(guide.contains(&heading), "guide must have {heading}");
+    }
+    let spec = read("AGM-UPGRADE-SPEC.md");
+    assert!(spec.contains("agm 0.8.0"));
+    assert!(spec.contains("2026-11-30-agm-phase4-design.md"));
 }
 
 #[test]

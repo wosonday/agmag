@@ -257,10 +257,12 @@ claude mcp add -s user agm -- agm mcp
 | `agm_branch_get` | Read an entry of `BRANCHES.md` (`branches_file` must be an absolute path) |
 | `agm_branch_update` | Update an entry of an existing `BRANCHES.md` (absolute `branches_file`; same rules as `agm branch set`) |
 | `agm_approval_check` | Check whether an action may be auto-approved for a lane/task (read-only; same rule and JSON as `agm approval check`) |
-| `agm_workflow_submit` | Submit a workflow run (`task_id`, absolute `repo_cwd`; optional `task_file`, `gate_cmd`, `tier`, `manager`); terminals with role `worker` are refused |
+| `agm_workflow_submit` | Submit a workflow run (`task_id`, absolute `repo_cwd`; optional `task_file`, `gate_cmd`, `tier`, `manager`, `branch_entry`); terminals with role `worker` are refused |
 | `agm_workflow_status` | List active runs, or one run by `task_id`; returns `{"runs":[…]}` |
 
-Besides tools, `agm mcp` advertises the `resources` capability: `resources/list` returns `skill://index.json` plus one short entry per configured skill, and `resources/read` serves `skill://<name>/SKILL.md`, `skill://<name>/references/<file>` and the index. `resources/templates/list` is static. Skills come from `[skills] paths` in `providers.toml`; path traversal (`..`, `\`, `:` in a segment, encoded or odd characters) is rejected. No tool call is needed to discover or read skills.
+Besides tools, `agm mcp` advertises the `resources` capability: `resources/list` returns `skill://index.json` plus one short entry per configured skill, and `resources/read` serves `skill://<name>/SKILL.md`, `skill://<name>/references/<file>` and the index. `resources/templates/list` is static. Skills come from `[skills] paths` in `providers.toml` and, when `[skills].builtin` is on, the built-in `agm-worker-protocol`, `agm-reviewer-protocol` and `agm-branch-ready-protocol`; path traversal (`..`, `\`, `:` in a segment, encoded or odd characters) is rejected, and `%XX` in a URI segment is decoded and re-validated. No tool call is needed to discover or read skills.
+
+It also advertises `prompts`: `prompts/list` returns one prompt per catalog skill (built-ins included) with an optional `request` argument, and `prompts/get` returns the skill's `SKILL.md` text wrapped for that request. Prompts are read-only and open to every role, like `resources/*`.
 
 The tool set can be restricted with `agm mcp --role R`. The flag and the role stored in `agm.db` for the calling terminal are combined and the most restrictive one wins: `--role` can restrict but never widen a DB restriction. Roles `worker`, `explore`, `auditor` and `audit` only see `agm_send`, `agm_quota`, `agm_branch_get` and all `resources/*` — `agm_spawn`, `agm_branch_update` and `agm_workflow_submit` are hidden and refused before any side effect, with a `mcp_denied` action logged. Ordinary workers can therefore mount `agm mcp --role worker` safely; manager/review profiles (BOT-CEO, Copilot, reviewers) may mount `agm mcp` for the full tool set.
 
@@ -277,7 +279,7 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 | `agm quota [--refresh]` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`) |
 | `agm ls [--days N]` | Sessions: source, model, tokens, % context, warnings |
 | `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
-| `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits) |
+| `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits). `--grep` patterns of 3+ characters use the FTS5 trigram index and match case-insensitively across Unicode; shorter patterns use `LIKE` as before |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Scan Codex/Claude/agy/OpenCode logs now (view commands scan automatically) |
 | `agm daemon [--interval 10] [--replay <file>]` | Background: hc events, log scanning, terminal↔session matching, budgets, rotation (`--replay`: load events from a file, for debugging) |
 | `agm sys` | Live machine load: CPU % with a grid of **every logical core** (`#0 ██████▏░ 76%`, busiest core and idle count on the CPU line), RAM (and swap), every disk (used/free, read/write per second) and each agent's **process tree** (`claude-code`, `codex`, `opencode`, `agy`; desktop apps as `claude-app`, `codex-app`, `agy-app`): process count, RAM, % of machine CPU, plus a **Σ SUM** row. Colored report in three sections (MACHINE · DISKS · AGENTS) opening with a load verdict: green `● OK` (room for more workers), yellow `● BUSY` (CPU or RAM ≥ 60%), red `● HIGH LOAD` (≥ 85%, hold off spawning) and `⚠ <disk> nearly full` at 90%. Each agent keeps its TERMINALS color and gets a RAM-share bar. Takes about 1–1.5 s (CPU % needs two readings, plus a scan of the process table); nothing is stored. `--json` for agents, `NO_COLOR=1` for plain text. `--check` prints `ok` / `ok (warn: …)` / `busy: …`: exit code **0** (warnings included) or **7** when busy; `--samples N` overrides the CPU sample count for one check (CPU is advisory) |
@@ -287,10 +289,10 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
-| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun` |
+| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true` |
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
-| `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; shadowed skills and warnings are reported |
-| `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); unknown names fail |
+| `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; built-in skills show `(built-in)`, and shadowed skills and warnings are reported |
+| `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); built-ins are materialized under `AGM_HOME/skills/builtin-0.8.0`; unknown names fail |
 | `agm mcp [--role R]` | MCP server over stdio: 10 tools for unrestricted callers, or 3 tools (`agm_send`, `agm_quota`, `agm_branch_get`) plus `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
 | `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Kill / interrupt — Codex, Claude, unknown apps: **you only**, always requires typing `y` (`--yes` doesn't apply) |
 | `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Enable/disable rotation management for a hand-opened Claude Code or Codex session |
@@ -341,7 +343,7 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # har
 
 - **Soft** limit exceeded → an inbox item (and a message to the manager terminal if `manager` is configured).
 - **Hard** limit exceeded → inbox + action (`notify` by default); `agm spawn` for that task is refused.
-- `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). Map a template with `[templates."worker-mid"].provider = "codex"`; stale or missing quota data does not block. Inbox text says spawns are blocked. No Codex/Claude session is killed.
+- `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). A managed Claude/Codex rotation also waits (`rotation_wait`) instead of requesting a hand-off, because the successor session could not start. Map a template with `[templates."worker-mid"].provider = "codex"`; stale or missing quota data does not block. Inbox text says spawns are blocked. No Codex/Claude session is killed.
 - Each level fires **once**; dismissing the inbox item doesn't re-trigger it. Codex/Claude are never stopped automatically — only a suggestion in the inbox.
 
 **OpenCode worker rotation** (worker = spawned with `agm spawn` using `--role worker`):
@@ -414,15 +416,20 @@ max_review_rounds = 3              # CHƯA ĐẠT verdicts before needs_attentio
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # one gate run (>= 1)
 worktree_root = ""                 # "" = <parent of repo>/<repo dir name>.wt
+gate_shell = ""                    # "" = platform shell; cmd, pwsh, powershell, sh or bash
+regate_after_docs = true           # re-run the gate when the docs stage moves HEAD
+update_branches = false            # update the BRANCHES.md entry when a run is ready
+auto_resume = "off"                # "off" or "answered": resume a paused run after a reply
 
 [skills]
 paths = []                         # skill roots; each direct child dir with SKILL.md becomes a skill
+builtin = true                     # include the built-in agm-* protocol skills
 
 [templates."worker-mid"]
 provider = "codex"                 # quota provider name (as in `agm quota`); enables provider `block` budgets
 ```
 
-Skills from `[skills] paths` are served over MCP as `skill://` resources and can also be listed with `agm skills ls|resolve`. Relative or missing paths are skipped with a warning; a skill name is taken from front matter `name` or the directory name. `[templates."<name>"] provider` is only an explicit mapping — nothing is inferred from a template's `command:`.
+Skills from `[skills] paths` are served over MCP as `skill://` resources and can also be listed with `agm skills ls|resolve`. Relative or missing paths are skipped with a warning; a skill name is taken from front matter `name` or the directory name. `[skills].builtin` (default on) adds `agm-worker-protocol`, `agm-reviewer-protocol` and `agm-branch-ready-protocol`; a disk skill with the same name is shadowed with a warning, and `agm skills resolve` materializes the built-ins under `AGM_HOME/skills/builtin-0.8.0`. `[templates."<name>"] provider` is only an explicit mapping — nothing is inferred from a template's `command:`.
 
 MCP and agent CLI submissions require the full gate command to match `default_gate` or a
 `gate_allow` entry after whitespace normalization. The workflow runs the configured spelling.

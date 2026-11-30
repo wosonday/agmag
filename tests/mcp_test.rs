@@ -477,7 +477,7 @@ fn initialize_reports_release_version() {
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         )
         .unwrap();
-        assert_eq!(r["result"]["serverInfo"]["version"], "0.7.0");
+        assert_eq!(r["result"]["serverInfo"]["version"], "0.8.0");
     });
 }
 

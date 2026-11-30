@@ -1,3 +1,5 @@
+mod common;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -23,6 +25,7 @@ struct WfHc {
     runs: RefCell<Vec<RunSpec>>,
     terminals: RefCell<Vec<Value>>,
     apps: HashMap<String, String>,
+    on_ls: Option<Box<dyn Fn() -> Result<()>>>,
     fail_ls: bool,
     fail_run: bool,
     fail_send: bool,
@@ -55,6 +58,9 @@ impl Hc for WfHc {
     fn ls(&self, _all: bool) -> Result<Vec<Value>> {
         if self.fail_ls {
             bail!("ls failed");
+        }
+        if let Some(on_ls) = &self.on_ls {
+            on_ls()?;
         }
         Ok(self
             .terminals
@@ -2015,5 +2021,125 @@ fn workflow_waits_once_per_run_and_retries_after_health_recovers() -> Result<()>
         assert_eq!(store.task_run("abc")?.unwrap().state, "working");
         assert_eq!(hc.runs.borrow().len(), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn queued_run_waits_while_provider_blocked() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = common::provider_block_config();
+    let git = WfGit::default();
+    let hc = WfHc {
+        fail_ls: true,
+        ..Default::default()
+    };
+    let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    row.tier = "mid".into();
+    assert!(store.cas_task_run(&row, "queued")?);
+    common::seed_provider_block(&store, 10)?;
+
+    for now in [10, 11] {
+        engine().tick(&store, &cfg, &hc, &git, now)?;
+        let row = store.task_run("abc")?.unwrap();
+        assert_eq!(row.state, "spawning");
+        assert!(row.last_error.unwrap().contains(common::PROVIDER_SCOPE));
+        assert!(hc.runs.borrow().is_empty());
+        assert_eq!(
+            action_kinds(&store)
+                .iter()
+                .filter(|kind| *kind == "workflow_wait")
+                .count(),
+            1
+        );
+        assert!(store.inbox(true)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn run_spawns_after_block_lifts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = common::provider_block_config();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    task_file(root.path(), "tier: mid\n");
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    common::seed_provider_block(&store, 10)?;
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "spawning");
+    assert!(hc.runs.borrow().is_empty());
+
+    common::insert_provider_quota(&store, 11, 10.0)?;
+    hc.health.borrow_mut().busy.push("disk full".into());
+    engine.tick(&store, &cfg, &hc, &git, 11)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "spawning");
+    assert!(hc.runs.borrow().is_empty());
+    assert!(
+        action_kinds(&store)
+            .iter()
+            .any(|kind| kind == "resource_wait")
+    );
+
+    hc.health.borrow_mut().busy.clear();
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(hc.runs.borrow().len(), 1);
+    assert_eq!(row.state, "working");
+    assert_eq!(row.last_error, None);
+    Ok(())
+}
+
+#[test]
+fn reviewer_spawn_also_waits() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let cfg = common::provider_block_config();
+    f.cfg
+        .templates
+        .insert("reviewer".into(), cfg.templates["worker-mid"].clone());
+    common::seed_provider_block(&f.store, f.now)?;
+
+    f.pass_gate()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "spawning");
+    assert_eq!(row.spawn_role.as_deref(), Some("reviewer"));
+    assert!(row.last_error.unwrap().contains(common::PROVIDER_SCOPE));
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    assert!(
+        action_kinds(&f.store)
+            .iter()
+            .any(|kind| kind == "workflow_wait")
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_block_detected_by_spawn_precheck_also_waits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Rc::new(Store::open_in_memory()?);
+    let cfg = common::provider_block_config();
+    let git = WfGit::default();
+    let quota_store = Rc::clone(&store);
+    let hc = WfHc {
+        on_ls: Some(Box::new(move || {
+            common::seed_provider_block(&quota_store, 10)
+        })),
+        ..Default::default()
+    };
+    task_file(root.path(), "tier: mid\n");
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "spawning");
+    assert!(row.last_error.unwrap().contains(common::PROVIDER_SCOPE));
+    assert!(hc.runs.borrow().is_empty());
+    assert!(
+        action_kinds(&store)
+            .iter()
+            .any(|kind| kind == "workflow_wait")
+    );
     Ok(())
 }

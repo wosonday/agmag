@@ -759,7 +759,7 @@ pub fn spawn_precheck(
     }
     if let Some(reason) = crate::policy::spawn_blocked_by_provider(store, cfg, &req.template, now)?
     {
-        bail!("{reason}");
+        return Err(ProviderBlocked(reason).into());
     }
     let name = match &req.name {
         Some(n) => n.clone(),
@@ -895,6 +895,10 @@ pub fn spawn_as(
 #[derive(Debug, thiserror::Error)]
 #[error("machine busy: {0}")]
 pub struct MachineBusy(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ProviderBlocked(pub(crate) String);
 
 pub(crate) struct SpawnHealth {
     actor: String,

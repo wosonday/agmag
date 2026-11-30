@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use agmag::skills::{self, FrontMatter};
+use agmag::skills::{self, Catalog, FrontMatter, ResourceError, SkillUri};
+use serde_json::{Value, json};
 
 fn fm(text: &str) -> FrontMatter {
     skills::parse_front_matter(&format!("---\n{text}\n---\n"))
@@ -246,4 +247,238 @@ fn short_description_collapses_and_truncates() {
     assert!(short.ends_with('…'), "{short}");
     assert!(short.chars().count() <= 161, "{}", short.chars().count());
     assert_eq!(short.chars().count(), 161);
+}
+
+#[test]
+fn parse_uri_accepts_valid_forms() {
+    assert_eq!(
+        skills::parse_uri("skill://index.json").unwrap(),
+        SkillUri::Index
+    );
+    for (uri, rel) in [
+        ("skill://tdd/SKILL.md", &["SKILL.md"][..]),
+        (
+            "skill://tdd/references/a/b.md",
+            &["references", "a", "b.md"][..],
+        ),
+    ] {
+        assert_eq!(
+            skills::parse_uri(uri).unwrap(),
+            SkillUri::File {
+                name: "tdd".to_string(),
+                rel: rel.iter().map(|part| part.to_string()).collect(),
+            },
+        );
+    }
+}
+
+#[test]
+fn parse_uri_rejects_traversal_and_odd_chars() {
+    for uri in [
+        "file:///etc/passwd",
+        "skill://",
+        "skill://tdd",
+        "skill://tdd/",
+        "skill://tdd/notes.md",
+        "skill://tdd/references",
+        "skill://tdd/references/",
+        "skill://../SKILL.md",
+        "skill://bad name/SKILL.md",
+        "skill://tdd/../x/SKILL.md",
+        "skill://tdd/references/../../secret.txt",
+        "skill://tdd/references/./a.md",
+        "skill://tdd/references/..%2F..%2Fsecret",
+        r"skill://tdd/references/a\..\..\secret",
+        "skill://tdd/references/C:/Windows/win.ini",
+        "skill://tdd/references//a.md",
+        "skill://tdd/SKILL.md?x=1",
+        "skill://tdd/SKILL.md#frag",
+        "skill://tdd/references/a\u{0}b",
+    ] {
+        let result = skills::parse_uri(uri);
+        assert!(
+            matches!(result, Err(ResourceError::Invalid(_))),
+            "{uri:?}: {result:?}"
+        );
+    }
+}
+
+fn skill_with_references(root: &Path) -> (Catalog, PathBuf) {
+    let dir = write_skill(root, "skill-directory", "name: tdd", "Body\r\n");
+    let references = dir.join("references");
+    std::fs::create_dir(&references).unwrap();
+    (skills::scan(&[root.display().to_string()]), references)
+}
+
+#[test]
+fn read_skill_md_and_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, references) = skill_with_references(root.path());
+    std::fs::create_dir(references.join("nested")).unwrap();
+    std::fs::write(references.join("nested/guide.md"), "# Guide\n").unwrap();
+    std::fs::write(references.join("notes.txt"), "Notes\r\n").unwrap();
+    std::fs::write(references.join("data.json"), "{\"example\": true}").unwrap();
+    for (uri, mime, text) in [
+        (
+            "skill://tdd/SKILL.md",
+            "text/markdown",
+            "---\nname: tdd\n---\n\nBody\r\n",
+        ),
+        (
+            "skill://tdd/references/nested/guide.md",
+            "text/markdown",
+            "# Guide\n",
+        ),
+        (
+            "skill://tdd/references/notes.txt",
+            "text/plain",
+            "Notes\r\n",
+        ),
+        (
+            "skill://tdd/references/data.json",
+            "application/json",
+            "{\"example\": true}",
+        ),
+    ] {
+        let content = skills::read_resource(&cat, uri).unwrap();
+        assert_eq!(
+            (
+                content.uri.as_str(),
+                content.mime_type.as_str(),
+                content.text.as_str()
+            ),
+            (uri, mime, text)
+        );
+    }
+}
+
+#[test]
+fn read_unknown_skill_or_missing_file_is_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, _) = skill_with_references(root.path());
+    for uri in [
+        "skill://unknown/SKILL.md",
+        "skill://Tdd/SKILL.md",
+        "skill://skill-directory/SKILL.md",
+        "skill://tdd/references/missing.md",
+    ] {
+        let result = skills::read_resource(&cat, uri);
+        assert!(
+            matches!(result, Err(ResourceError::NotFound(_))),
+            "{uri}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn read_index_json_lists_all_skills() {
+    let root = tempfile::tempdir().unwrap();
+    let b = write_skill(
+        root.path(),
+        "beta-dir",
+        "name: beta\ndescription: B   skill",
+        "body",
+    );
+    let a = write_skill(root.path(), "alpha", "description: A", "body");
+    let cat = skills::scan(&[root.path().display().to_string()]);
+    let content = skills::read_resource(&cat, "skill://index.json").unwrap();
+    assert_eq!(content.uri, "skill://index.json");
+    assert_eq!(content.mime_type, "application/json");
+    let index: Value = serde_json::from_str(&content.text).unwrap();
+    assert_eq!(
+        index,
+        json!({"skills": [
+            {"name": "alpha", "description": "A", "uri": "skill://alpha/SKILL.md", "dir": a},
+            {"name": "beta", "description": "B skill", "uri": "skill://beta/SKILL.md", "dir": b},
+        ]}),
+    );
+}
+
+#[test]
+fn list_resources_returns_metadata_only() {
+    let root = tempfile::tempdir().unwrap();
+    let description = format!("a  {}", "b".repeat(200));
+    write_skill(
+        root.path(),
+        "tdd",
+        &format!("description: {description}"),
+        "body",
+    );
+    let cat = skills::scan(&[root.path().display().to_string()]);
+    assert_eq!(
+        skills::list_resources(&cat),
+        vec![
+            json!({
+                "uri": "skill://index.json",
+                "name": "skill-index",
+                "description": "Catalog of all skills (JSON)",
+                "mimeType": "application/json",
+            }),
+            json!({
+                "uri": "skill://tdd/SKILL.md",
+                "name": "tdd",
+                "description": format!("a {}…", "b".repeat(158)),
+                "mimeType": "text/markdown",
+            }),
+        ],
+    );
+}
+
+#[test]
+fn read_rejects_large_and_binary_files() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, references) = skill_with_references(root.path());
+    std::fs::write(references.join("big.md"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    std::fs::write(references.join("binary.md"), [0xff, 0xfe]).unwrap();
+    for uri in [
+        "skill://tdd/references/big.md",
+        "skill://tdd/references/binary.md",
+    ] {
+        let result = skills::read_resource(&cat, uri);
+        assert!(
+            matches!(result, Err(ResourceError::Invalid(_))),
+            "{uri}: {result:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_rejects_symlink_escape() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, references) = skill_with_references(root.path());
+    let outside = root.path().join("outside.md");
+    std::fs::write(&outside, "outside").unwrap();
+    std::os::unix::fs::symlink(outside, references.join("link.md")).unwrap();
+    let result = skills::read_resource(&cat, "skill://tdd/references/link.md");
+    assert!(matches!(result, Err(ResourceError::Invalid(message)) if message.contains("escapes")));
+}
+
+#[test]
+fn read_reference_dir_is_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    let (cat, references) = skill_with_references(root.path());
+    std::fs::create_dir(references.join("sub")).unwrap();
+    let result = skills::read_resource(&cat, "skill://tdd/references/sub");
+    assert!(
+        matches!(result, Err(ResourceError::Invalid(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn resolve_csv() {
+    let root = tempfile::tempdir().unwrap();
+    let a = write_skill(root.path(), "a-skill", "name: a-skill", "body").join("SKILL.md");
+    let b = write_skill(root.path(), "other-dir", "name: b-skill", "body").join("SKILL.md");
+    let cat = skills::scan(&[root.path().display().to_string()]);
+    assert!(a.is_absolute() && b.is_absolute());
+    assert_eq!(
+        skills::resolve(&cat, " b-skill, a-skill,,b-skill ").unwrap(),
+        vec![("b-skill".to_string(), b), ("a-skill".to_string(), a)],
+    );
+    let error = skills::resolve(&cat, "a-skill, nope, nada")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nope") && error.contains("nada"), "{error}");
 }

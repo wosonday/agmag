@@ -1,11 +1,15 @@
-//! Skill catalog: front matter parsing and one-level directory scanning.
+//! Skill catalog, URI validation, and resource reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-/// A `SKILL.md` larger than this is skipped so a catalog scan stays cheap.
+use serde_json::{Value, json};
+
+/// Maximum size of a skill file during scanning or a resource read.
 const MAX_SKILL_BYTES: u64 = 1024 * 1024;
+const INDEX_URI: &str = "skill://index.json";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skill {
@@ -26,6 +30,29 @@ pub struct Catalog {
 pub struct FrontMatter {
     pub name: Option<String>,
     pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillUri {
+    Index,
+    File { name: String, rel: Vec<String> },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResourceError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+#[derive(Debug)]
+pub struct ResourceContent {
+    pub uri: String,
+    pub mime_type: String,
+    pub text: String,
 }
 
 /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` — every accepted byte is ASCII, so byte length is char length.
@@ -229,4 +256,161 @@ pub fn scan(paths: &[String]) -> Catalog {
     }
     cat.skills.sort_by(|a, b| a.name.cmp(&b.name));
     cat
+}
+
+/// Validates URI syntax without consulting the catalog or filesystem.
+pub fn parse_uri(uri: &str) -> Result<SkillUri, ResourceError> {
+    if uri == INDEX_URI {
+        return Ok(SkillUri::Index);
+    }
+    let invalid = || ResourceError::Invalid(format!("invalid skill URI: {uri:?}"));
+    let (name, path) = uri
+        .strip_prefix("skill://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(invalid)?;
+    if !valid_skill_name(name) || path.contains(['%', '\\', ':', '?', '#', '\0']) {
+        return Err(invalid());
+    }
+    let rel: Vec<_> = path.split('/').collect();
+    if !matches!(rel.as_slice(), ["SKILL.md"] | ["references", _, ..])
+        || rel
+            .iter()
+            .any(|segment| matches!(*segment, "" | "." | ".."))
+    {
+        return Err(invalid());
+    }
+    Ok(SkillUri::File {
+        name: name.to_owned(),
+        rel: rel.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// Returns catalog metadata or reads a UTF-8 file contained in the selected skill.
+pub fn read_resource(cat: &Catalog, uri: &str) -> Result<ResourceContent, ResourceError> {
+    let SkillUri::File { name, rel } = parse_uri(uri)? else {
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "application/json".into(),
+            text: index_json(cat).to_string(),
+        });
+    };
+    let skill = cat
+        .skills
+        .iter()
+        .find(|skill| skill.name == name)
+        .ok_or_else(|| ResourceError::NotFound(format!("unknown skill: {name}")))?;
+    let resource_io = |error: io::Error| {
+        let message = format!("{uri}: {error}");
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                ResourceError::NotFound(message)
+            }
+            _ => ResourceError::Io(message),
+        }
+    };
+    let dir = skill.dir.canonicalize().map_err(resource_io)?;
+    let mut target = dir.clone();
+    for segment in &rel {
+        target = target.join(segment).canonicalize().map_err(resource_io)?;
+        if !target.starts_with(&dir) {
+            return Err(ResourceError::Invalid(
+                "path escapes the skill directory".into(),
+            ));
+        }
+    }
+
+    let metadata = target.metadata().map_err(resource_io)?;
+    if !metadata.is_file() {
+        return Err(ResourceError::Invalid(format!(
+            "{uri}: expected a regular file"
+        )));
+    }
+    let too_large = || ResourceError::Invalid(format!("{uri}: file exceeds 1 MiB"));
+    if metadata.len() > MAX_SKILL_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&target)
+        .map_err(resource_io)?
+        .take(MAX_SKILL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(resource_io)?;
+    if bytes.len() as u64 > MAX_SKILL_BYTES {
+        return Err(too_large());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ResourceError::Invalid(format!("{uri}: file is not UTF-8")))?;
+    let mime_type = match rel
+        .last()
+        .and_then(|segment| Path::new(segment).extension())
+        .and_then(|extension| extension.to_str())
+    {
+        Some("md") => "text/markdown",
+        Some("json") => "application/json",
+        _ => "text/plain",
+    };
+    Ok(ResourceContent {
+        uri: uri.to_owned(),
+        mime_type: mime_type.into(),
+        text,
+    })
+}
+
+fn skill_uri(skill: &Skill) -> String {
+    format!("skill://{}/SKILL.md", skill.name)
+}
+
+/// Lists the index followed by each skill's metadata.
+pub fn list_resources(cat: &Catalog) -> Vec<Value> {
+    let mut resources = vec![json!({
+        "uri": INDEX_URI,
+        "name": "skill-index",
+        "description": "Catalog of all skills (JSON)",
+        "mimeType": "application/json",
+    })];
+    resources.extend(cat.skills.iter().map(|skill| {
+        json!({
+            "uri": skill_uri(skill),
+            "name": skill.name,
+            "description": short_description(&skill.description),
+            "mimeType": "text/markdown",
+        })
+    }));
+    resources
+}
+
+/// Builds the full catalog index, including each skill's source directory.
+pub fn index_json(cat: &Catalog) -> Value {
+    let skills: Vec<_> = cat
+        .skills
+        .iter()
+        .map(|skill| {
+            json!({
+                "uri": skill_uri(skill),
+                "name": skill.name,
+                "description": skill.description.split_whitespace().collect::<Vec<_>>().join(" "),
+                "dir": skill.dir.to_string_lossy(),
+            })
+        })
+        .collect();
+    json!({ "skills": skills })
+}
+
+/// Resolves comma-separated names in input order, reporting all unknown names together.
+pub fn resolve(cat: &Catalog, csv: &str) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    let mut unknown = Vec::new();
+    for name in csv.split(',').map(str::trim) {
+        if name.is_empty() || !seen.insert(name) {
+            continue;
+        }
+        if let Some(skill) = cat.skills.iter().find(|skill| skill.name == name) {
+            resolved.push((skill.name.clone(), skill.skill_md.clone()));
+        } else {
+            unknown.push(name);
+        }
+    }
+    anyhow::ensure!(unknown.is_empty(), "unknown skills: {}", unknown.join(", "));
+    Ok(resolved)
 }

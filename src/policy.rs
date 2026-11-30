@@ -117,6 +117,40 @@ pub fn spawn_blocked_by_budget(store: &Store, task: &str) -> Result<Option<Strin
     Ok(None)
 }
 
+fn provider_budget_scope(scope: &str) -> Option<(&str, u32)> {
+    let (provider, window) = scope.strip_prefix("provider:")?.split_once(':')?;
+    Some((provider, window.parse().ok()?))
+}
+
+/// Return the reason to refuse a spawn when a mapped provider reaches a hard block limit.
+pub fn spawn_blocked_by_provider(
+    store: &Store,
+    cfg: &Config,
+    template: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    let Some(provider) = cfg
+        .templates
+        .get(template)
+        .and_then(|template| template.provider.as_deref())
+    else {
+        return Ok(None);
+    };
+    for b in store.budgets()?.into_iter().filter(|b| b.action == "block") {
+        if let Some((p, window)) = provider_budget_scope(&b.scope)
+            && p == provider
+            && let Some(v) = provider_percent(store, cfg, p, window, now_ms)?
+            && v >= b.hard
+        {
+            return Ok(Some(format!(
+                "provider budget {} exceeded the hard limit: {v:.0}% / {:.0}% (template {template} is blocked)",
+                b.scope, b.hard
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// % ngữ cảnh của phiên: cửa sổ ghi trong CSDL (log/hook) hoặc theo cấu hình model.
 pub fn session_context_pct(store: &Store, cfg: &Config, sid: i64) -> Result<Option<f64>> {
     type Row = (String, Option<i64>, Option<i64>, Option<String>);
@@ -206,10 +240,17 @@ fn budgets_tick(store: &Store, cfg: &Config, hc: &dyn Hc, now: i64) -> Result<()
         }
         store.set_setting(&key, level)?;
         if level == "hard" {
-            let text = format!(
+            let mut text = format!(
                 "Ngân sách {} đã vượt ngưỡng cứng ({:.0} {})",
                 b.scope, b.hard, b.unit
             );
+            if b.action == "block"
+                && let Some((provider, _)) = provider_budget_scope(&b.scope)
+            {
+                text.push_str(&format!(
+                    "; spawns of templates mapped to {provider} are blocked"
+                ));
+            }
             notify(store, cfg, hc, "hard", task, &text, now)?;
             if let (Some(task), "kill" | "interrupt") = (task, b.action.as_str()) {
                 let caller = Caller::Agent(Some(POLICY_ACTOR.into()));

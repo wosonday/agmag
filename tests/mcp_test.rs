@@ -7,7 +7,7 @@ use agmag::git::{Git, GitCli};
 use agmag::mcp::{McpCtx, handle_message, serve};
 use agmag::store::{ApprovalGrant, Store, TaskRun, TerminalRow};
 use anyhow::Result;
-use common::FakeHc;
+use common::{FakeHc, PROVIDER_SCOPE, seed_provider_block};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -1569,6 +1569,30 @@ fn serve_handles_crlf_lines() {
         assert_eq!(lines[1]["id"], 2);
         assert!(lines[0].get("error").is_none());
     });
+}
+
+#[test]
+fn mcp_spawn_refused_by_provider_block() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("providers.toml");
+    fs::write(
+        &cfg_path,
+        "[templates.worker-mid]\nprovider = \"opencode-go\"\n",
+    )?;
+    with_ctx_hc_role_at(cfg_path, None, None, |ctx, hc| -> Result<()> {
+        seed_provider_block(ctx.store, (ctx.clock)())?;
+        let r = call(
+            ctx,
+            "agm_spawn",
+            json!({"template":"worker-mid","task":"abc"}),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let reason = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(reason.contains(PROVIDER_SCOPE), "{reason}");
+        assert!(hc.calls.borrow().is_empty());
+        assert!(ctx.store.terminals(false)?.is_empty());
+        Ok(())
+    })
 }
 
 #[test]

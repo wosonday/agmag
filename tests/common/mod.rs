@@ -1,9 +1,48 @@
 #![allow(dead_code)]
 use std::cell::RefCell;
 
+use agmag::config::{Config, TemplateCfg};
 use agmag::hc::{Hc, RunSpec};
+use agmag::model::{QuotaSnapshot, QuotaWindow};
+use agmag::store::{BudgetRow, Store};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+
+pub const PROVIDER_SCOPE: &str = "provider:opencode-go:300";
+
+pub fn provider_block_config() -> Config {
+    let mut cfg = Config::builtin();
+    cfg.templates.insert(
+        "worker-mid".into(),
+        TemplateCfg {
+            provider: Some("opencode-go".into()),
+        },
+    );
+    cfg
+}
+
+pub fn insert_provider_quota(store: &Store, now: i64, used_percent: f64) -> Result<()> {
+    store.insert_quota(&QuotaSnapshot {
+        provider: "opencode-go".into(),
+        ts_ms: now,
+        windows: vec![QuotaWindow {
+            window_minutes: 300,
+            used_percent,
+            resets_at_s: now / 1000 + 86_400,
+        }],
+    })
+}
+
+pub fn seed_provider_block(store: &Store, now: i64) -> Result<()> {
+    store.set_budget(&BudgetRow {
+        scope: PROVIDER_SCOPE.into(),
+        unit: "percent".into(),
+        soft: 80.0,
+        hard: 95.0,
+        action: "block".into(),
+    })?;
+    insert_provider_quota(store, now, 97.0)
+}
 
 /// hc giả: ghi lại mọi lệnh, `send` thất bại nếu `fail_send`.
 #[derive(Default)]

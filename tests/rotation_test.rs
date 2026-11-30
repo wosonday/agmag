@@ -8,7 +8,7 @@ use agmag::model::{ContextSnapshot, Source};
 use agmag::rotation;
 use agmag::store::{Store, TerminalRow};
 use anyhow::Result;
-use common::FakeHc;
+use common::{FakeHc, PROVIDER_SCOPE, provider_block_config, seed_provider_block};
 
 #[derive(Default)]
 struct FakeGit {
@@ -267,6 +267,38 @@ fn rotation_at_max_workers_replaces_old_worker() -> Result<()> {
     rotation::tick(&store, &cfg, &hc, &git, MIN)?;
     assert_eq!(state(&store), "done", "{:?}", hc.calls.borrow());
     assert_eq!(store.terminal("t1")?.unwrap().state, "finished");
+    Ok(())
+}
+
+#[test]
+fn rotation_blocked_provider_fails_before_kill() -> Result<()> {
+    let store = setup("opencode", "idle")?;
+    let hc = FakeHc::default();
+    let cfg = provider_block_config();
+    let git = FakeGit {
+        touched: Some("abc".into()),
+        clean: true,
+        ..Default::default()
+    };
+    rotation::tick(&store, &cfg, &hc, &git, 0)?;
+    assert_eq!(state(&store), "requested");
+    go_idle(&store, 6);
+    seed_provider_block(&store, MIN)?;
+    rotation::tick(&store, &cfg, &hc, &git, MIN)?;
+
+    assert_eq!(state(&store), "failed");
+    let detail: String = store
+        .conn()
+        .query_row("SELECT detail FROM rotations", [], |r| r.get(0))?;
+    assert!(detail.contains(PROVIDER_SCOPE), "{detail}");
+    let calls = hc.calls.borrow();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("kill ") || c.starts_with("run ")),
+        "{calls:?}"
+    );
+    assert_eq!(store.terminal("t1")?.unwrap().state, "live");
     Ok(())
 }
 

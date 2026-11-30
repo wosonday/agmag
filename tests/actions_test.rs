@@ -4,7 +4,7 @@ use agmag::actions::{self, ApprovalDecision, Caller, SpawnReq};
 use agmag::config::Config;
 use agmag::store::{ApprovalGrant, Store, TerminalRow};
 use anyhow::Result;
-use common::FakeHc;
+use common::{FakeHc, PROVIDER_SCOPE, provider_block_config, seed_provider_block};
 
 fn approval_cfg(actions: &[&str]) -> Config {
     let mut cfg = Config::builtin();
@@ -431,6 +431,36 @@ fn spawn_refuses_over_max_workers() -> Result<()> {
         .to_string();
     assert!(err.contains("max_workers"), "{err}");
     assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn spawn_precheck_refuses_blocked_template() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let cfg = provider_block_config();
+    let now = 60_000;
+    seed_provider_block(&store, now)?;
+    let mut req = SpawnReq {
+        template: "worker-mid".into(),
+        task: "a".into(),
+        role: "worker".into(),
+        ..Default::default()
+    };
+
+    let err = actions::spawn(&store, &hc, &cfg, &req, now)
+        .expect_err("mapped template must be blocked")
+        .to_string();
+    assert!(
+        err.contains(PROVIDER_SCOPE) && err.contains("worker-mid"),
+        "{err}"
+    );
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.terminals(false)?.is_empty());
+
+    req.template = "worker-fast".into();
+    assert_eq!(actions::spawn(&store, &hc, &cfg, &req, now)?, "t99");
+    assert!(hc.calls.borrow()[0].starts_with("run "));
     Ok(())
 }
 

@@ -722,6 +722,7 @@ pub fn spawn_precheck(
     cfg: &Config,
     req: &SpawnReq,
     replacing: Option<&str>,
+    now: i64,
 ) -> Result<String> {
     if !valid_name(&req.task) {
         bail!(
@@ -754,6 +755,10 @@ pub fn spawn_precheck(
         }
     }
     if let Some(reason) = crate::policy::spawn_blocked_by_budget(store, &req.task)? {
+        bail!("{reason}");
+    }
+    if let Some(reason) = crate::policy::spawn_blocked_by_provider(store, cfg, &req.template, now)?
+    {
         bail!("{reason}");
     }
     let name = match &req.name {
@@ -950,7 +955,7 @@ pub(crate) fn spawn_checked(
     health: SpawnHealth,
     now: i64,
 ) -> Result<SpawnResult> {
-    let name = spawn_precheck(store, cfg, req, None)?;
+    let name = spawn_precheck(store, cfg, req, None, now)?;
     let role = normalize_role(&req.role)?;
     let listed = hc
         .templates()

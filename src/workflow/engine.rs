@@ -372,24 +372,7 @@ fn review_fail(
     if capped {
         return publish_attention(store, hc, run, limit_reason, now);
     }
-    // Keep the verdict durable if sending fails, and retain replies arriving during the send.
-    let seen = store.max_message_id()?;
-    if !send_worker_feedback(store, hc, run, verdict, now)? {
-        return Ok(());
-    }
-    let tx = rusqlite::Transaction::new_unchecked(
-        store.conn(),
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
-    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
-        return Ok(());
-    }
-    run.state = "working".into();
-    run.brief_extra = None;
-    run.msg_seen_id = seen;
-    save_stage(store, run, "queued", now)?;
-    tx.commit()?;
-    Ok(())
+    deliver_worker_feedback(store, hc, run, verdict, now)
 }
 
 fn finalize_ready(
@@ -447,6 +430,7 @@ fn apply_gate_outcome(
     run.attempt += 1;
     let mut attention = None;
     let mut escalation = None;
+    let mut feedback = None;
     let detail = if outcome.ok {
         run.tier_failures = 0;
         run.last_error = None;
@@ -483,16 +467,8 @@ fn apply_gate_outcome(
             } else {
                 attention = Some(("queued", "gate failed twice at strong"));
             }
-        } else if send_worker_feedback(
-            store,
-            hc,
-            run,
-            &gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error),
-            now,
-        )? {
-            run.state = "working".into();
-            run.msg_seen_id = store.max_message_id()?;
         } else {
+            feedback = Some(gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error));
             run.brief_extra = Some(error.clone());
             run.state = "queued".into();
         }
@@ -533,6 +509,8 @@ fn apply_gate_outcome(
         publish_attention(store, hc, run, reason, now)?;
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;
+    } else if let Some(feedback) = feedback {
+        deliver_worker_feedback(store, hc, run, &feedback, now)?;
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, now)?;
     } else if run.state == "ready" {
@@ -578,16 +556,18 @@ fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
         .then_some(address))
 }
 
-fn send_worker_feedback(
+fn deliver_worker_feedback(
     store: &Store,
     hc: &dyn Hc,
-    run: &TaskRun,
+    run: &mut TaskRun,
     feedback: &str,
     now: i64,
-) -> Result<bool> {
+) -> Result<()> {
     let Some(address) = live_worker(store, run)? else {
-        return Ok(false);
+        return Ok(());
     };
+    // Keep the queued fallback durable and retain replies that arrive during the send.
+    let seen = store.max_message_id()?;
     let message = actions::send(
         store,
         hc,
@@ -598,7 +578,22 @@ fn send_worker_feedback(
         feedback,
         now,
     )?;
-    Ok(message.status == "sent")
+    if message.status != "sent" {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
+        return Ok(());
+    }
+    run.state = "working".into();
+    run.brief_extra = None;
+    run.msg_seen_id = seen;
+    save_stage(store, run, "queued", now)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn begin_spawn(
@@ -790,6 +785,24 @@ fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> 
     if t.state != "live" || t.app.as_deref() != Some("opencode") {
         return Ok(());
     }
+    let skip_reason = match hc.get(address) {
+        Ok(status) => match status["status"]["app"].as_str() {
+            Some("opencode") => None,
+            Some(app) => Some(format!("hc get reported app {app}")),
+            None => Some("hc get did not report an app".into()),
+        },
+        Err(err) => Some(format!("hc get failed: {err:#}")),
+    };
+    if let Some(reason) = skip_reason {
+        return store.log_action(
+            WORKFLOW_ACTOR,
+            "retire_skipped",
+            address,
+            &reason,
+            false,
+            now,
+        );
+    }
     match actions::kill(
         store,
         hc,
@@ -973,7 +986,7 @@ pub fn submit(
         root.join(&req.task_id)
     };
     ensure!(worktree.is_absolute(), "worktree must be absolute");
-    let row = TaskRun {
+    let mut row = TaskRun {
         task_id: req.task_id.clone(),
         repo_cwd: req.repo_cwd.clone(),
         task_file: task_file.map(|p| p.to_string_lossy().into_owned()),
@@ -1016,6 +1029,7 @@ pub fn submit(
                 existing.state
             );
         }
+        row.spawn_seq = existing.spawn_seq;
         store.delete_task_run(&req.task_id)?;
         store.log_action(
             actor,
@@ -1058,7 +1072,14 @@ pub fn resume(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<Tas
     }
 }
 
-pub fn cancel(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<TaskRun> {
+pub fn cancel(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    task_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<TaskRun> {
     let mut row = get_run(store, task_id)?;
     ensure!(
         !FINAL_STATES.contains(&row.state.as_str()),
@@ -1071,6 +1092,17 @@ pub fn cancel(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<Tas
     row.updated_ms = now;
     if store.cas_task_run(&row, &expected)? {
         store.log_action(actor, "workflow_cancel", task_id, &expected, true, now)?;
+        if let Some(address) = &row.terminal {
+            retire(store, cfg, hc, address, now)?;
+        }
+        if let Some(address) = &row.stage_terminal
+            && row.terminal.as_ref() != Some(address)
+            && store
+                .terminal(address)?
+                .is_some_and(|t| t.role.as_deref() == Some("reviewer"))
+        {
+            retire(store, cfg, hc, address, now)?;
+        }
         Ok(row)
     } else {
         get_run(store, task_id)

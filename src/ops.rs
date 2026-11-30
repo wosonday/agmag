@@ -761,12 +761,13 @@ pub fn workflow_resume(
 
 pub fn workflow_cancel(
     store: &Store,
+    cfg: &Config,
     task_id: &str,
     actor: &str,
     json_out: bool,
     now: i64,
 ) -> Result<()> {
-    let row = agmag::workflow::cancel(store, task_id, actor, now)?;
+    let row = agmag::workflow::cancel(store, cfg, &HcCli::default(), task_id, actor, now)?;
     if json_out {
         return print_json(&row);
     }

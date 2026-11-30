@@ -386,7 +386,7 @@ fn submit_refuses_active_duplicate_but_replaces_final() -> Result<()> {
     let err = submit(&store, &cfg, &git, &req, &USER, "user", 2).unwrap_err();
     assert!(err.to_string().contains("queued"));
     assert_eq!(store.task_run("abc")?, Some(first));
-    cancel(&store, "abc", "user", 3)?;
+    cancel(&store, &cfg, &WfHc::default(), "abc", "user", 3)?;
     let mut invalid = request(repo.path());
     invalid.gate = None;
     assert!(submit(&store, &cfg, &git, &invalid, &USER, "user", 4).is_err());
@@ -418,11 +418,11 @@ fn resume_and_cancel_rules() -> Result<()> {
     let repo = tempfile::tempdir()?;
     let store = Store::open_in_memory()?;
     let hc = WfHc::default();
-    // Task 7 never receives these executors; no process work can be triggered.
+    let cfg = Config::builtin();
     let gate = FakeGate::default();
     let mut row = submit(
         &store,
-        &Config::builtin(),
+        &cfg,
         &WfGit::default(),
         &request(repo.path()),
         &USER,
@@ -431,7 +431,7 @@ fn resume_and_cancel_rules() -> Result<()> {
     )?;
     assert!(resume(&store, "abc", "user", 2).is_err());
     assert!(resume(&store, "missing", "user", 2).is_err());
-    assert!(cancel(&store, "missing", "user", 2).is_err());
+    assert!(cancel(&store, &cfg, &hc, "missing", "user", 2).is_err());
     row.state = "paused".into();
     row.paused_from = Some("working".into());
     row.msg_seen_id = 42;
@@ -453,15 +453,15 @@ fn resume_and_cancel_rules() -> Result<()> {
     assert_eq!(resume(&store, "abc", "user", 5)?.state, "queued");
     row.state = "ready".into();
     assert!(store.cas_task_run(&row, "queued")?);
-    assert!(cancel(&store, "abc", "user", 6).is_err());
+    assert!(cancel(&store, &cfg, &hc, "abc", "user", 6).is_err());
     row.state = "working".into();
     row.terminal = Some("t1".into());
     assert!(store.cas_task_run(&row, "ready")?);
-    let cancelled = cancel(&store, "abc", "user", 7)?;
+    let cancelled = cancel(&store, &cfg, &hc, "abc", "user", 7)?;
     assert_eq!(cancelled.state, "cancelled");
     assert_eq!(cancelled.terminal.as_deref(), Some("t1"));
     assert_eq!(cancelled.updated_ms, 7);
-    assert!(cancel(&store, "abc", "user", 8).is_err());
+    assert!(cancel(&store, &cfg, &hc, "abc", "user", 8).is_err());
     assert!(list(&store, true)?.is_empty());
     assert_eq!(list(&store, false)?, vec![cancelled]);
     assert_eq!(
@@ -481,7 +481,7 @@ fn resume_and_cancel_rules() -> Result<()> {
 
 #[test]
 fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
-    for operation in [resume, cancel] {
+    for cancelling in [false, true] {
         let repo = tempfile::tempdir()?;
         let store = Store::open_in_memory()?;
         let mut row = submit(
@@ -506,7 +506,18 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
                SELECT RAISE(IGNORE);
              END;",
         )?;
-        let winner = operation(&store, "abc", "user", 2)?;
+        let winner = if cancelling {
+            cancel(
+                &store,
+                &Config::builtin(),
+                &WfHc::default(),
+                "abc",
+                "user",
+                2,
+            )?
+        } else {
+            resume(&store, "abc", "user", 2)?
+        };
         assert_eq!(winner.state, "needs_attention");
         assert_eq!(winner.updated_ms, 99);
         assert_eq!(store.task_run("abc")?, Some(winner));
@@ -1005,9 +1016,11 @@ fn queued_retirement_obeys_app_and_config_guards() -> Result<()> {
         cfg.workflow.retire_workers = enabled;
         let git = WfGit::default();
         let hc = WfHc::default();
-        store.upsert_terminal(&agmag::hc::terminal_row_from(&json!({
+        let old = json!({
             "address": "old", "state": "live", "status": {"app": app}
-        })))?;
+        });
+        store.upsert_terminal(&agmag::hc::terminal_row_from(&old))?;
+        hc.terminals.borrow_mut().push(old);
         let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
         row.terminal = Some("old".into());
         assert!(store.cas_task_run(&row, "queued")?);
@@ -1231,6 +1244,7 @@ fn block_lint_bypass_false_skips_scan() -> Result<()> {
 fn first_failure_sends_error_to_live_worker() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_gate()?;
+    let seen = f.store.max_message_id()?;
     f.gate.queue(false, "broken check");
     f.tick()?;
     assert!(f.hc.calls.borrow().iter().any(|call| {
@@ -1241,8 +1255,34 @@ fn first_failure_sends_error_to_live_worker() -> Result<()> {
     let feedback = f.store.messages(1)?.pop().unwrap();
     assert_eq!(feedback.status, "sent");
     assert_eq!(f.row()?.state, "working");
-    assert!(f.row()?.msg_seen_id >= feedback.id);
+    assert_eq!(f.row()?.msg_seen_id, seen);
     assert_eq!(f.hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn gate_feedback_is_dropped_when_cancel_wins_the_cas() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    let seen = f.store.max_message_id()?;
+    f.hc.calls.borrow_mut().clear();
+    f.store.conn().execute_batch(
+        "CREATE TRIGGER winning_cancel BEFORE UPDATE ON task_runs
+         WHEN OLD.state = 'gate_checking' AND NEW.state != 'cancelled'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = OLD.task_id;
+           SELECT RAISE(IGNORE);
+         END;",
+    )?;
+    f.gate.queue(false, "broken check");
+    f.tick()?;
+    assert_eq!(f.row()?.attempt, 0);
+    assert_eq!(
+        f.store.max_message_id()?,
+        seen,
+        "feedback message was recorded"
+    );
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("send ")));
     Ok(())
 }
 
@@ -1331,6 +1371,38 @@ fn retire_disabled_never_kills() -> Result<()> {
     f.tick()?;
     assert_eq!(f.row()?.state, "working");
     assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill")));
+    Ok(())
+}
+
+#[test]
+fn retirement_requires_fresh_opencode_status() -> Result<()> {
+    for fresh_app in [None, Some("codex"), Some("opencode")] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.fail_twice()?;
+        let before = f.store.terminal("t1")?.unwrap();
+        let mut live = f.hc.terminals.borrow_mut();
+        if let Some(app) = fresh_app {
+            live[0]["status"]["app"] = json!(app);
+        } else {
+            live[0]["address"] = json!("unrelated");
+        }
+        drop(live);
+        f.tick()?;
+        let killed = fresh_app == Some("opencode");
+        assert_eq!(f.hc.calls.borrow().iter().any(|c| c == "kill t1"), killed);
+        let after = f.store.terminal("t1")?.unwrap();
+        if killed {
+            assert_eq!(after.state, "finished");
+        } else {
+            assert_eq!(after, before);
+            let detail: String = f.store.conn().query_row(
+                "SELECT detail FROM actions WHERE kind = 'retire_skipped' AND target = 't1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(detail.contains(fresh_app.unwrap_or("missing t1")));
+        }
+    }
     Ok(())
 }
 
@@ -1570,7 +1642,7 @@ fn cancel_during_gate_drops_pending_job() -> Result<()> {
     f.tick()?;
     assert_eq!(f.gate.starts(), 1);
     let tx = f.gate.0.sender.borrow_mut().take().unwrap();
-    cancel(&f.store, "abc", "ceo", f.now)?;
+    cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
     f.tick()?;
     assert!(
         tx.send(GateOutcome {
@@ -1582,7 +1654,39 @@ fn cancel_during_gate_drops_pending_job() -> Result<()> {
     assert_eq!(f.row()?.state, "cancelled");
     assert_eq!(f.row()?.attempt, 0);
     assert_eq!(f.hc.runs.borrow().len(), 1);
-    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill ")));
+    assert!(f.hc.calls.borrow().iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+#[test]
+fn cancelling_retires_worker_and_reviewer_as_workflow_agent() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    for address in ["t1", "t2"] {
+        assert!(f.hc.calls.borrow().contains(&format!("kill {address}")));
+        assert_eq!(f.store.terminal(address)?.unwrap().state, "finished");
+        let actor: String = f.store.conn().query_row(
+            "SELECT actor FROM actions WHERE kind = 'kill' AND target = ? AND ok = 1",
+            [address],
+            |r| r.get(0),
+        )?;
+        assert_eq!(actor, "agm-workflow");
+    }
+    Ok(())
+}
+
+#[test]
+fn resubmitting_spawns_a_new_name_without_adopting_old_terminal() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    assert_eq!(f.hc.runs.borrow()[0].name.as_deref(), Some("wf-abc-w1"));
+    cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    // The fake still lists the old terminal, even after a successful retirement.
+    let row = queued(&f.store, &f.cfg, &f.git, f._root.path(), "abc")?;
+    assert_eq!(row.spawn_seq, 1);
+    f.tick()?;
+    assert_eq!(f.hc.runs.borrow()[1].name.as_deref(), Some("wf-abc-w2"));
+    assert_eq!(f.row()?.terminal.as_deref(), Some("t2"));
     Ok(())
 }
 

@@ -472,3 +472,74 @@ fn workflow_invalid_values_rejected() {
 fn builtin_config_has_default_workflow() {
     assert_eq!(Config::builtin().workflow, WorkflowCfg::default());
 }
+
+#[test]
+fn skills_and_templates_default_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.skills.paths.is_empty());
+    assert!(cfg.templates.is_empty());
+
+    let builtin = Config::builtin();
+    assert!(builtin.skills.paths.is_empty());
+    assert!(builtin.templates.is_empty());
+}
+
+#[test]
+fn skills_and_templates_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(
+        &path,
+        r#"
+[skills]
+paths = ["D:/a", "/b"]
+[templates."worker-mid"]
+provider = "opencode-go"
+"#,
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(cfg.skills.paths, vec!["D:/a", "/b"]);
+    assert_eq!(cfg.templates.len(), 1);
+    assert_eq!(
+        cfg.templates["worker-mid"].provider.as_deref(),
+        Some("opencode-go")
+    );
+}
+
+#[test]
+fn skills_unknown_key_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[skills]\nbogus = 1\n").unwrap();
+    let err = Config::load(&path).expect_err("unknown [skills] key");
+    assert!(format!("{err:#}").contains("bogus"), "{err:#}");
+}
+
+#[test]
+fn template_unknown_key_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[templates.x]\nmodel = \"y\"\n").unwrap();
+    let err = Config::load(&path).expect_err("unknown [templates] key");
+    assert!(format!("{err:#}").contains("model"), "{err:#}");
+}
+
+#[test]
+fn blank_values_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for (text, context) in [
+        ("[skills]\npaths = [\" \"]\n", "Invalid [skills]"),
+        ("[templates.x]\nprovider = \"a b\"\n", "Invalid [templates]"),
+        ("[templates.x]\nprovider = \"\"\n", "Invalid [templates]"),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let err = Config::load(&path).expect_err(text);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(context), "{text}: {msg}");
+    }
+}

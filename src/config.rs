@@ -89,6 +89,45 @@ pub struct ModelCfg {
     pub price: Option<Price>,
 }
 
+/// Skill catalog roots served over MCP (`[skills]`).
+#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsCfg {
+    pub paths: Vec<String>,
+}
+
+impl SkillsCfg {
+    /// Relative paths parse here but are skipped (with a warning) by the scanner.
+    pub fn validate(&self) -> Result<()> {
+        for path in &self.paths {
+            if path.trim().is_empty() {
+                anyhow::bail!("skills.paths entries must not be blank");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Template → quota-provider mapping used by the provider hard block (`[templates."<name>"]`).
+#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TemplateCfg {
+    pub provider: Option<String>,
+}
+
+fn validate_templates(templates: &BTreeMap<String, TemplateCfg>) -> Result<()> {
+    for (name, template) in templates {
+        if let Some(provider) = &template.provider
+            && (provider.trim().is_empty() || provider.chars().any(char::is_whitespace))
+        {
+            anyhow::bail!(
+                "templates.{name}.provider = {provider:?} must be non-blank with no whitespace"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -102,6 +141,10 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub workflow: WorkflowCfg,
+    #[serde(default)]
+    pub skills: SkillsCfg,
+    #[serde(default)]
+    pub templates: BTreeMap<String, TemplateCfg>,
     /// Danh mục model OpenCode (chỉ đọc, cache trong tiến trình). Không nằm trong providers.toml.
     #[serde(skip)]
     pub opencode_models: Option<crate::opencode_models::ModelCatalog>,
@@ -342,6 +385,11 @@ impl Config {
         cfg.workflow
             .validate()
             .with_context(|| format!("Invalid [workflow] in {}", path.display()))?;
+        cfg.skills
+            .validate()
+            .with_context(|| format!("Invalid [skills] in {}", path.display()))?;
+        validate_templates(&cfg.templates)
+            .with_context(|| format!("Invalid [templates] in {}", path.display()))?;
         Ok(cfg)
     }
 

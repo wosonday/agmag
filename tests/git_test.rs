@@ -96,6 +96,66 @@ fn file_at_head_reads_committed_files_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn git_out(dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    assert!(out.status.success(), "git {args:?}");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[test]
+fn rev_parse_and_current_branch() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let g = GitCli;
+    assert_eq!(g.rev_parse(&cwd, "HEAD")?, g.head(&cwd)?);
+    assert_eq!(
+        g.current_branch(&cwd)?,
+        git_out(d, &["rev-parse", "--abbrev-ref", "HEAD"])?
+    );
+    assert!(g.rev_parse(&cwd, "nope").is_err());
+    Ok(())
+}
+
+#[test]
+fn worktree_add_creates_branch_then_reuses_existing_branch() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let sha = GitCli.rev_parse(&cwd, "HEAD")?;
+    let wt1 = tmp.path().join("wt1");
+    GitCli.worktree_add(&cwd, &wt1.to_string_lossy(), "feat/x", &sha)?;
+    assert_eq!(GitCli.current_branch(&wt1.to_string_lossy())?, "feat/x");
+    git(d, &["worktree", "remove", &wt1.to_string_lossy()]);
+    let wt2 = tmp.path().join("wt2");
+    GitCli.worktree_add(&cwd, &wt2.to_string_lossy(), "feat/x", &sha)?;
+    assert_eq!(GitCli.current_branch(&wt2.to_string_lossy())?, "feat/x");
+    Ok(())
+}
+
+#[test]
+fn diff_since_shows_added_lines() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let base = GitCli.head(&cwd)?;
+    fs::write(d.join("a.ts"), "// eslint-disable-line\n")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "add a.ts"]);
+    let diff = GitCli.diff_since(&cwd, &base)?;
+    assert!(diff.contains("+++ b/a.ts"), "{diff}");
+    assert!(diff.contains("+// eslint-disable-line"), "{diff}");
+    Ok(())
+}
+
+#[test]
+fn current_branch_of_missing_dir_errs() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let missing = tmp.path().join("no-such-dir");
+    assert!(GitCli.current_branch(&missing.to_string_lossy()).is_err());
+    Ok(())
+}
+
 #[test]
 fn changed_outside_agents_ignores_harness_only_commits() -> anyhow::Result<()> {
     let tmp = repo()?;

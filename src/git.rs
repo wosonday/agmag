@@ -18,6 +18,22 @@ pub trait Git {
     fn changed_outside_agents(&self, _cwd: &str, _since: &str) -> Result<Vec<String>> {
         bail!("git: changed_outside_agents chưa được hỗ trợ")
     }
+    /// SHA commit của `rev`; lỗi nếu `rev` không tồn tại.
+    fn rev_parse(&self, _cwd: &str, _rev: &str) -> Result<String> {
+        bail!("git: rev_parse chưa được hỗ trợ")
+    }
+    /// Tên nhánh đang checkout.
+    fn current_branch(&self, _cwd: &str) -> Result<String> {
+        bail!("git: current_branch chưa được hỗ trợ")
+    }
+    /// Tạo worktree ở `path`; dùng lại nhánh nếu đã tồn tại.
+    fn worktree_add(&self, _repo: &str, _path: &str, _branch: &str, _base: &str) -> Result<()> {
+        bail!("git: worktree_add chưa được hỗ trợ")
+    }
+    /// Diff có dòng (`--unified=0`) từ `base` tới HEAD.
+    fn diff_since(&self, _cwd: &str, _base: &str) -> Result<String> {
+        bail!("git: diff_since chưa được hỗ trợ")
+    }
 }
 
 pub struct GitCli;
@@ -96,6 +112,41 @@ impl Git for GitCli {
             ],
         )?;
         Ok(out.lines().map(str::to_string).collect())
+    }
+
+    fn rev_parse(&self, cwd: &str, rev: &str) -> Result<String> {
+        git(
+            cwd,
+            &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+        )
+    }
+
+    fn current_branch(&self, cwd: &str) -> Result<String> {
+        git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+    }
+
+    fn worktree_add(&self, repo: &str, path: &str, branch: &str, base: &str) -> Result<()> {
+        let reference = format!("refs/heads/{branch}");
+        if git(repo, &["rev-parse", "--verify", "--quiet", &reference]).is_ok() {
+            git(repo, &["worktree", "add", path, branch])?;
+        } else {
+            git(repo, &["worktree", "add", "-b", branch, path, base])?;
+        }
+        Ok(())
+    }
+
+    fn diff_since(&self, cwd: &str, base: &str) -> Result<String> {
+        git(
+            cwd,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--unified=0",
+                base,
+                "HEAD",
+            ],
+        )
     }
 }
 

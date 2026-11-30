@@ -26,6 +26,7 @@ struct WfHc {
     terminals: RefCell<Vec<Value>>,
     apps: HashMap<String, String>,
     on_ls: Option<Box<dyn Fn() -> Result<()>>>,
+    fail_get: Cell<bool>,
     fail_ls: bool,
     fail_run: bool,
     fail_send: bool,
@@ -72,6 +73,9 @@ impl Hc for WfHc {
     }
 
     fn get(&self, address: &str) -> Result<Value> {
+        if self.fail_get.replace(false) {
+            bail!("get failed for {address}");
+        }
         self.terminals
             .borrow()
             .iter()
@@ -1316,6 +1320,7 @@ fn gate_feedback_is_dropped_when_cancel_wins_the_cas() -> Result<()> {
 fn first_failure_with_dead_worker_respawns_same_tier() -> Result<()> {
     let mut f = GateFixture::new("mid", "opencode")?;
     f.store.finish_terminal("t1", None, f.now)?;
+    f.hc.terminals.borrow_mut()[0]["state"] = json!("finished");
     f.tick()?;
     f.gate.queue(false, "broken check");
     f.tick()?;
@@ -1395,7 +1400,8 @@ fn retire_disabled_never_kills() -> Result<()> {
     f.cfg.workflow.retire_workers = false;
     f.fail_twice()?;
     f.tick()?;
-    assert_eq!(f.row()?.state, "working");
+    assert_eq!(f.row()?.state, "needs_attention");
+    assert_eq!(f.hc.runs.borrow().len(), 1);
     assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill")));
     Ok(())
 }
@@ -1851,6 +1857,163 @@ fn review_fail_with_finished_worker_queues_verdict() -> Result<()> {
             .any(|c| c.starts_with("send t1 "))
     );
     Ok(())
+}
+
+#[test]
+fn queued_review_feedback_reaches_live_worker_once_after_restart() -> Result<()> {
+    let mut f = queued_review_feedback()?;
+    let before = f.row()?;
+    let seen = f.store.max_message_id()?;
+
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal, before.terminal);
+    assert_eq!(row.spawn_seq, before.spawn_seq);
+    assert_eq!(row.review_rounds, before.review_rounds);
+    assert_eq!(row.brief_extra, None);
+    assert_eq!(row.msg_seen_id, seen);
+
+    f.tick()?;
+    let calls = f.hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send t1 "));
+    let feedback = f.store.messages(1)?.pop().unwrap();
+    assert_eq!(feedback.id, seen + 1);
+    assert_eq!(feedback.kind, "CHƯA ĐẠT");
+    assert_eq!(feedback.text, "fix review issue");
+    assert_eq!(feedback.status, "sent");
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_survives_an_earlier_reviewer_pause() -> Result<()> {
+    let mut f = queued_review_feedback()?;
+    let mut row = f.row()?;
+    // Resuming a paused reviewer leaves its last_error on the run.
+    row.last_error = Some("reviewer asked: confirm the scope".into());
+    assert!(f.store.cas_task_run(&row, "queued")?);
+
+    f.tick()?;
+    assert_eq!(f.row()?.terminal.as_deref(), Some("t1"));
+    assert_eq!(f.row()?.brief_extra, None);
+    let calls = f.hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send t1 "));
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_pauses_if_old_worker_is_unverified() -> Result<()> {
+    for reason in ["get failed for t1", "reported app codex"] {
+        let mut f = queued_review_feedback()?;
+        if reason == "get failed for t1" {
+            f.hc.fail_get.set(true);
+        } else {
+            f.hc.terminals.borrow_mut()[0]["status"]["app"] = json!("codex");
+        }
+        let inbox_before = f.store.inbox(true)?.len();
+        f.tick()?;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "needs_attention", "{reason}");
+        assert_eq!(row.paused_from.as_deref(), Some("queued"));
+        assert_eq!(row.terminal.as_deref(), Some("t1"));
+        assert_eq!(row.brief_extra.as_deref(), Some("fix review issue"));
+        let error = row.last_error.as_deref().unwrap();
+        assert!(error.starts_with("old worker t1 unverified: "), "{error}");
+        assert!(error.contains(reason), "{error}");
+        let inbox = f.store.inbox(true)?;
+        assert_eq!(inbox.len(), inbox_before + 1);
+        assert!(inbox.iter().any(|item| item.text.contains(error)));
+        assert_eq!(f.hc.runs.borrow().len(), 2);
+        assert!(f.hc.calls.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_finished_worker_is_not_trusted_when_herdr_reports_a_live_terminal() -> Result<()> {
+    // herdr can reuse an address: the store says t1 finished but t1 now hosts a live Codex.
+    let mut f = queued_review_feedback()?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    f.hc.terminals.borrow_mut()[0]["status"]["app"] = json!("codex");
+    f.tick()?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert!(
+        row.last_error
+            .as_deref()
+            .unwrap()
+            .starts_with("old worker t1 unverified: ")
+    );
+    assert_eq!(f.hc.runs.borrow().len(), 2);
+    assert!(f.hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_briefs_replacement_if_worker_is_confirmed_gone() -> Result<()> {
+    for state in [None, Some("finished"), Some("removed")] {
+        let mut f = queued_review_feedback()?;
+        f.cfg.policy.max_workers = 1;
+        if let Some(state) = state {
+            f.hc.terminals.borrow_mut()[0]["state"] = json!(state);
+        } else {
+            // Store and herdr agree; a store-only `finished` is not enough (address reuse).
+            f.store.finish_terminal("t1", None, f.now)?;
+            f.hc.terminals.borrow_mut()[0]["state"] = json!("finished");
+        }
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "working");
+        assert_ne!(row.terminal.as_deref(), Some("t1"));
+        assert_eq!(row.brief_extra, None);
+        let runs = f.hc.runs.borrow();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[2].name.as_deref(), Some("wf-abc-w3"));
+        assert!(runs[2].argv[1].contains("fix review issue"));
+        assert!(
+            f.hc.calls
+                .borrow()
+                .iter()
+                .all(|call| { !call.starts_with("send t1 ") && call != "kill t1" })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_review_feedback_briefs_replacement_if_send_fails() -> Result<()> {
+    let mut f = queued_review_feedback()?;
+    f.hc.fail_send = true;
+
+    f.tick()?;
+    let calls = f.hc.calls.borrow();
+    assert!(calls[0].starts_with("send t1 "));
+    assert_eq!(calls[1], "kill t1");
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[2].argv[1].contains("fix review issue"));
+    Ok(())
+}
+
+fn queued_review_feedback() -> Result<GateFixture> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    let verdict_id = stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+    let mut row = f.row()?;
+    row.state = "queued".into();
+    row.review_rounds = 1;
+    row.brief_extra = Some("fix review issue".into());
+    row.msg_seen_id = verdict_id;
+    assert!(f.store.cas_task_run(&row, "reviewing")?);
+    f.store.finish_terminal("t2", None, f.now)?;
+    f.hc.terminals.borrow_mut()[1]["state"] = json!("finished");
+    f.hc.calls.borrow_mut().clear();
+    f.engine = engine();
+    Ok(f)
 }
 
 #[test]

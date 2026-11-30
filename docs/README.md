@@ -16,7 +16,7 @@ This directory specifies startup commands, permission boundaries, `agm`/`hc` usa
 | [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) | DeepSeek Flash/Pro on OpenCode Go; scripts/CI and approved fallbacks | Flash for fast/mid/explore; Pro for qualified strong work and fallback review |
 | [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) | NVIDIA Kimi, Mistral, Nemotron | Read-only background synthesis/proposals/logs; not a merge gate, not benchmarked |
 | [HARNESS-LINT.md](HARNESS-LINT.md) | Python 3.11+, standard library only | Links/anchors, Markdown structure, model IDs, bilingual routing and safety contracts |
-| [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 (`agm branch`, `agm mcp`) | Upgrade & usage guide (Vietnamese): locked `BRANCHES.md` writer (`agm branch get/set`) and 7-tool stdio MCP server (`agm mcp`) |
+| [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 → 0.7.0 (`agm branch`, `agm mcp`, `agm workflow`, `agm skills`) | Upgrade & usage guide (Vietnamese): locked `BRANCHES.md` writer, 10-tool role-filtered MCP server with `skill://` resources, durable workflow engine, machine-health checks and provider hard block |
 | [COPILOT-GIT.md](COPILOT-GIT.md) | GitHub Copilot CLI (`copilot`) | Git version manager: reads `BRANCHES.md`, merges exact SHA, post-merge verification, reverts, cleans up worktrees/branches |
 | [ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md) | ESLint (`--max-warnings 0`) + Git Diff Check + GitHub Actions CI | **Mandatory guardrails for all models:** blocks `any`, `@ts-ignore`, `eslint-disable`, bloated functions, missing `await`; enforced at Audit/CI so lightweight models can be used safely |
 | [WINDOWS-AGENT-RUNTIME.md](WINDOWS-AGENT-RUNTIME.md) | `hc`, `opencode run`, `agy -p`, `copilot -p` on Windows | Verified runtime lessons: argv spawning, non-interactive permissions, default-deny read-only agents, headless reviews, Copilot permission rules, parallel-branch merges, worker-completion tracking, merge trials, quota-exhaustion fallback |
@@ -29,13 +29,15 @@ This directory specifies startup commands, permission boundaries, `agm`/`hc` usa
 
 ## Quick Quota Check Before Dispatch
 
-Claude CEO follows the [shared budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai). `agm 0.4.0` reads Claude, Codex, `agy`, and OpenCode Go (`5h`/`7d`/`mo`) via `agm quota --refresh`; verify Extra Usage and billing rules in the [Go Console](https://opencode.ai/console/go):
+Claude CEO follows the [shared budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai). `agm 0.7.0` reads Claude, Codex, `agy`, and OpenCode Go (`5h`/`7d`/`mo`) via `agm quota --refresh`; verify Extra Usage and billing rules in the [Go Console](https://opencode.ai/console/go):
 
 ```powershell
 agm quota --refresh           # % LEFT of plan windows (Claude, Codex, agy, OpenCode Go)
 agm cost --by source          # token share across claude / codex / opencode / agy
 agm cost --by model           # per model (OpenCode as provider/id) with USD at list API prices and a bold SUM row
 ```
+
+Health before dispatch: `agm sys --check` exits 0 (warnings included) or 7 when RAM/disk is over the spawn threshold. Long tasks can run through `agm workflow submit|ls|show|resume|cancel`; skills resolve via `agm skills ls|resolve` or MCP `skill://` resources.
 
 | Situation | Load-balancing action |
 |---|---|

@@ -538,7 +538,7 @@ fn main() -> ExitCode {
     }
     // No database needed: `agm sys` still works when ~/.agmag is missing or locked.
     if let Cmd::Sys { check, samples } = cli.cmd {
-        let json = cli.json || !std::io::stdout().is_terminal();
+        let json = cli.json || (!check && !std::io::stdout().is_terminal());
         if check {
             let cfg_path = agm_home().join("providers.toml");
             let mut policy = match Config::load(&cfg_path) {

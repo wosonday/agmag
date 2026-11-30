@@ -185,6 +185,13 @@ fn advance(
 ) -> Result<()> {
     match run.state.as_str() {
         "queued" => {
+            if run.terminal.is_some()
+                && let Some(verdict) = run.brief_extra.clone()
+                && is_queued_review_verdict(store, run, &verdict)?
+                && deliver_worker_feedback(store, hc, run, &verdict, now, true)?
+            {
+                return Ok(());
+            }
             let health = workflow_spawn_health(store, cfg, hc, run, now)?;
             match git.current_branch(&run.worktree_path) {
                 Ok(branch) if branch == run.branch => {}
@@ -224,8 +231,11 @@ fn advance(
                     std::fs::copy(file, dest)?;
                 }
             }
-            if let Some(address) = &run.terminal {
-                retire(store, cfg, hc, address, now)?;
+            if let Some(address) = &run.terminal
+                && let Some(reason) = retire_for_replacement(store, cfg, hc, address, now)?
+            {
+                let reason = format!("old worker {address} unverified: {reason}");
+                return needs_attention(store, hc, run, "queued", &reason, now);
             }
             begin_worker_spawn(store, cfg, hc, run, health, now)
         }
@@ -427,7 +437,8 @@ fn review_fail(
     if capped {
         return publish_attention(store, hc, run, limit_reason, now);
     }
-    deliver_worker_feedback(store, hc, run, verdict, now)
+    deliver_worker_feedback(store, hc, run, verdict, now, false)?;
+    Ok(())
 }
 
 fn finalize_ready(
@@ -565,7 +576,7 @@ fn apply_gate_outcome(
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;
     } else if let Some(feedback) = feedback {
-        deliver_worker_feedback(store, hc, run, &feedback, now)?;
+        deliver_worker_feedback(store, hc, run, &feedback, now, false)?;
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, None, now)?;
     } else if run.state == "ready" {
@@ -607,28 +618,66 @@ fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
     };
     Ok(store
         .terminal(address)?
-        .is_some_and(|t| t.state == "live")
+        .is_some_and(|t| t.address == address && t.state == "live")
         .then_some(address))
 }
 
+fn is_queued_review_verdict(store: &Store, run: &TaskRun, verdict: &str) -> Result<bool> {
+    if run.last_error.is_none() {
+        return Ok(true);
+    }
+    // Gate failures also fill brief_extra. A resumed reviewer may have
+    // retained an earlier error, so check the message that queued the run.
+    Ok(store.conn().query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM messages WHERE id = ?1 AND kind = 'CHƯA ĐẠT' AND text = ?2
+               AND (from_t = ?3 OR from_t = (SELECT name FROM terminals WHERE address = ?3))
+         )",
+        rusqlite::params![run.msg_seen_id, verdict, run.stage_terminal],
+        |row| row.get(0),
+    )?)
+}
+
+// Returns false when queued processing must still check whether replacement is safe.
 fn deliver_worker_feedback(
     store: &Store,
     hc: &dyn Hc,
     run: &mut TaskRun,
     feedback: &str,
     now: i64,
-) -> Result<()> {
+    recovering: bool,
+) -> Result<bool> {
     // Serialize feedback delivery with cancellation of the queued run.
     let tx = rusqlite::Transaction::new_unchecked(
         store.conn(),
         rusqlite::TransactionBehavior::Immediate,
     )?;
     if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
-        return Ok(());
+        return Ok(true);
     }
     let Some(address) = live_worker(store, run)? else {
-        return Ok(());
+        return Ok(false);
     };
+    if recovering {
+        match fresh_worker_is_gone(hc, address) {
+            Ok(false) => {}
+            Ok(true) => {
+                store.finish_terminal(address, None, now)?;
+                tx.commit()?;
+                return Ok(false);
+            }
+            Err(reason) => {
+                let reason = format!("old worker {address} unverified: {reason}");
+                mark_attention(run, "queued", &reason);
+                let saved = save_stage(store, run, "queued", now)?;
+                tx.commit()?;
+                if saved {
+                    publish_attention(store, hc, run, &reason, now)?;
+                }
+                return Ok(true);
+            }
+        }
+    }
     // Keep the queued fallback durable and retain replies that arrive during the send.
     let seen = store.max_message_id()?;
     let message = actions::send(
@@ -641,14 +690,15 @@ fn deliver_worker_feedback(
         feedback,
         now,
     )?;
-    if message.status == "sent" {
+    let sent = message.status == "sent";
+    if sent {
         run.state = "working".into();
         run.brief_extra = None;
         run.msg_seen_id = seen;
         save_stage(store, run, "queued", now)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(sent)
 }
 
 fn begin_worker_spawn(
@@ -881,32 +931,73 @@ fn adopt(store: &Store, cfg: &Config, run: &mut TaskRun, address: &str, now: i64
 }
 
 fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> Result<()> {
-    if !cfg.workflow.retire_workers {
-        return Ok(());
+    if cfg.workflow.retire_workers
+        && store.terminal(address)?.is_some_and(|t| {
+            t.address == address && t.state == "live" && t.app.as_deref() == Some("opencode")
+        })
+    {
+        retire_for_replacement(store, cfg, hc, address, now)?;
     }
-    let Some(t) = store.terminal(address)? else {
-        return Ok(());
-    };
-    if t.state != "live" || t.app.as_deref() != Some("opencode") {
-        return Ok(());
+    Ok(())
+}
+
+fn fresh_worker_is_gone(hc: &dyn Hc, address: &str) -> std::result::Result<bool, String> {
+    let status = hc
+        .get(address)
+        .map_err(|err| format!("hc get failed: {err:#}"))?;
+    if status["address"] != address {
+        return Err("hc get did not report the requested address".into());
     }
-    let skip_reason = match hc.get(address) {
-        Ok(status) => match status["status"]["app"].as_str() {
-            Some("opencode") => None,
-            Some(app) => Some(format!("hc get reported app {app}")),
-            None => Some("hc get did not report an app".into()),
+    match status["state"].as_str() {
+        Some("finished" | "removed") => Ok(true),
+        Some("live") => match status["status"]["app"].as_str() {
+            Some("opencode") => Ok(false),
+            Some(app) => Err(format!("hc get reported app {app}")),
+            None => Err("hc get did not report an app".into()),
         },
-        Err(err) => Some(format!("hc get failed: {err:#}")),
-    };
-    if let Some(reason) = skip_reason {
-        return store.log_action(
-            WORKFLOW_ACTOR,
-            "retire_skipped",
-            address,
-            &reason,
-            false,
-            now,
-        );
+        Some(state) => Err(format!("hc get reported terminal state {state}")),
+        None => Err("hc get did not report a terminal state".into()),
+    }
+}
+
+// None means the old worker is confirmed gone or retirement succeeded.
+fn retire_for_replacement(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    address: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    // A stored `finished`/`removed` row is not proof: herdr can reuse the address for a new
+    // terminal. Only a fresh `hc get` may confirm the old worker is gone.
+    match fresh_worker_is_gone(hc, address) {
+        Ok(true) => {
+            store.finish_terminal(address, None, now)?;
+            return Ok(None);
+        }
+        Ok(false) => {}
+        Err(reason) => {
+            store.log_action(
+                WORKFLOW_ACTOR,
+                "retire_skipped",
+                address,
+                &reason,
+                false,
+                now,
+            )?;
+            return Ok(Some(reason));
+        }
+    }
+    if !cfg.workflow.retire_workers {
+        return Ok(Some(
+            "worker is still live and retirement is disabled".into(),
+        ));
+    }
+    let stored = store.terminal(address)?.filter(|t| t.address == address);
+    if !stored.is_some_and(|t| t.state == "live" && t.app.as_deref() == Some("opencode")) {
+        return Ok(Some(
+            "store does not identify a live OpenCode worker".into(),
+        ));
     }
     match actions::kill(
         store,
@@ -915,17 +1006,23 @@ fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> 
         address,
         now,
     ) {
-        Ok(()) => store.finish_terminal(address, None, now)?,
-        Err(err) => store.log_action(
-            WORKFLOW_ACTOR,
-            "workflow_retire",
-            address,
-            &format!("{err:#}"),
-            false,
-            now,
-        )?,
+        Ok(()) => {
+            store.finish_terminal(address, None, now)?;
+            Ok(None)
+        }
+        Err(err) => {
+            let reason = format!("retirement failed: {err:#}");
+            store.log_action(
+                WORKFLOW_ACTOR,
+                "workflow_retire",
+                address,
+                &reason,
+                false,
+                now,
+            )?;
+            Ok(Some(reason))
+        }
     }
-    Ok(())
 }
 
 fn needs_attention(
@@ -1179,16 +1276,18 @@ pub fn submit_with_hc(
 }
 
 fn terminal_is_gone(store: &Store, hc: Option<&dyn Hc>, address: &str) -> Result<bool> {
-    if store.terminal(address)?.is_some_and(|terminal| {
-        terminal.address == address && matches!(terminal.state.as_str(), "finished" | "removed")
-    }) {
-        return Ok(true);
-    }
+    // With herdr reachable only a fresh `hc get` counts (addresses can be reused); the stored
+    // state is the fallback only when no `hc` is available.
     let Some(hc) = hc else {
-        return Ok(false);
+        return Ok(store.terminal(address)?.is_some_and(|terminal| {
+            terminal.address == address && matches!(terminal.state.as_str(), "finished" | "removed")
+        }));
     };
     Ok(match hc.get(address) {
-        Ok(status) => status["address"] == address && status["state"] == "finished",
+        Ok(status) => {
+            status["address"] == address
+                && matches!(status["state"].as_str(), Some("finished" | "removed"))
+        }
         Err(err) => err
             .downcast_ref::<HcFailure>()
             .is_some_and(|failure| failure.kind == "not_found"),

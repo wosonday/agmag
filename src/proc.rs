@@ -1,6 +1,8 @@
 //! Plan and terminate process trees while protecting Claude Code and Codex.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Child;
 
 use anyhow::{Context, Result, ensure};
@@ -214,7 +216,7 @@ pub(crate) fn kill_gate_tree(child: &mut Child) -> Option<KillReport> {
 /// Unix: never reap the shell before cleanup. While it is unreaped its PID, which is
 /// also the gate's private process-group id, cannot be reused, so after the protection
 /// check the whole group is signalled at once with `killpg` (no per-PID reuse window
-/// for group members). Members that left the group are terminated by checked PID.
+/// for group members). Members that left the group are checked individually.
 #[cfg(unix)]
 pub(crate) fn kill_gate_tree(child: &mut Child) -> Option<KillReport> {
     let report = kill_unreaped_gate_group(child).ok();
@@ -285,6 +287,16 @@ fn terminate_plan(system: &System, plan: impl IntoIterator<Item = u32>) -> Resul
     for pid in plan {
         let pid = Pid::from_u32(pid);
         if let Some(before) = system.process(pid) {
+            // Pin the target before reading its current identity.
+            #[cfg(target_os = "linux")]
+            let pidfd = match PidFd::open(pid.as_u32()) {
+                Ok(pidfd) => pidfd,
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(_) => {
+                    attempted.push((pid, before.start_time()));
+                    continue;
+                }
+            };
             attempted.push((pid, before.start_time()));
             confirmed.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
@@ -304,6 +316,12 @@ fn terminate_plan(system: &System, plan: impl IntoIterator<Item = u32>) -> Resul
                 // A process can exec between the original snapshot and termination.
                 anyhow::bail!("process {pid} changed while checking its identity");
             }
+            #[cfg(target_os = "linux")]
+            if pidfd.kill().is_ok() {
+                pidfd.wait_for_exit();
+                killed.push(pid.as_u32());
+            }
+            #[cfg(not(target_os = "linux"))]
             if terminate(current) {
                 killed.push(pid.as_u32());
             }
@@ -329,7 +347,53 @@ fn terminate_plan(system: &System, plan: impl IntoIterator<Item = u32>) -> Resul
     Ok(KillReport { killed, survivors })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+struct PidFd(OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: u32) -> std::io::Result<Self> {
+        // SAFETY: pidfd_open takes a PID and zero flags, and returns a new fd on success.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the successful syscall transferred ownership of this fd.
+        Ok(Self(unsafe {
+            OwnedFd::from_raw_fd(fd as std::os::fd::RawFd)
+        }))
+    }
+
+    fn kill(&self) -> std::io::Result<()> {
+        // SAFETY: the fd is owned here and null siginfo selects the kernel's default.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn wait_for_exit(&self) {
+        let mut pollfd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // The signal is asynchronous. Give the task a bounded time to exit before refreshing.
+        // SAFETY: pollfd is one writable entry and its fd is owned here.
+        let _ = unsafe { libc::poll(&mut pollfd, 1, 100) };
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn terminate(process: &Process) -> bool {
     process.kill()
 }
@@ -381,18 +445,81 @@ pub fn kill_child_tree(child: &mut Child) -> Option<KillReport> {
         return None;
     }
     let pid = child.id();
-    let mut report = kill_tree(pid, None).ok()?;
-    if report.killed.contains(&pid)
-        || (report.survivors.contains(&pid)
-            && checked_plan(&snapshot(), pid, None).is_ok()
-            && child.kill().is_ok())
+    let report = kill_tree(pid, None).ok()?;
+    if report.killed.contains(&pid) {
+        let _ = child.wait();
+        return Some(report);
+    }
+    // On Linux a failed pidfd operation must leave the process unsignalled.
+    #[cfg(not(target_os = "linux"))]
+    if report.survivors.contains(&pid)
+        && checked_plan(&snapshot(), pid, None).is_ok()
+        && child.kill().is_ok()
     {
-        if child.wait().is_ok() && report.survivors.contains(&pid) {
+        let mut report = report;
+        if child.wait().is_ok() {
             report.survivors.retain(|&survivor| survivor != pid);
             report.killed.push(pid);
         }
-    } else {
-        let _ = child.try_wait();
+        return Some(report);
     }
+    let _ = child.try_wait();
     Some(report)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod pidfd_tests {
+    use super::{PidFd, gate_shell_exited, kill_tree};
+    use std::io;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn pidfd_open_own_process() -> io::Result<()> {
+        PidFd::open(std::process::id())?;
+        Ok(())
+    }
+
+    #[test]
+    fn pidfd_open_reaped_child_is_esrch() -> io::Result<()> {
+        let mut child = Command::new("true").spawn()?;
+        let pid = child.id();
+        assert!(child.wait()?.success());
+        assert_eq!(
+            PidFd::open(pid)
+                .err()
+                .and_then(|error| error.raw_os_error()),
+            Some(libc::ESRCH)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kill_tree_uses_pidfd_for_own_child() -> anyhow::Result<()> {
+        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let pid = child.id();
+        let report = kill_tree(pid, None);
+        let status = child.wait()?;
+        let report = report?;
+        assert!(report.killed.contains(&pid), "{report:?}");
+        assert!(report.survivors.is_empty(), "{report:?}");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        Ok(())
+    }
+
+    #[test]
+    fn pidfd_kill_after_exit_is_esrch() -> io::Result<()> {
+        let mut child = Command::new("true").spawn()?;
+        while !gate_shell_exited(&mut child)? {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pidfd = PidFd::open(child.id());
+        assert!(child.wait()?.success());
+        assert_eq!(
+            pidfd?.kill().err().and_then(|error| error.raw_os_error()),
+            Some(libc::ESRCH)
+        );
+        Ok(())
+    }
 }

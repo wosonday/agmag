@@ -44,3 +44,11 @@ Source: Copilot review of f8e1588 (VERDICT: FAIL, 2 Major), verified by the coor
 
 - `src/workflow/engine.rs` `cancel`: after the cancel CAS wins, retire **every** live stage terminal of the run (worker, reviewer **and docs**), not only role `reviewer`. `retire` keeps its guards (fresh `hc.get`, app must be `opencode`, `retire_workers`). Test: cancel a run in `docs_updating` with a live OpenCode docs terminal → that terminal is retired; a stage terminal whose fresh app is `codex` is not killed.
 - `deliver_worker_feedback` (and any other path that sends a message to a worker/reviewer after a state transition): open the `IMMEDIATE` transaction and verify the stored run still equals the expected row **before** calling `actions::send`; if it differs, return without sending. Keep the send and the follow-up state update inside that same transaction so a concurrent `cancel` either happens entirely before (nothing sent) or waits for the commit. Test: with a fake `Hc`, make the stored run change (simulated cancel) before delivery → no message row, no `hc.send` call; normal path still sends once and moves the run to `working`.
+
+### Task 5: resubmit must not run beside a still-live old terminal
+
+Source: second Copilot review (580bf41, VERDICT: FAIL, 1 Major), verified by the coordinator.
+
+- `src/workflow/engine.rs` `submit`, when replacing a final (`cancelled`/`ready`/...) row: if the old row's `terminal` or `stage_terminal` is still `live` in the store (and, when `hc` is available, a fresh `hc.get` does not report it gone), refuse the resubmit with `<task> still has live terminal <addr>; stop it or wait before resubmitting` and change nothing (no delete, no insert, no action row other than none). Fail closed: if liveness cannot be determined, refuse.
+- This applies regardless of `retire_workers` and regardless of the terminal's app (never kill anything here).
+- Tests first: cancelled run whose worker is still live → resubmit refused, old row unchanged; same with a live docs/reviewer stage terminal; old terminal finished → resubmit accepted and `spawn_seq` carried forward; `retire_workers = false` + live worker → refused.

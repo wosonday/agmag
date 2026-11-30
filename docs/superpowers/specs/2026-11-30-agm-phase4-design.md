@@ -79,7 +79,8 @@ document only describes what changes.
   builds `Caller::User` and never calls `actions::kill` / `actions::interrupt`.
 - Never kill or interrupt Claude Code or Codex. No new code path calls `Hc::kill`, `Hc::interrupt`, `actions::kill` or
   `actions::interrupt` except the existing workflow `retire` (unchanged guards) and `src/proc.rs` (unchanged
-  `plan_kill` protection).
+  `plan_kill` protection). Sole exception, decided by the user on 2026-11-30: the owned `codex app-server --stdio` child
+  of a quota fetch (plan Task 13); interactive Codex/Claude sessions are never touched.
 - Config stays backward compatible: every new key has a `Default` value through the existing `#[serde(default)]`
   structs; a 0.7.0 `providers.toml` loads unchanged.
 - DB migrations are forward-only, run inside the existing `BEGIN IMMEDIATE` block of `Store::initialize`, and each has

@@ -33,7 +33,9 @@ chosen defaults — implement the defaults.
   and never calls `actions::kill`/`actions::interrupt`/`execute_cleanup_batch`/`reply`/`dismiss`.
 - Never kill or interrupt Claude Code or Codex. Do not add any new call to `Hc::kill`, `Hc::interrupt`,
   `actions::kill` or `actions::interrupt`. The tests `workflow_source_has_no_direct_kill` (workflow) and
-  `no_tool_call_ever_kills` (MCP) must keep passing unchanged.
+  `no_tool_call_ever_kills` (MCP) must keep passing unchanged. **Sole exception (user decision 2026-11-30, Task 13):**
+  `codex_quota::fetch_usage` may stop the `codex app-server --stdio` child it spawned in the same call, through its own
+  `Child` handle, after an exact identity check. Interactive Codex/Claude sessions stay protected on every path.
 - Config backward compatible: new keys live in the existing `#[serde(default)]` structs with `Default` values; a 0.7.0
   `providers.toml` must load unchanged (add a test where the task touches config).
 - DB migrations forward-only inside the existing `BEGIN IMMEDIATE` block of `Store::initialize`, each with a test that

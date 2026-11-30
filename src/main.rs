@@ -278,6 +278,73 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         refresh: u64,
     },
+    /// Manage deterministic workflow runs (submit, list, show, resume, cancel)
+    Workflow {
+        #[command(subcommand)]
+        cmd: WorkflowCmd,
+    },
+}
+
+// clap owns every arg value; boxing just to shrink the variant would complicate parsing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum WorkflowCmd {
+    /// Submit a task to the workflow queue
+    Submit {
+        /// Task ID (lowercase letters, digits, '-' and '_')
+        task_id: String,
+        /// Absolute path to the main checkout
+        #[arg(long)]
+        repo: String,
+        /// Path to the task file (default: <repo>/.agents/tasks/<id>.md)
+        #[arg(long)]
+        task_file: Option<String>,
+        /// Gate command that verifies the task
+        #[arg(long)]
+        gate: Option<String>,
+        /// Tier: fast, mid, or strong
+        #[arg(long)]
+        tier: Option<String>,
+        /// Manager terminal to notify on completion
+        #[arg(long)]
+        manager: Option<String>,
+        /// Absolute path to the worktree
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Branch name for the worktree
+        #[arg(long)]
+        branch: Option<String>,
+        /// Base git ref for the worktree
+        #[arg(long)]
+        base: Option<String>,
+        /// Reviewer template name
+        #[arg(long)]
+        review_template: Option<String>,
+        /// Docs template name
+        #[arg(long)]
+        docs_template: Option<String>,
+    },
+    /// List workflow runs
+    Ls {
+        /// Include finished runs
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one workflow run
+    Show {
+        /// Task ID
+        task_id: String,
+    },
+    /// Resume a paused workflow run
+    Resume {
+        /// Task ID
+        task_id: String,
+    },
+    /// Cancel an active workflow run
+    Cancel {
+        /// Task ID
+        task_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -977,6 +1044,57 @@ fn run(cli: Cli) -> Result<()> {
             let rows = report::quota_with_config(&store, &cfg_loaded, now / 1000)?;
             emit(json, &rows, || print_quota(&rows, now / 1000))
         }
+        Cmd::Workflow { cmd } => match cmd {
+            WorkflowCmd::Submit {
+                task_id,
+                repo,
+                task_file,
+                gate,
+                tier,
+                manager,
+                worktree,
+                branch,
+                base,
+                review_template,
+                docs_template,
+            } => ops::workflow_submit(
+                &store,
+                &cfg()?,
+                &agmag::git::GitCli,
+                &agmag::workflow::SubmitReq {
+                    task_id,
+                    repo_cwd: repo,
+                    task_file,
+                    gate,
+                    tier,
+                    manager,
+                    worktree,
+                    branch,
+                    base,
+                    review_template,
+                    docs_template,
+                },
+                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                json,
+                now,
+            ),
+            WorkflowCmd::Ls { all } => ops::workflow_ls(&store, !all, json),
+            WorkflowCmd::Show { task_id } => ops::workflow_show(&store, &task_id, json),
+            WorkflowCmd::Resume { task_id } => ops::workflow_resume(
+                &store,
+                &task_id,
+                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                json,
+                now,
+            ),
+            WorkflowCmd::Cancel { task_id } => ops::workflow_cancel(
+                &store,
+                &task_id,
+                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                json,
+                now,
+            ),
+        },
         Cmd::Log {
             session,
             limit,
@@ -1123,7 +1241,7 @@ fn raw_line(path: &str, offset: u64) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(line.trim_end()).unwrap_or(serde_json::Value::String(line)))
 }
 
-fn table(header: &[&str]) -> Table {
+pub(crate) fn table(header: &[&str]) -> Table {
     let mut t = Table::new();
     t.load_style(UTF8_FULL_CONDENSED)
         .set_header(header.to_vec());
@@ -1138,7 +1256,7 @@ fn human_tokens(n: u64) -> String {
     }
 }
 
-fn hhmm(ts_ms: i64) -> String {
+pub(crate) fn hhmm(ts_ms: i64) -> String {
     let s = ts_ms.div_euclid(1000).rem_euclid(86_400);
     format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
 }

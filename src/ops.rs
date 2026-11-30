@@ -675,3 +675,96 @@ pub fn hook_install(agm_exe: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+// ---------- workflow ----------
+
+pub fn workflow_submit(
+    store: &Store,
+    cfg: &Config,
+    git: &dyn agmag::git::Git,
+    req: &agmag::workflow::SubmitReq,
+    actor: &str,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    let row = agmag::workflow::submit(store, cfg, git, req, actor, now)?;
+    if json_out {
+        return print_json(&row);
+    }
+    println!("Submitted {} (state {})", row.task_id, row.state);
+    Ok(())
+}
+
+pub fn workflow_ls(store: &Store, active_only: bool, json_out: bool) -> Result<()> {
+    let rows = agmag::workflow::list(store, active_only)?;
+    if json_out {
+        return print_json(&rows);
+    }
+    let mut t = crate::table(&["task", "tier", "attempt", "state", "terminal", "updated"]);
+    for r in &rows {
+        t.add_row(vec![
+            r.task_id.clone(),
+            r.tier.clone(),
+            r.attempt.to_string(),
+            r.state.clone(),
+            r.terminal.clone().unwrap_or_default(),
+            crate::hhmm(r.updated_ms),
+        ]);
+    }
+    println!("{t}");
+    Ok(())
+}
+
+pub fn workflow_show(store: &Store, task_id: &str, json_out: bool) -> Result<()> {
+    let row = store
+        .task_run(task_id)?
+        .with_context(|| format!("unknown workflow task {task_id}"))?;
+    if json_out {
+        return print_json(&row);
+    }
+    // Serialize once so every field (including last_error) is shown without a hand-written list.
+    let value = serde_json::to_value(&row)?;
+    let mut t = crate::table(&["field", "value"]);
+    if let Some(obj) = value.as_object() {
+        for (k, v) in obj {
+            let text = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            t.add_row(vec![k.clone(), text]);
+        }
+    }
+    println!("{t}");
+    Ok(())
+}
+
+pub fn workflow_resume(
+    store: &Store,
+    task_id: &str,
+    actor: &str,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    let row = agmag::workflow::resume(store, task_id, actor, now)?;
+    if json_out {
+        return print_json(&row);
+    }
+    println!("Resumed {} (state {})", row.task_id, row.state);
+    Ok(())
+}
+
+pub fn workflow_cancel(
+    store: &Store,
+    task_id: &str,
+    actor: &str,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    let row = agmag::workflow::cancel(store, task_id, actor, now)?;
+    if json_out {
+        return print_json(&row);
+    }
+    println!("Cancelled {} (state {})", row.task_id, row.state);
+    Ok(())
+}

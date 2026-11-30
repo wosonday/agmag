@@ -691,6 +691,12 @@ fn cli_help_is_english_for_every_command() {
         &["hook", "install"],
         &["sys"],
         &["tui"],
+        &["workflow"],
+        &["workflow", "submit"],
+        &["workflow", "ls"],
+        &["workflow", "show"],
+        &["workflow", "resume"],
+        &["workflow", "cancel"],
     ];
     for command in commands {
         let mut args = command.to_vec();
@@ -1246,4 +1252,140 @@ fn approval_check_normalizes_action_lane_and_task() {
     assert_eq!(v["action"], "spawn_worker");
     assert_eq!(v["lane"], "lane-a");
     assert_eq!(v["task"], "task-a");
+}
+
+/// Real git repo with one commit, for `workflow submit` (needs a HEAD to resolve).
+fn workflow_repo(tmp: &Path) -> String {
+    let repo = tmp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    git(&["config", "user.name", "t"]);
+    fs::write(repo.join("a.txt"), "1").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    repo.to_string_lossy().into_owned()
+}
+
+#[test]
+fn cli_workflow_submit_ls_show_cancel() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let submit = json(&agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "git --version",
+            "--json",
+        ],
+        &[],
+    ));
+    assert_eq!(submit["task_id"], "abc");
+    assert_eq!(submit["state"], "queued");
+
+    let rows = json(&agm_env(tmp.path(), &["workflow", "ls", "--json"], &[]));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+
+    let shown = json(&agm_env(
+        tmp.path(),
+        &["workflow", "show", "abc", "--json"],
+        &[],
+    ));
+    assert_eq!(shown["gate_cmd"], "git --version");
+
+    let out = agm_env(tmp.path(), &["workflow", "cancel", "abc"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let rows = json(&agm_env(tmp.path(), &["workflow", "ls", "--json"], &[]));
+    assert!(rows.as_array().unwrap().is_empty());
+    let rows = json(&agm_env(
+        tmp.path(),
+        &["workflow", "ls", "--all", "--json"],
+        &[],
+    ));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["state"], "cancelled");
+}
+
+#[test]
+fn cli_workflow_resume_rejects_queued() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let submitted = agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "git --version",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let out = agm_env(tmp.path(), &["workflow", "resume", "abc"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("abc"), "{err}");
+}
+
+#[test]
+fn cli_workflow_submit_rejects_prose_gate() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "Run the checks",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows = json(&agm_env(
+        tmp.path(),
+        &["workflow", "ls", "--all", "--json"],
+        &[],
+    ));
+    assert!(rows.as_array().unwrap().is_empty());
 }

@@ -281,6 +281,8 @@ pub struct WorkflowCfg {
     pub reviewer_template: String,
     pub docs_template: String,
     pub default_gate: String,
+    #[serde(default)]
+    pub gate_allow: Vec<String>,
     pub block_lint_bypass: bool,
     pub retire_workers: bool,
     pub max_review_rounds: u32,
@@ -298,6 +300,7 @@ impl Default for WorkflowCfg {
             reviewer_template: "reviewer".into(),
             docs_template: String::new(),
             default_gate: String::new(),
+            gate_allow: Vec::new(),
             block_lint_bypass: true,
             retire_workers: true,
             max_review_rounds: 3,

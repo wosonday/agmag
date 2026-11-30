@@ -57,6 +57,14 @@ fn cli_ls_json() {
 }
 
 #[test]
+fn version_flag_reports_release_version() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["--version"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.6.0");
+}
+
+#[test]
 fn cost_json_unknown_model_null_usd() {
     let tmp = sandbox(Some("mystery-1"));
     let v = json(&agm(
@@ -112,6 +120,67 @@ fn cli_log_json_returns_turns() {
         v.as_array().unwrap().last().unwrap()["summary"],
         "chào bạn lần nữa"
     );
+}
+
+#[test]
+fn cli_log_grep_json() {
+    let tmp = sandbox(None);
+    let sent = agm_env(
+        tmp.path(),
+        &[
+            "send",
+            "user",
+            "--type",
+            "BÁO CÁO",
+            "--task",
+            "abc",
+            "hello",
+            "world",
+        ],
+        &[],
+    );
+    assert!(
+        sent.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let v = json(&agm(tmp.path(), &["log", "--grep", "hello", "--json"]));
+    let hits = v.as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["source"], "message");
+    assert_eq!(hits[0]["text"], "hello world");
+}
+
+#[test]
+fn cli_log_rejects_session_with_filters_and_requires_one() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["log", "s-1", "--grep", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let out = agm(tmp.path(), &["log"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+
+    // Session-only form is unchanged from 0.5.0.
+    let v = json(&agm(tmp.path(), &["log", "s-1", "--json"]));
+    assert!(!v.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_log_search_does_not_scan() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["log", "--grep", "x", "--json"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    let sessions: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0, "log search must not scan log files");
 }
 
 fn agm_env(tmp: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -828,6 +897,12 @@ fn cli_help_is_english_for_every_command() {
         &["skills"],
         &["skills", "ls"],
         &["skills", "resolve"],
+        &["workflow"],
+        &["workflow", "submit"],
+        &["workflow", "ls"],
+        &["workflow", "show"],
+        &["workflow", "resume"],
+        &["workflow", "cancel"],
     ];
     for command in commands {
         let mut args = command.to_vec();
@@ -1383,4 +1458,191 @@ fn approval_check_normalizes_action_lane_and_task() {
     assert_eq!(v["action"], "spawn_worker");
     assert_eq!(v["lane"], "lane-a");
     assert_eq!(v["task"], "task-a");
+}
+
+/// Real git repo with one commit, for `workflow submit` (needs a HEAD to resolve).
+fn workflow_repo(tmp: &Path) -> String {
+    let repo = tmp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    git(&["config", "user.name", "t"]);
+    fs::write(repo.join("a.txt"), "1").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    repo.to_string_lossy().into_owned()
+}
+
+#[test]
+fn cli_workflow_submit_ls_show_cancel() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[workflow]\ndefault_gate = 'git --version'\n",
+    )
+    .unwrap();
+    let submit = json(&agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "git --version",
+            "--json",
+        ],
+        &[],
+    ));
+    assert_eq!(submit["task_id"], "abc");
+    assert_eq!(submit["state"], "queued");
+
+    let rows = json(&agm_env(tmp.path(), &["workflow", "ls", "--json"], &[]));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+
+    let shown = json(&agm_env(
+        tmp.path(),
+        &["workflow", "show", "abc", "--json"],
+        &[],
+    ));
+    assert_eq!(shown["gate_cmd"], "git --version");
+
+    let out = agm_env(tmp.path(), &["workflow", "cancel", "abc"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let rows = json(&agm_env(tmp.path(), &["workflow", "ls", "--json"], &[]));
+    assert!(rows.as_array().unwrap().is_empty());
+    let rows = json(&agm_env(
+        tmp.path(),
+        &["workflow", "ls", "--all", "--json"],
+        &[],
+    ));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["state"], "cancelled");
+}
+
+#[test]
+fn cli_workflow_resume_rejects_queued() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[workflow]\ndefault_gate = 'git --version'\n",
+    )
+    .unwrap();
+    let submitted = agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "git --version",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let out = agm_env(tmp.path(), &["workflow", "resume", "abc"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("abc"), "{err}");
+}
+
+#[test]
+fn cli_workflow_submit_from_non_tty_rejects_unlisted_gate() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "echo custom",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("gate command not allow-listed for agent callers: echo custom"),
+        "{err}"
+    );
+    let rows = json(&agm_env(
+        tmp.path(),
+        &["workflow", "ls", "--all", "--json"],
+        &[],
+    ));
+    assert!(rows.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_workflow_submit_rejects_prose_gate() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[workflow]\ngate_allow = ['Run the checks']\n",
+    )
+    .unwrap();
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "workflow",
+            "submit",
+            "abc",
+            "--repo",
+            &repo,
+            "--gate",
+            "Run the checks",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("gate command not found: Run the checks"),
+        "{err}"
+    );
+    let rows = json(&agm_env(
+        tmp.path(),
+        &["workflow", "ls", "--all", "--json"],
+        &[],
+    ));
+    assert!(rows.as_array().unwrap().is_empty());
 }

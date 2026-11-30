@@ -1,0 +1,136 @@
+//! Search across actions, messages and workflow errors for `agm log --grep`.
+
+use anyhow::Result;
+use rusqlite::{Row, params_from_iter, types::Value};
+
+use crate::actions::kind_from_english;
+use crate::store::Store;
+use crate::workflow::WORKFLOW_ACTOR;
+
+#[derive(Debug, Clone, Default)]
+pub struct LogQuery {
+    pub grep: Option<String>,
+    pub task: Option<String>,
+    pub kind: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LogHit {
+    pub ts_ms: i64,
+    pub source: String,
+    pub kind: String,
+    pub actor: String,
+    pub target: String,
+    pub task: Option<String>,
+    pub text: String,
+    pub ok: Option<bool>,
+}
+
+/// Substring pattern for SQLite `LIKE ... ESCAPE '\'`.
+pub fn like_pattern(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+fn where_clause(parts: &[String]) -> String {
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", parts.join(" AND "))
+    }
+}
+
+fn like_part(idx: usize, text: &str, target: &str, kind: &str) -> String {
+    let p = format!("?{idx}");
+    format!(
+        "({text} LIKE {p} ESCAPE '\\' OR {target} LIKE {p} ESCAPE '\\' OR {kind} LIKE {p} ESCAPE '\\')"
+    )
+}
+
+fn hit_from(r: &Row) -> rusqlite::Result<LogHit> {
+    Ok(LogHit {
+        ts_ms: r.get(0)?,
+        source: r.get(1)?,
+        kind: r.get(2)?,
+        actor: r.get(3)?,
+        target: r.get(4)?,
+        task: r.get(5)?,
+        text: r.get(6)?,
+        ok: r.get::<_, Option<i64>>(7)?.map(|v| v != 0),
+    })
+}
+
+/// One `UNION ALL` statement over the three log sources; all filters are ANDed.
+pub fn search(store: &Store, q: &LogQuery) -> Result<Vec<LogHit>> {
+    let mut binds: Vec<Value> = Vec::new();
+    let mut next = 1usize;
+
+    let grep_idx = q.grep.as_ref().map(|g| {
+        let i = next;
+        next += 1;
+        binds.push(Value::Text(like_pattern(g)));
+        i
+    });
+    let task_idx = q.task.as_ref().map(|t| {
+        let i = next;
+        next += 1;
+        binds.push(Value::Text(t.clone()));
+        i
+    });
+    let kind_idx = q.kind.as_ref().map(|k| {
+        let i = next;
+        next += 1;
+        // English aliases map to the stored code; other kinds compare case-insensitively.
+        binds.push(Value::Text(kind_from_english(k).unwrap_or(k).to_string()));
+        i
+    });
+    let limit_idx = next;
+    binds.push(Value::Integer(q.limit as i64));
+
+    let mut actions = Vec::new();
+    let mut messages = Vec::new();
+    let mut workflow = vec!["last_error IS NOT NULL".to_string()];
+    if let Some(i) = grep_idx {
+        actions.push(like_part(i, "detail", "target", "kind"));
+        messages.push(like_part(i, "text", "to_t", "kind"));
+        workflow.push(like_part(i, "last_error", "task_id", "state"));
+    }
+    if let Some(i) = task_idx {
+        actions.push(format!(
+            "(target = ?{i} OR detail LIKE '%task=' || ?{i} || ' %')"
+        ));
+        messages.push(format!("task = ?{i}"));
+        workflow.push(format!("task_id = ?{i}"));
+    }
+    if let Some(i) = kind_idx {
+        actions.push(format!("UPPER(kind) = UPPER(?{i})"));
+        messages.push(format!("UPPER(kind) = UPPER(?{i})"));
+        workflow.push(format!("UPPER(state) = UPPER(?{i})"));
+    }
+
+    let sql = format!(
+        "SELECT ts_ms, source, kind, actor, target, task, text, ok FROM (
+             SELECT ts_ms, 'action' AS source, kind, actor, target, NULL AS task,
+                    detail AS text, ok FROM actions{}
+             UNION ALL
+             SELECT ts_ms, 'message' AS source, kind, from_t AS actor, to_t AS target,
+                    task, text, NULL AS ok FROM messages{}
+             UNION ALL
+             SELECT updated_ms AS ts_ms, 'workflow' AS source, state AS kind,
+                    '{actor}' AS actor, task_id AS target, task_id AS task,
+                    last_error AS text, NULL AS ok FROM task_runs{}
+         ) ORDER BY ts_ms DESC LIMIT ?{limit_idx}",
+        where_clause(&actions),
+        where_clause(&messages),
+        where_clause(&workflow),
+        actor = WORKFLOW_ACTOR,
+    );
+
+    let mut stmt = store.conn().prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(binds.iter()), hit_from)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}

@@ -74,16 +74,25 @@ enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
-    /// Show conversation turns for a session ID prefix
+    /// Show conversation turns for a session ID prefix, or search actions, messages and workflow errors
     Log {
-        /// Session ID or unique prefix
-        session: String,
-        /// Maximum number of turns to show
+        /// Session ID or unique prefix (omit to search with --grep/--task/--kind)
+        session: Option<String>,
+        /// Maximum number of results to show
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Print each turn's original log line (Codex/Claude only)
         #[arg(long)]
         full: bool,
+        /// Search actions, messages and workflow errors for this substring
+        #[arg(long)]
+        grep: Option<String>,
+        /// Filter by task ID
+        #[arg(long)]
+        task: Option<String>,
+        /// Filter by kind (English message aliases accepted)
+        #[arg(long)]
+        kind: Option<String>,
     },
     /// Monitor hc events, scan logs, link terminals, enforce budgets, and rotate workers
     Daemon {
@@ -282,6 +291,73 @@ enum Cmd {
         /// Refresh interval in seconds
         #[arg(long, default_value_t = 2)]
         refresh: u64,
+    },
+    /// Manage deterministic workflow runs (submit, list, show, resume, cancel)
+    Workflow {
+        #[command(subcommand)]
+        cmd: WorkflowCmd,
+    },
+}
+
+// clap owns every arg value; boxing just to shrink the variant would complicate parsing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum WorkflowCmd {
+    /// Submit a task to the workflow queue
+    Submit {
+        /// Task ID (lowercase letters, digits, '-' and '_')
+        task_id: String,
+        /// Absolute path to the main checkout
+        #[arg(long)]
+        repo: String,
+        /// Path to the task file (default: <repo>/.agents/tasks/<id>.md)
+        #[arg(long)]
+        task_file: Option<String>,
+        /// Gate command that verifies the task
+        #[arg(long)]
+        gate: Option<String>,
+        /// Tier: fast, mid, or strong
+        #[arg(long)]
+        tier: Option<String>,
+        /// Manager terminal to notify on completion
+        #[arg(long)]
+        manager: Option<String>,
+        /// Absolute path to the worktree
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Branch name for the worktree
+        #[arg(long)]
+        branch: Option<String>,
+        /// Base git ref for the worktree
+        #[arg(long)]
+        base: Option<String>,
+        /// Reviewer template name
+        #[arg(long)]
+        review_template: Option<String>,
+        /// Docs template name
+        #[arg(long)]
+        docs_template: Option<String>,
+    },
+    /// List workflow runs
+    Ls {
+        /// Include finished runs
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one workflow run
+    Show {
+        /// Task ID
+        task_id: String,
+    },
+    /// Resume a paused workflow run
+    Resume {
+        /// Task ID
+        task_id: String,
+    },
+    /// Cancel an active workflow run
+    Cancel {
+        /// Task ID
+        task_id: String,
     },
 }
 
@@ -505,7 +581,10 @@ fn run(cli: Cli) -> Result<()> {
                 default_since
             })
         }
-        Cmd::Quota { .. } | Cmd::Log { .. } => Some(now - SCAN_DAYS * DAY_MS),
+        Cmd::Quota { .. }
+        | Cmd::Log {
+            session: Some(_), ..
+        } => Some(now - SCAN_DAYS * DAY_MS),
         _ => None,
     };
     let stats = if let Some(since_ms) = scan_since_ms {
@@ -999,33 +1078,128 @@ fn run(cli: Cli) -> Result<()> {
             let rows = report::quota_with_config(&store, &cfg_loaded, now / 1000)?;
             emit(json, &rows, || print_quota(&rows, now / 1000))
         }
+        Cmd::Workflow { cmd } => match cmd {
+            WorkflowCmd::Submit {
+                task_id,
+                repo,
+                task_file,
+                gate,
+                tier,
+                manager,
+                worktree,
+                branch,
+                base,
+                review_template,
+                docs_template,
+            } => ops::workflow_submit(
+                &store,
+                &cfg()?,
+                &agmag::git::GitCli,
+                &agmag::workflow::SubmitReq {
+                    task_id,
+                    repo_cwd: repo,
+                    task_file,
+                    gate,
+                    tier,
+                    manager,
+                    worktree,
+                    branch,
+                    base,
+                    review_template,
+                    docs_template,
+                },
+                &ops::caller(&store, false, None)?,
+                json,
+                now,
+            ),
+            WorkflowCmd::Ls { all } => ops::workflow_ls(&store, !all, json),
+            WorkflowCmd::Show { task_id } => ops::workflow_show(&store, &task_id, json),
+            WorkflowCmd::Resume { task_id } => ops::workflow_resume(
+                &store,
+                &task_id,
+                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                json,
+                now,
+            ),
+            WorkflowCmd::Cancel { task_id } => ops::workflow_cancel(
+                &store,
+                &cfg()?,
+                &task_id,
+                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                json,
+                now,
+            ),
+        },
         Cmd::Log {
             session,
             limit,
             full,
+            grep,
+            task,
+            kind,
         } => {
-            let turns = report::turns(&store, &session, limit)?;
-            if full {
-                let (_, path) = report::resolve_session(&store, &session)?;
-                if path.starts_with("opencode://") || path.starts_with("agy://") {
-                    anyhow::bail!(
-                        "--full chỉ dùng cho phiên Codex/Claude (log jsonl); phiên này lưu trong CSDL của {}",
-                        path.split(':').next().unwrap_or("")
-                    );
+            let filtering = grep.is_some() || task.is_some() || kind.is_some();
+            if let Some(session) = session {
+                anyhow::ensure!(
+                    !filtering,
+                    "session and --grep/--task/--kind cannot be combined"
+                );
+                let turns = report::turns(&store, &session, limit)?;
+                if full {
+                    let (_, path) = report::resolve_session(&store, &session)?;
+                    if path.starts_with("opencode://") || path.starts_with("agy://") {
+                        anyhow::bail!(
+                            "--full chỉ dùng cho phiên Codex/Claude (log jsonl); phiên này lưu trong CSDL của {}",
+                            path.split(':').next().unwrap_or("")
+                        );
+                    }
+                    let raw = turns
+                        .iter()
+                        .map(|t| raw_line(&path, t.byte_offset))
+                        .collect::<Result<Vec<_>>>()?;
+                    emit(true, &raw, || {})
+                } else {
+                    emit(json, &turns, || {
+                        let mut t = table(&["time (UTC)", "role", "summary"]);
+                        for turn in &turns {
+                            t.add_row(vec![
+                                hhmm(turn.ts_ms),
+                                format!("{:?}", turn.role).to_lowercase(),
+                                turn.summary.clone(),
+                            ]);
+                        }
+                        println!("{t}");
+                    })
                 }
-                let raw = turns
-                    .iter()
-                    .map(|t| raw_line(&path, t.byte_offset))
-                    .collect::<Result<Vec<_>>>()?;
-                emit(true, &raw, || {})
             } else {
-                emit(json, &turns, || {
-                    let mut t = table(&["time (UTC)", "role", "summary"]);
-                    for turn in &turns {
+                anyhow::ensure!(
+                    filtering && !full,
+                    "usage: agm log <SESSION> | agm log --grep TEXT [--task ID] [--kind KIND]"
+                );
+                let hits = agmag::history::search(
+                    &store,
+                    &agmag::history::LogQuery {
+                        grep,
+                        task,
+                        kind,
+                        limit,
+                    },
+                )?;
+                emit(json, &hits, || {
+                    let mut t = table(&["time (UTC)", "source", "kind", "actor → target", "text"]);
+                    for h in &hits {
+                        let text = h.text.replace(['\r', '\n'], " ");
+                        let text = if text.chars().count() > 120 {
+                            format!("{}…", text.chars().take(119).collect::<String>())
+                        } else {
+                            text
+                        };
                         t.add_row(vec![
-                            hhmm(turn.ts_ms),
-                            format!("{:?}", turn.role).to_lowercase(),
-                            turn.summary.clone(),
+                            hhmm(h.ts_ms),
+                            h.source.clone(),
+                            h.kind.clone(),
+                            format!("{} → {}", h.actor, h.target),
+                            text,
                         ]);
                     }
                     println!("{t}");
@@ -1145,7 +1319,7 @@ fn raw_line(path: &str, offset: u64) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(line.trim_end()).unwrap_or(serde_json::Value::String(line)))
 }
 
-fn table(header: &[&str]) -> Table {
+pub(crate) fn table(header: &[&str]) -> Table {
     let mut t = Table::new();
     t.load_style(UTF8_FULL_CONDENSED)
         .set_header(header.to_vec());
@@ -1160,7 +1334,7 @@ fn human_tokens(n: u64) -> String {
     }
 }
 
-fn hhmm(ts_ms: i64) -> String {
+pub(crate) fn hhmm(ts_ms: i64) -> String {
     let s = ts_ms.div_euclid(1000).rem_euclid(86_400);
     format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
 }

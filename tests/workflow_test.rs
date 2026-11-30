@@ -1,24 +1,30 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
 
+use agmag::actions::Caller;
 use agmag::config::Config;
 use agmag::git::Git;
-use agmag::hc::{Hc, RunSpec};
-use agmag::store::Store;
+use agmag::hc::{Hc, HcFailure, RunSpec};
+use agmag::store::{MessageRow, Store, TaskRun};
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
-use agmag::workflow::{SubmitReq, cancel, list, resume, submit};
+use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit, submit_with_hc};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+
+const USER: Caller = Caller::User { confirmed: false };
 
 #[derive(Default)]
 struct WfHc {
     calls: RefCell<Vec<String>>,
+    runs: RefCell<Vec<RunSpec>>,
     terminals: RefCell<Vec<Value>>,
     apps: HashMap<String, String>,
     fail_ls: bool,
     fail_run: bool,
+    fail_send: bool,
 }
 
 impl Hc for WfHc {
@@ -54,18 +60,28 @@ impl Hc for WfHc {
             .iter()
             .find(|t| t["address"] == address)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing {address}"))
+            .ok_or_else(|| {
+                HcFailure {
+                    kind: "not_found".into(),
+                    message: format!("missing {address}"),
+                }
+                .into()
+            })
     }
 
     fn send(&self, address: &str, text: &str, _if_idle: bool, _force: bool) -> Result<Value> {
         self.calls
             .borrow_mut()
             .push(format!("send {address} {text}"));
+        if self.fail_send {
+            bail!("send failed");
+        }
         Ok(json!({}))
     }
 
     fn run(&self, spec: &RunSpec) -> Result<Value> {
         self.calls.borrow_mut().push(format!("run {spec:?}"));
+        self.runs.borrow_mut().push(spec.clone());
         if self.fail_run {
             bail!("run failed");
         }
@@ -100,6 +116,7 @@ struct WfGit {
     clean: Cell<bool>,
     diff: RefCell<String>,
     head: RefCell<String>,
+    head_on_clean_check: RefCell<Option<String>>,
     branch: RefCell<String>,
     worktree_adds: RefCell<Vec<(String, String, String, String)>>,
 }
@@ -110,6 +127,7 @@ impl Default for WfGit {
             clean: Cell::new(true),
             diff: RefCell::new(String::new()),
             head: RefCell::new("0123456789abcdef0123456789abcdef01234567".into()),
+            head_on_clean_check: RefCell::new(None),
             branch: RefCell::new("feat/abc".into()),
             worktree_adds: RefCell::new(Vec::new()),
         }
@@ -121,6 +139,9 @@ impl Git for WfGit {
         Ok(self.head.borrow().clone())
     }
     fn is_clean(&self, _cwd: &str) -> Result<bool> {
+        if let Some(head) = self.head_on_clean_check.take() {
+            self.head.replace(head);
+        }
         Ok(self.clean.get())
     }
     fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
@@ -132,7 +153,10 @@ impl Git for WfGit {
         }
         self.head(cwd)
     }
-    fn current_branch(&self, _cwd: &str) -> Result<String> {
+    fn current_branch(&self, cwd: &str) -> Result<String> {
+        if !Path::new(cwd).exists() {
+            bail!("missing worktree");
+        }
         Ok(self.branch.borrow().clone())
     }
     fn worktree_add(&self, repo: &str, path: &str, branch: &str, base: &str) -> Result<()> {
@@ -142,6 +166,7 @@ impl Git for WfGit {
             branch.into(),
             base.into(),
         ));
+        std::fs::create_dir_all(path)?;
         Ok(())
     }
     fn diff_since(&self, _cwd: &str, _base: &str) -> Result<String> {
@@ -149,18 +174,37 @@ impl Git for WfGit {
     }
 }
 
+#[derive(Clone, Default)]
+struct FakeGate(Rc<FakeGateState>);
+
 #[derive(Default)]
-struct FakeGate {
+struct FakeGateState {
     outcomes: RefCell<VecDeque<GateOutcome>>,
     starts: Cell<usize>,
+    sender: RefCell<Option<Sender<GateOutcome>>>,
+}
+
+impl FakeGate {
+    fn queue(&self, ok: bool, output: &str) {
+        self.0.outcomes.borrow_mut().push_back(GateOutcome {
+            ok,
+            output: output.into(),
+        });
+    }
+
+    fn starts(&self) -> usize {
+        self.0.starts.get()
+    }
 }
 
 impl GateExec for FakeGate {
     fn start(&self, _job: GateJob) -> Receiver<GateOutcome> {
-        self.starts.set(self.starts.get() + 1);
+        self.0.starts.set(self.starts() + 1);
         let (tx, rx) = mpsc::channel();
-        if let Some(outcome) = self.outcomes.borrow_mut().pop_front() {
+        if let Some(outcome) = self.0.outcomes.borrow_mut().pop_front() {
             tx.send(outcome).unwrap();
+        } else {
+            self.0.sender.replace(Some(tx));
         }
         rx
     }
@@ -209,7 +253,7 @@ fn submit_reads_task_file_and_defaults() -> Result<()> {
     let git = WfGit::default();
     let mut req = request(repo.path());
     req.gate = None;
-    let row = submit(&store, &Config::builtin(), &git, &req, "ceo", 100)?;
+    let row = submit(&store, &Config::builtin(), &git, &req, &USER, "ceo", 100)?;
     assert_eq!(row.state, "queued");
     assert_eq!(row.tier, "mid");
     assert_eq!(row.gate_cmd, "git --version");
@@ -263,7 +307,7 @@ fn submit_gate_precedence() -> Result<()> {
         let mut req = request(repo.path());
         req.gate = explicit.map(str::to_string);
         assert_eq!(
-            submit(&store, &cfg, &WfGit::default(), &req, "user", 1)?.gate_cmd,
+            submit(&store, &cfg, &WfGit::default(), &req, &USER, "user", 1)?.gate_cmd,
             expected
         );
     }
@@ -313,6 +357,7 @@ fn submit_rejects_bad_input() -> Result<()> {
                 &Config::builtin(),
                 &WfGit::default(),
                 &req,
+                &USER,
                 "user",
                 1
             )
@@ -327,6 +372,7 @@ fn submit_rejects_bad_input() -> Result<()> {
         &Config::builtin(),
         &WfGit::default(),
         &good,
+        &USER,
         "user",
         1,
     )?;
@@ -342,16 +388,16 @@ fn submit_refuses_active_duplicate_but_replaces_final() -> Result<()> {
     let cfg = Config::builtin();
     let git = WfGit::default();
     let req = request(repo.path());
-    let first = submit(&store, &cfg, &git, &req, "user", 1)?;
-    let err = submit(&store, &cfg, &git, &req, "user", 2).unwrap_err();
+    let first = submit(&store, &cfg, &git, &req, &USER, "user", 1)?;
+    let err = submit(&store, &cfg, &git, &req, &USER, "user", 2).unwrap_err();
     assert!(err.to_string().contains("queued"));
     assert_eq!(store.task_run("abc")?, Some(first));
-    cancel(&store, "abc", "user", 3)?;
+    cancel(&store, &cfg, &WfHc::default(), "abc", "user", 3)?;
     let mut invalid = request(repo.path());
     invalid.gate = None;
-    assert!(submit(&store, &cfg, &git, &invalid, "user", 4).is_err());
+    assert!(submit(&store, &cfg, &git, &invalid, &USER, "user", 4).is_err());
     assert_eq!(store.task_run("abc")?.unwrap().state, "cancelled");
-    let row = submit(&store, &cfg, &git, &req, "user", 5)?;
+    let row = submit(&store, &cfg, &git, &req, &USER, "user", 5)?;
     assert_eq!(row.state, "queued");
     assert_eq!(row.created_ms, 5);
     assert_eq!(
@@ -366,7 +412,10 @@ fn submit_refuses_active_duplicate_but_replaces_final() -> Result<()> {
     let mut ready = row;
     ready.state = "ready".into();
     assert!(store.cas_task_run(&ready, "queued")?);
-    assert_eq!(submit(&store, &cfg, &git, &req, "user", 6)?.state, "queued");
+    assert_eq!(
+        submit(&store, &cfg, &git, &req, &USER, "user", 6)?.state,
+        "queued"
+    );
     Ok(())
 }
 
@@ -375,19 +424,20 @@ fn resume_and_cancel_rules() -> Result<()> {
     let repo = tempfile::tempdir()?;
     let store = Store::open_in_memory()?;
     let hc = WfHc::default();
-    // Task 7 never receives these executors; no process work can be triggered.
+    let cfg = Config::builtin();
     let gate = FakeGate::default();
     let mut row = submit(
         &store,
-        &Config::builtin(),
+        &cfg,
         &WfGit::default(),
         &request(repo.path()),
+        &USER,
         "user",
         1,
     )?;
     assert!(resume(&store, "abc", "user", 2).is_err());
     assert!(resume(&store, "missing", "user", 2).is_err());
-    assert!(cancel(&store, "missing", "user", 2).is_err());
+    assert!(cancel(&store, &cfg, &hc, "missing", "user", 2).is_err());
     row.state = "paused".into();
     row.paused_from = Some("working".into());
     row.msg_seen_id = 42;
@@ -409,15 +459,15 @@ fn resume_and_cancel_rules() -> Result<()> {
     assert_eq!(resume(&store, "abc", "user", 5)?.state, "queued");
     row.state = "ready".into();
     assert!(store.cas_task_run(&row, "queued")?);
-    assert!(cancel(&store, "abc", "user", 6).is_err());
+    assert!(cancel(&store, &cfg, &hc, "abc", "user", 6).is_err());
     row.state = "working".into();
     row.terminal = Some("t1".into());
     assert!(store.cas_task_run(&row, "ready")?);
-    let cancelled = cancel(&store, "abc", "user", 7)?;
+    let cancelled = cancel(&store, &cfg, &hc, "abc", "user", 7)?;
     assert_eq!(cancelled.state, "cancelled");
     assert_eq!(cancelled.terminal.as_deref(), Some("t1"));
     assert_eq!(cancelled.updated_ms, 7);
-    assert!(cancel(&store, "abc", "user", 8).is_err());
+    assert!(cancel(&store, &cfg, &hc, "abc", "user", 8).is_err());
     assert!(list(&store, true)?.is_empty());
     assert_eq!(list(&store, false)?, vec![cancelled]);
     assert_eq!(
@@ -431,13 +481,13 @@ fn resume_and_cancel_rules() -> Result<()> {
         ]
     );
     assert!(hc.calls.borrow().is_empty());
-    assert_eq!(gate.starts.get(), 0);
+    assert_eq!(gate.starts(), 0);
     Ok(())
 }
 
 #[test]
 fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
-    for operation in [resume, cancel] {
+    for cancelling in [false, true] {
         let repo = tempfile::tempdir()?;
         let store = Store::open_in_memory()?;
         let mut row = submit(
@@ -445,6 +495,7 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
             &Config::builtin(),
             &WfGit::default(),
             &request(repo.path()),
+            &USER,
             "user",
             1,
         )?;
@@ -461,11 +512,1453 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
                SELECT RAISE(IGNORE);
              END;",
         )?;
-        let winner = operation(&store, "abc", "user", 2)?;
+        let winner = if cancelling {
+            cancel(
+                &store,
+                &Config::builtin(),
+                &WfHc::default(),
+                "abc",
+                "user",
+                2,
+            )?
+        } else {
+            resume(&store, "abc", "user", 2)?
+        };
         assert_eq!(winner.state, "needs_attention");
         assert_eq!(winner.updated_ms, 99);
         assert_eq!(store.task_run("abc")?, Some(winner));
         assert_eq!(action_kinds(&store), ["workflow_submit"]);
     }
     Ok(())
+}
+
+fn queued(store: &Store, cfg: &Config, git: &WfGit, root: &Path, id: &str) -> Result<TaskRun> {
+    let mut req = request(root);
+    req.task_id = id.into();
+    req.worktree = Some(root.join("wt").join(id).to_str().unwrap().into());
+    submit(store, cfg, git, &req, &USER, "ceo", 1)
+}
+
+fn spawning(store: &Store, mut row: TaskRun, role: &str, name: &str) -> Result<TaskRun> {
+    row.state = "spawning".into();
+    row.spawn_role = Some(role.into());
+    row.spawn_name = Some(name.into());
+    row.spawn_seq = if role == "worker" { 1 } else { 2 };
+    assert!(store.cas_task_run(&row, "queued")?);
+    Ok(row)
+}
+
+fn engine() -> Engine {
+    Engine::new(Box::new(FakeGate::default()))
+}
+
+#[test]
+fn queued_creates_worktree_and_spawns_worker() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let text = "tier: mid\nverify: git --version\n";
+    task_file(root.path(), text);
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(
+        *git.worktree_adds.borrow(),
+        vec![(
+            row.repo_cwd,
+            row.worktree_path.clone(),
+            "feat/abc".into(),
+            row.base_sha
+        )]
+    );
+    let runs = hc.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].name.as_deref(), Some("wf-abc-w1"));
+    assert_eq!(runs[0].cwd.as_deref(), Some(row.worktree_path.as_str()));
+    assert_eq!(runs[0].argv[0], "worker-mid");
+    assert_eq!(runs[0].labels["agm.task"], "abc");
+    assert_eq!(runs[0].labels["agm.role"], "worker");
+    assert!(runs[0].argv[1].contains("abc"));
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal.as_deref(), Some("t1"));
+    assert_eq!(row.spawn_name, None);
+    assert_eq!(row.spawn_role, None);
+    assert_eq!((row.spawn_seq, row.stage_ms, row.updated_ms), (1, 10, 10));
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&row.worktree_path).join(".agents/tasks/abc.md"))?,
+        text
+    );
+    assert!(action_kinds(&store).contains(&"workflow_spawn".into()));
+    Ok(())
+}
+
+#[test]
+fn existing_worktree_on_same_branch_is_reused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::create_dir_all(&row.worktree_path)?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert!(git.worktree_adds.borrow().is_empty());
+    assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+    Ok(())
+}
+
+#[test]
+fn worktree_on_other_branch_needs_attention() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    *git.branch.borrow_mut() = "other".into();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::create_dir_all(&row.worktree_path)?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("queued"));
+    assert!(row.last_error.unwrap().contains("other"));
+    assert!(hc.runs.borrow().is_empty());
+    assert!(git.worktree_adds.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn fan_out_respects_max_workers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 2;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    for id in ["abc", "def", "ghi"] {
+        queued(&store, &cfg, &git, root.path(), id)?;
+    }
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(hc.runs.borrow().len(), 2);
+    assert_eq!(store.task_run("ghi")?.unwrap().state, "spawning");
+    store.finish_terminal("t1", None, 11)?;
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    assert_eq!(hc.runs.borrow().len(), 3);
+    assert_eq!(store.task_run("ghi")?.unwrap().state, "working");
+    Ok(())
+}
+
+#[test]
+fn reviewer_spawn_ignores_worker_slots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 1;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    store.upsert_terminal(&agmag::hc::terminal_row_from(&json!({
+        "address": "busy", "state": "live", "labels": {"agm.role": " WORKER "}
+    })))?;
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "reviewer", "wf-abc-r2")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    let runs = hc.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].name.as_deref(), Some("wf-abc-r2"));
+    assert_eq!(runs[0].argv[0], "reviewer");
+    assert_eq!(runs[0].labels["agm.role"], "reviewer");
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "reviewing");
+    assert_eq!(row.stage_terminal.as_deref(), Some("t1"));
+    Ok(())
+}
+
+#[test]
+fn policy_off_does_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    store.set_setting("policy", "off")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?, Some(row));
+    assert!(hc.calls.borrow().is_empty());
+    assert!(git.worktree_adds.borrow().is_empty());
+    Ok(())
+}
+
+fn crash_adoption(from_store: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 1;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    let terminal = json!({"address": "t7", "name": "wf-abc-w1", "state": "live"});
+    if from_store {
+        let mut row = agmag::hc::terminal_row_from(&terminal);
+        row.role = Some("worker".into());
+        store.upsert_terminal(&row)?;
+    } else {
+        hc.terminals.borrow_mut().push(terminal);
+    }
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert!(hc.runs.borrow().is_empty());
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal.as_deref(), Some("t7"));
+    if !from_store {
+        let terminal = store.terminal("t7")?.unwrap();
+        assert_eq!(terminal.task.as_deref(), Some("abc"));
+        assert_eq!(terminal.role.as_deref(), Some("worker"));
+    }
+    Ok(())
+}
+
+#[test]
+fn crash_after_spawn_adopts_from_store() -> Result<()> {
+    crash_adoption(true)
+}
+
+#[test]
+fn crash_after_spawn_adopts_from_hc_ls() -> Result<()> {
+    crash_adoption(false)
+}
+
+#[test]
+fn hc_ls_error_waits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc {
+        fail_ls: true,
+        ..Default::default()
+    };
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert!(hc.runs.borrow().is_empty());
+    assert_eq!(store.task_run("abc")?.unwrap().state, "spawning");
+    Ok(())
+}
+
+#[test]
+fn new_engine_never_respawns() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    let mut a = engine();
+    a.tick(&store, &cfg, &hc, &git, 10)?;
+    drop(a);
+    let mut b = engine();
+    for now in 11..14 {
+        b.tick(&store, &cfg, &hc, &git, now)?;
+    }
+    assert_eq!(hc.runs.borrow().len(), 1);
+    assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+    Ok(())
+}
+
+fn run_happy_path(restart_after_tick: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let gate = FakeGate::default();
+    let mut engine = Engine::new(Box::new(gate.clone()));
+    let mut tick = |now| -> Result<TaskRun> {
+        engine.tick(&store, &cfg, &hc, &git, now)?;
+        if restart_after_tick {
+            engine = Engine::new(Box::new(gate.clone()));
+        }
+        Ok(store.task_run("abc")?.unwrap())
+    };
+
+    assert_eq!(
+        queued(&store, &cfg, &git, root.path(), "abc")?.state,
+        "queued"
+    );
+    let worker = tick(10)?;
+    assert_eq!(worker.state, "working");
+    report(&store, worker.terminal.as_deref().unwrap(), "BÁO CÁO")?;
+    assert_eq!(tick(11)?.state, "gate_checking");
+
+    gate.queue(true, "ok");
+    let reviewer = tick(12)?;
+    assert_eq!(reviewer.state, "reviewing");
+    assert_eq!(reviewer.attempt, 1);
+    report(&store, reviewer.stage_terminal.as_deref().unwrap(), "ĐẠT")?;
+    assert_eq!(tick(13)?.state, "ready");
+    assert_eq!(tick(14)?.state, "ready");
+
+    let runs = hc.runs.borrow();
+    let names: Vec<_> = runs.iter().map(|run| run.name.as_deref()).collect();
+    assert_eq!(names, [Some("wf-abc-w1"), Some("wf-abc-r2")]);
+    assert_eq!(gate.starts(), 1);
+    let inbox = store.inbox(false)?;
+    let ready: Vec<_> = inbox
+        .iter()
+        .filter(|item| item.source == "workflow" && item.kind.as_deref() == Some("ready"))
+        .collect();
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].text.contains("abc"));
+    Ok(())
+}
+
+#[test]
+fn happy_path_end_to_end() -> Result<()> {
+    run_happy_path(false)
+}
+
+#[test]
+fn restart_at_every_step_never_double_spawns() -> Result<()> {
+    run_happy_path(true)
+}
+
+#[test]
+fn crash_between_cas_and_run() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::create_dir_all(&row.worktree_path)?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    assert!(store.terminals(false)?.is_empty());
+    assert!(hc.ls(false)?.is_empty());
+
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    engine().tick(&store, &cfg, &hc, &git, 11)?;
+
+    let runs = hc.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].name.as_deref(), Some("wf-abc-w1"));
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal.as_deref(), Some("t1"));
+    assert_eq!(row.spawn_seq, 1);
+    Ok(())
+}
+
+#[test]
+fn two_runs_in_parallel_progress_independently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 2;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let gate = FakeGate::default();
+    let mut engine = Engine::new(Box::new(gate.clone()));
+    let row = |id| -> Result<TaskRun> { Ok(store.task_run(id)?.unwrap()) };
+    let send = |task: &str, from: &str, kind: &str| {
+        store.add_message(&MessageRow {
+            from: from.into(),
+            to: "user".into(),
+            kind: kind.into(),
+            task: Some(task.into()),
+            status: "inbox".into(),
+            ..Default::default()
+        })
+    };
+
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    queued(&store, &cfg, &git, root.path(), "def")?;
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    let first = row("abc")?;
+    let second = row("def")?;
+    assert_eq!(first.state, "working");
+    assert_eq!(second.state, "working");
+    assert_ne!(first.terminal, second.terminal);
+
+    send("abc", first.terminal.as_deref().unwrap(), "BÁO CÁO")?;
+    engine.tick(&store, &cfg, &hc, &git, 11)?;
+    assert_eq!(row("abc")?.state, "gate_checking");
+    assert_eq!(row("def")?.state, "working");
+    gate.queue(true, "ok");
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    let first = row("abc")?;
+    assert_eq!(first.state, "reviewing");
+    assert_eq!(row("def")?.attempt, 0);
+
+    send("abc", first.stage_terminal.as_deref().unwrap(), "ĐẠT")?;
+    send("def", second.terminal.as_deref().unwrap(), "BÁO CÁO")?;
+    engine.tick(&store, &cfg, &hc, &git, 13)?;
+    assert_eq!(row("abc")?.state, "ready");
+    assert_eq!(row("def")?.state, "gate_checking");
+    gate.queue(true, "ok");
+    engine.tick(&store, &cfg, &hc, &git, 14)?;
+    let second = row("def")?;
+    assert_eq!(second.state, "reviewing");
+    assert_eq!(second.attempt, 1);
+    assert_ne!(first.stage_terminal, second.stage_terminal);
+
+    send("def", second.stage_terminal.as_deref().unwrap(), "ĐẠT")?;
+    engine.tick(&store, &cfg, &hc, &git, 15)?;
+    assert_eq!(row("abc")?.state, "ready");
+    assert_eq!(row("def")?.state, "ready");
+    assert_eq!(hc.runs.borrow().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn classify_spawn_error_detects_brief_undelivered() {
+    use agmag::workflow::engine::{SpawnError, classify_spawn_error};
+    let err = anyhow::Error::from(agmag::actions::BriefUndelivered {
+        address: "t5".into(),
+        detail: "x".into(),
+    })
+    .context("wrapped");
+    match classify_spawn_error(&err) {
+        SpawnError::Undelivered { address, detail } => {
+            assert_eq!(address, "t5");
+            assert_eq!(detail, "x");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(classify_spawn_error(&anyhow::anyhow!("other")),
+        SpawnError::Other(msg) if msg.contains("other")));
+}
+
+#[test]
+fn spawn_error_needs_attention_with_spawning_resume() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let mut hc = WfHc {
+        fail_run: true,
+        ..Default::default()
+    };
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert_eq!(row.spawn_name.as_deref(), Some("wf-abc-w1"));
+    assert!(store.inbox(true)?.iter().any(|i| i.source == "workflow"));
+    hc.fail_run = false;
+    resume(&store, "abc", "ceo", 11)?;
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "working");
+    assert_eq!(hc.runs.borrow().len(), 2);
+    assert!(
+        hc.runs
+            .borrow()
+            .iter()
+            .all(|r| r.name.as_deref() == Some("wf-abc-w1"))
+    );
+    Ok(())
+}
+
+#[test]
+fn losing_spawning_cas_never_runs_or_logs_a_spawn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    store.conn().execute_batch(
+        "CREATE TRIGGER winning_cancel BEFORE UPDATE ON task_runs
+         WHEN NEW.state = 'spawning'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = OLD.task_id;
+           SELECT RAISE(IGNORE);
+         END;",
+    )?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "cancelled");
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(action_kinds(&store), ["workflow_submit"]);
+    Ok(())
+}
+
+#[test]
+fn per_run_error_does_not_stop_other_runs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let file = task_file(root.path(), "task");
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::remove_file(file)?;
+    queued(&store, &cfg, &git, root.path(), "def")?;
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().state, "queued");
+    assert_eq!(store.task_run("def")?.unwrap().state, "working");
+    assert!(action_kinds(&store).contains(&"workflow_error".into()));
+    assert_eq!(hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn queued_retirement_obeys_app_and_config_guards() -> Result<()> {
+    for (app, enabled, killed) in [
+        (Some("opencode"), true, true),
+        (Some("claude-code"), true, false),
+        (Some("codex"), true, false),
+        (None, true, false),
+        (Some("opencode"), false, false),
+    ] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let mut cfg = Config::builtin();
+        cfg.workflow.retire_workers = enabled;
+        let git = WfGit::default();
+        let hc = WfHc::default();
+        let old = json!({
+            "address": "old", "state": "live", "status": {"app": app}
+        });
+        store.upsert_terminal(&agmag::hc::terminal_row_from(&old))?;
+        hc.terminals.borrow_mut().push(old);
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        row.terminal = Some("old".into());
+        assert!(store.cas_task_run(&row, "queued")?);
+        engine().tick(&store, &cfg, &hc, &git, 10)?;
+        assert_eq!(hc.calls.borrow().iter().any(|c| c == "kill old"), killed);
+        assert!(!hc.calls.borrow().iter().any(|c| c.starts_with("interrupt")));
+        assert_eq!(
+            store.terminal("old")?.unwrap().state,
+            if killed { "finished" } else { "live" }
+        );
+        assert!(store.inbox(true)?.iter().all(|i| i.source != "request"));
+    }
+    Ok(())
+}
+
+#[test]
+fn attention_notifies_manager_but_never_sends_to_user() -> Result<()> {
+    for manager in ["ceo", "user"] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        let hc = WfHc {
+            fail_run: true,
+            ..Default::default()
+        };
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        row.manager = Some(manager.into());
+        assert!(store.cas_task_run(&row, "queued")?);
+        engine().tick(&store, &cfg, &hc, &git, 10)?;
+        let count: i64 = store.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_t = ?1",
+            [manager],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, if manager == "user" { 0 } else { 1 });
+        assert_eq!(
+            store
+                .inbox(true)?
+                .iter()
+                .filter(|i| i.source == "workflow")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+struct GateFixture {
+    store: Store,
+    cfg: Config,
+    git: WfGit,
+    hc: WfHc,
+    gate: FakeGate,
+    engine: Engine,
+    now: i64,
+    _root: tempfile::TempDir,
+}
+
+impl GateFixture {
+    fn new(tier: &str, app: &str) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        let hc = WfHc {
+            apps: HashMap::from([(format!("worker-{tier}"), app.into())]),
+            ..Default::default()
+        };
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        row.tier = tier.into();
+        assert!(store.cas_task_run(&row, "queued")?);
+        let gate = FakeGate::default();
+        let mut f = Self {
+            store,
+            cfg,
+            git,
+            hc,
+            engine: Engine::new(Box::new(gate.clone())),
+            gate,
+            now: 10,
+            _root: root,
+        };
+        f.tick()?;
+        assert_eq!(f.row()?.state, "working");
+        Ok(f)
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.now += 1;
+        self.engine
+            .tick(&self.store, &self.cfg, &self.hc, &self.git, self.now)
+    }
+
+    fn row(&self) -> Result<TaskRun> {
+        Ok(self.store.task_run("abc")?.unwrap())
+    }
+
+    fn enter_gate(&mut self) -> Result<()> {
+        report(&self.store, "t1", "BÁO CÁO")?;
+        self.tick()?;
+        assert_eq!(self.row()?.state, "gate_checking");
+        Ok(())
+    }
+
+    fn pass_gate(&mut self) -> Result<()> {
+        self.enter_gate()?;
+        self.gate.queue(true, "ok");
+        self.tick()
+    }
+
+    fn fail_twice(&mut self) -> Result<()> {
+        for error in ["first failure", "second failure"] {
+            self.enter_gate()?;
+            self.gate.queue(false, error);
+            self.tick()?;
+        }
+        Ok(())
+    }
+}
+
+fn report(store: &Store, from: &str, kind: &str) -> Result<i64> {
+    stage_message(store, from, kind, "")
+}
+
+fn stage_message(store: &Store, from: &str, kind: &str, text: &str) -> Result<i64> {
+    store.add_message(&MessageRow {
+        from: from.into(),
+        to: "user".into(),
+        kind: kind.into(),
+        task: Some("abc".into()),
+        text: text.into(),
+        status: "inbox".into(),
+        ..Default::default()
+    })
+}
+
+const LINT_BYPASS_DIFF: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n+// eslint-disable-next-line";
+
+#[test]
+fn report_moves_to_gate_and_pass_spawns_reviewer() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    *f.git.head.borrow_mut() = "abcdef0123456789abcdef0123456789abcdef01".into();
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.attempt, 1);
+    assert_eq!(row.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    assert_eq!(row.state, "reviewing");
+    assert_eq!(row.stage_terminal.as_deref(), Some("t2"));
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs[1].name.as_deref(), Some("wf-abc-r2"));
+    assert_eq!(runs[1].labels["agm.role"], "reviewer");
+    Ok(())
+}
+
+#[test]
+fn finished_worker_goes_to_gate() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.row()?.attempt, 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn dirty_worktree_fails_gate_without_running_it() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.git.clean.set(false);
+    f.enter_gate()?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(f.gate.starts(), 0);
+    assert!(row.last_error.unwrap().contains("uncommitted"));
+    assert_eq!(row.tier_failures, 1);
+    Ok(())
+}
+
+#[test]
+fn eslint_disable_blocked_with_zero_llm_tokens() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.git.diff.replace(LINT_BYPASS_DIFF.into());
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 0);
+    assert!(
+        f.hc.runs
+            .borrow()
+            .iter()
+            .all(|r| r.labels["agm.role"] != "reviewer")
+    );
+    assert!(f.row()?.last_error.unwrap().contains("eslint-disable"));
+    let ok: bool = f.store.conn().query_row(
+        "SELECT ok FROM actions WHERE kind = 'workflow_gate' AND target = 'abc'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(!ok);
+    Ok(())
+}
+
+#[test]
+fn block_lint_bypass_false_skips_scan() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.block_lint_bypass = false;
+    f.git.diff.replace(LINT_BYPASS_DIFF.into());
+    f.enter_gate()?;
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn first_failure_sends_error_to_live_worker() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    let seen = f.store.max_message_id()?;
+    f.hc.calls.borrow_mut().clear();
+    f.gate.queue(false, "broken check");
+    f.tick()?;
+    assert!(f.hc.calls.borrow().iter().any(|call| {
+        call.starts_with("send t1 ")
+            && call.contains("[CHƯA ĐẠT] [ID abc]")
+            && call.contains("broken check")
+    }));
+    let feedback = f.store.messages(1)?.pop().unwrap();
+    assert_eq!(feedback.status, "sent");
+    assert_eq!(feedback.id, seen + 1);
+    assert_eq!(f.hc.calls.borrow().len(), 1);
+    assert_eq!(f.row()?.state, "working");
+    assert_eq!(f.row()?.msg_seen_id, seen);
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn gate_feedback_is_dropped_when_cancel_wins_the_cas() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    let seen = f.store.max_message_id()?;
+    f.hc.calls.borrow_mut().clear();
+    f.store.conn().execute_batch(
+        "CREATE TRIGGER winning_cancel BEFORE UPDATE ON task_runs
+         WHEN OLD.state = 'gate_checking' AND NEW.state != 'cancelled'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = OLD.task_id;
+           SELECT RAISE(IGNORE);
+         END;",
+    )?;
+    f.gate.queue(false, "broken check");
+    f.tick()?;
+    assert_eq!(f.row()?.attempt, 0);
+    assert_eq!(
+        f.store.max_message_id()?,
+        seen,
+        "feedback message was recorded"
+    );
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("send ")));
+    Ok(())
+}
+
+#[test]
+fn first_failure_with_dead_worker_respawns_same_tier() -> Result<()> {
+    let mut f = GateFixture::new("mid", "opencode")?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    f.tick()?;
+    f.gate.queue(false, "broken check");
+    f.tick()?;
+    assert_eq!(f.row()?.state, "queued");
+    assert!(
+        !f.hc
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("send t1 "))
+    );
+    f.tick()?;
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs[1].name.as_deref(), Some("wf-abc-w2"));
+    assert_eq!(runs[1].argv[0], "worker-mid");
+    assert!(runs[1].argv[1].contains("Previous attempt failed:"));
+    assert!(runs[1].argv[1].contains("broken check"));
+    Ok(())
+}
+
+#[test]
+fn two_failures_escalate_tier() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.fail_twice()?;
+    let row = f.row()?;
+    assert_eq!(row.tier, "mid");
+    assert_eq!(row.tier_failures, 0);
+    assert_eq!(row.state, "queued");
+    f.tick()?;
+    assert_eq!(f.hc.runs.borrow()[1].argv[0], "worker-mid");
+    let detail: String = f.store.conn().query_row(
+        "SELECT detail FROM actions WHERE kind = 'workflow_escalate'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(detail, "fast → mid");
+    Ok(())
+}
+
+#[test]
+fn strong_exhausted_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("strong", "opencode")?;
+    f.fail_twice()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("queued"));
+    assert_eq!(row.brief_extra.as_deref(), Some("second failure"));
+    assert!(f.store.inbox(true)?.iter().any(|i| {
+        i.source == "workflow" && i.text.contains("abc") && i.text.contains("resume")
+    }));
+    f.tick()?;
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn retire_kills_only_opencode() -> Result<()> {
+    for (app, killed) in [("opencode", true), ("claude-code", false), ("codex", false)] {
+        let mut f = GateFixture::new("fast", app)?;
+        f.fail_twice()?;
+        f.tick()?;
+        let calls = f.hc.calls.borrow();
+        assert_eq!(calls.iter().any(|c| c == "kill t1"), killed);
+        assert!(!calls.iter().any(|c| c.starts_with("interrupt")));
+        assert_eq!(
+            f.store.terminal("t1")?.unwrap().state,
+            if killed { "finished" } else { "live" }
+        );
+        assert!(f.store.inbox(true)?.iter().all(|i| i.source != "request"));
+    }
+    Ok(())
+}
+
+#[test]
+fn retire_disabled_never_kills() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.retire_workers = false;
+    f.fail_twice()?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill")));
+    Ok(())
+}
+
+#[test]
+fn retirement_requires_fresh_opencode_status() -> Result<()> {
+    for fresh_app in [None, Some("codex"), Some("opencode")] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.fail_twice()?;
+        let before = f.store.terminal("t1")?.unwrap();
+        let mut live = f.hc.terminals.borrow_mut();
+        if let Some(app) = fresh_app {
+            live[0]["status"]["app"] = json!(app);
+        } else {
+            live[0]["address"] = json!("unrelated");
+        }
+        drop(live);
+        f.tick()?;
+        let killed = fresh_app == Some("opencode");
+        assert_eq!(f.hc.calls.borrow().iter().any(|c| c == "kill t1"), killed);
+        let after = f.store.terminal("t1")?.unwrap();
+        if killed {
+            assert_eq!(after.state, "finished");
+        } else {
+            assert_eq!(after, before);
+            let detail: String = f.store.conn().query_row(
+                "SELECT detail FROM actions WHERE kind = 'retire_skipped' AND target = 't1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(detail.contains(fresh_app.unwrap_or("missing t1")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_gate_waits() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    for _ in 0..2 {
+        f.tick()?;
+        assert_eq!(f.row()?.state, "gate_checking");
+        assert_eq!(f.row()?.attempt, 0);
+        assert_eq!(f.gate.starts(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_restarted_after_engine_restart() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 2);
+    assert_eq!(f.row()?.attempt, 0);
+    f.gate
+        .0
+        .sender
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .send(GateOutcome {
+            ok: true,
+            output: "ok".into(),
+        })?;
+    f.tick()?;
+    assert_eq!(f.row()?.attempt, 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn review_pass_without_docs_goes_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let mut row = f.row()?;
+    row.manager = Some("ceo".into());
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.pass_gate()?;
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    assert!(f.store.inbox(true)?.iter().any(|i| {
+        i.source == "workflow"
+            && i.kind.as_deref() == Some("ready")
+            && i.text.contains("abc")
+            && i.text.contains("0123456789ab ")
+    }));
+    assert!(action_kinds(&f.store).contains(&"workflow_ready".into()));
+    let calls = f.hc.calls.borrow();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("send ceo ") && c.contains("[ĐẠT] [ID abc]"))
+    );
+    assert!(calls.iter().any(|c| c == "kill t2"));
+    assert!(calls.iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+#[test]
+fn review_pass_with_moved_head_regates() -> Result<()> {
+    for moves_during_finalization in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.pass_gate()?;
+        let gated_head = f.row()?.head_sha;
+        let head = "abcdef0123456789abcdef0123456789abcdef01".into();
+        if moves_during_finalization {
+            f.git.head_on_clean_check.replace(Some(head));
+        } else {
+            f.git.head.replace(head);
+        }
+        report(&f.store, "wf-abc-r2", "ĐẠT")?;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "gate_checking");
+        assert_eq!(row.head_sha, gated_head);
+        assert!(!action_kinds(&f.store).contains(&"workflow_ready".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let mut row = f.row()?;
+    row.docs_tpl = Some("docs".into());
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.pass_gate()?;
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "docs_updating");
+    {
+        let runs = f.hc.runs.borrow();
+        assert_eq!(runs[2].name.as_deref(), Some("wf-abc-d3"));
+        assert_eq!(runs[2].argv[0], "docs");
+        assert_eq!(runs[2].labels["agm.role"], "docs");
+    }
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    Ok(())
+}
+
+#[test]
+fn review_fail_feeds_back_and_caps_rounds() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.max_review_rounds = 2;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix first")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "working");
+    assert_eq!(row.review_rounds, 1);
+    assert!(f.hc.calls.borrow().iter().any(|c| {
+        c.starts_with("send t1 ") && c.contains("[CHƯA ĐẠT] [ID abc]") && c.contains("fix first")
+    }));
+    f.pass_gate()?;
+    stage_message(&f.store, "t3", "CHƯA ĐẠT", "fix again")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.review_rounds, 2);
+    assert_eq!(row.paused_from.as_deref(), Some("queued"));
+    assert_eq!(row.brief_extra.as_deref(), Some("fix again"));
+    Ok(())
+}
+
+#[test]
+fn reviewer_exit_without_verdict_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.store.finish_terminal("t2", None, f.now)?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert_eq!(row.spawn_role.as_deref(), Some("reviewer"));
+    assert_eq!(f.hc.runs.borrow().len(), 2);
+    resume(&f.store, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "reviewing");
+    assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
+    assert_eq!(f.hc.runs.borrow()[2].name.as_deref(), Some("wf-abc-r3"));
+    Ok(())
+}
+
+#[test]
+fn question_pauses_and_resume_continues() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let question = stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "paused");
+    assert_eq!(row.paused_from.as_deref(), Some("working"));
+    assert_eq!(row.msg_seen_id, question);
+    assert!(action_kinds(&f.store).contains(&"workflow_pause".into()));
+    assert!(f.store.inbox(true)?.iter().all(|i| i.source != "workflow"));
+    report(&f.store, "t1", "BÁO CÁO")?;
+    f.tick()?;
+    assert_eq!(f.row()?, row);
+    resume(&f.store, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    Ok(())
+}
+
+#[test]
+fn blocked_status_pauses() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "paused");
+    assert_eq!(row.paused_from.as_deref(), Some("working"));
+    Ok(())
+}
+
+#[test]
+fn stage_timeout_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.stage_timeout_min = 1;
+    f.now = f.row()?.stage_ms + 60_000 - 1;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    f.now += 999;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("working"));
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill ")));
+    Ok(())
+}
+
+#[test]
+fn ready_requires_clean_worktree() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.git.clean.set(false);
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert!(
+        f.store
+            .inbox(true)?
+            .iter()
+            .all(|i| i.kind.as_deref() != Some("ready"))
+    );
+    assert!(!f.hc.calls.borrow().iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+#[test]
+fn cancel_during_gate_drops_pending_job() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    let tx = f.gate.0.sender.borrow_mut().take().unwrap();
+    cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert!(
+        tx.send(GateOutcome {
+            ok: true,
+            output: "ok".into()
+        })
+        .is_err()
+    );
+    assert_eq!(f.row()?.state, "cancelled");
+    assert_eq!(f.row()?.attempt, 0);
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    assert!(f.hc.calls.borrow().iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+#[test]
+fn cancelling_retires_worker_and_reviewer_as_workflow_agent() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    for address in ["t1", "t2"] {
+        assert!(f.hc.calls.borrow().contains(&format!("kill {address}")));
+        assert_eq!(f.store.terminal(address)?.unwrap().state, "finished");
+        let actor: String = f.store.conn().query_row(
+            "SELECT actor FROM actions WHERE kind = 'kill' AND target = ? AND ok = 1",
+            [address],
+            |r| r.get(0),
+        )?;
+        assert_eq!(actor, "agm-workflow");
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelling_docs_retires_only_a_confirmed_opencode_stage() -> Result<()> {
+    for app in ["opencode", "codex"] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        let mut row = f.row()?;
+        row.review_tpl = None;
+        row.docs_tpl = Some("docs".into());
+        assert!(f.store.cas_task_run(&row, "working")?);
+        f.pass_gate()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "docs_updating");
+        assert_eq!(row.stage_terminal.as_deref(), Some("t2"));
+        let before = f.store.terminal("t2")?.unwrap();
+        assert_eq!(before.app.as_deref(), Some("opencode"));
+        f.hc.terminals.borrow_mut()[1]["status"]["app"] = json!(app);
+
+        let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+        assert_eq!(cancelled.state, "cancelled");
+        let calls = f.hc.calls.borrow();
+        assert!(calls.iter().any(|c| c == "kill t1"));
+        assert_eq!(calls.iter().any(|c| c == "kill t2"), app == "opencode");
+        let after = f.store.terminal("t2")?.unwrap();
+        if app == "opencode" {
+            assert_eq!(after.state, "finished");
+        } else {
+            assert_eq!(after, before);
+            assert!(action_kinds(&f.store).contains(&"retire_skipped".into()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resubmit_refuses_cancelled_run_with_live_worker() -> Result<()> {
+    let f = GateFixture::new("fast", "codex")?;
+    assert_cancelled_resubmit_refused(&f, "t1")
+}
+
+#[test]
+fn resubmit_refuses_cancelled_run_with_live_stage() -> Result<()> {
+    for role in ["reviewer", "docs"] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        if role == "docs" {
+            let mut row = f.row()?;
+            row.review_tpl = None;
+            row.docs_tpl = Some("docs".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        f.pass_gate()?;
+        assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t2"));
+        f.hc.terminals.borrow_mut()[1]["status"]["app"] = json!("claude-code");
+        assert_cancelled_resubmit_refused(&f, "t2")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resubmit_refuses_live_worker_with_retirement_disabled() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.retire_workers = false;
+    assert_cancelled_resubmit_refused(&f, "t1")
+}
+
+fn assert_cancelled_resubmit_refused(f: &GateFixture, address: &str) -> Result<()> {
+    let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    assert_eq!(cancelled.state, "cancelled");
+    let terminal = f.store.terminal(address)?.unwrap();
+    assert_eq!(terminal.state, "live");
+    let actions = action_kinds(&f.store);
+    let calls = f.hc.calls.borrow().clone();
+    let err = queued(&f.store, &f.cfg, &f.git, f._root.path(), "abc").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("abc still has live terminal {address}; stop it or wait before resubmitting")
+    );
+    assert_eq!(f.row()?, cancelled);
+    assert_eq!(f.store.terminal(address)?, Some(terminal));
+    assert_eq!(action_kinds(&f.store), actions);
+    assert_eq!(*f.hc.calls.borrow(), calls);
+    Ok(())
+}
+
+#[test]
+fn resubmit_accepts_finished_worker_and_carries_spawn_sequence() -> Result<()> {
+    let f = GateFixture::new("fast", "codex")?;
+    let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    f.store.finish_terminal("t1", None, f.now)?;
+
+    let row = queued(&f.store, &f.cfg, &f.git, f._root.path(), "abc")?;
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.spawn_seq, cancelled.spawn_seq);
+    assert_eq!(row.terminal, None);
+    Ok(())
+}
+
+#[test]
+fn resubmit_accepts_terminal_confirmed_missing_by_hc() -> Result<()> {
+    let f = GateFixture::new("fast", "codex")?;
+    let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    assert_eq!(f.store.terminal("t1")?.unwrap().state, "live");
+    f.hc.terminals.borrow_mut().clear();
+
+    let row = submit_with_hc(
+        &f.store,
+        &f.cfg,
+        Some(&f.hc),
+        &f.git,
+        &request(f._root.path()),
+        &USER,
+        "ceo",
+        f.now + 1,
+    )?;
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.spawn_seq, cancelled.spawn_seq);
+    Ok(())
+}
+
+#[test]
+fn resubmitting_spawns_a_new_name_without_adopting_old_terminal() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    assert_eq!(f.hc.runs.borrow()[0].name.as_deref(), Some("wf-abc-w1"));
+    cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    // The fake still lists the old terminal, even after a successful retirement.
+    let row = queued(&f.store, &f.cfg, &f.git, f._root.path(), "abc")?;
+    assert_eq!(row.spawn_seq, 1);
+    f.tick()?;
+    assert_eq!(f.hc.runs.borrow()[1].name.as_deref(), Some("wf-abc-w2"));
+    assert_eq!(f.row()?.terminal.as_deref(), Some("t2"));
+    Ok(())
+}
+
+#[test]
+fn review_fail_with_finished_worker_queues_verdict() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.brief_extra.as_deref(), Some("fix review issue"));
+    assert!(
+        !f.hc
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("send t1 "))
+    );
+    Ok(())
+}
+
+#[test]
+fn review_feedback_is_dropped_when_cancel_wins_after_review_transition() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    let seen = stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+    f.hc.calls.borrow_mut().clear();
+    // Simulate cancellation after the review CAS, while it retires the reviewer.
+    f.store.conn().execute_batch(
+        "CREATE TRIGGER cancel_before_feedback AFTER UPDATE OF state ON terminals
+         WHEN NEW.address = 't2' AND NEW.state = 'finished'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = 'abc' AND state = 'queued';
+         END;",
+    )?;
+
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "cancelled");
+    assert_eq!(row.review_rounds, 1);
+    let calls = f.hc.calls.borrow();
+    assert!(
+        calls.iter().all(|call| !call.starts_with("send ")),
+        "feedback reached hc: {calls:?}"
+    );
+    assert_eq!(f.store.max_message_id()?, seen, "feedback was recorded");
+    Ok(())
+}
+
+#[test]
+fn review_fail_with_undelivered_feedback_queues_verdict() -> Result<()> {
+    for fail_message_insert in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.pass_gate()?;
+        stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+        if fail_message_insert {
+            f.store.conn().execute_batch(
+                "CREATE TRIGGER fail_feedback BEFORE INSERT ON messages
+                 WHEN NEW.to_t = 't1'
+                 BEGIN SELECT RAISE(ABORT, 'test feedback error'); END;",
+            )?;
+        } else {
+            f.hc.fail_send = true;
+        }
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "queued");
+        assert_eq!(row.brief_extra.as_deref(), Some("fix review issue"));
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_without_reviewer_goes_to_docs_or_ready() -> Result<()> {
+    for with_docs in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        let mut row = f.row()?;
+        row.review_tpl = None;
+        row.docs_tpl = with_docs.then(|| "docs".into());
+        assert!(f.store.cas_task_run(&row, "working")?);
+        f.pass_gate()?;
+        if with_docs {
+            assert_eq!(f.row()?.state, "docs_updating");
+            f.store.finish_terminal("t2", None, f.now)?;
+            f.tick()?;
+        }
+        assert_eq!(f.row()?.state, "ready");
+    }
+    Ok(())
+}
+
+#[test]
+fn reviewer_and_docs_can_pause_and_time_out() -> Result<()> {
+    for stage in ["reviewing", "docs_updating"] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.stage_timeout_min = 1;
+        if stage == "docs_updating" {
+            let mut row = f.row()?;
+            row.review_tpl = None;
+            row.docs_tpl = Some("docs".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        f.pass_gate()?;
+        assert_eq!(f.row()?.state, stage);
+        report(&f.store, "t2", "CHẶN")?;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "paused");
+        assert_eq!(row.paused_from.as_deref(), Some(stage));
+        resume(&f.store, "abc", "ceo", f.now)?;
+        f.now += 61_000;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "needs_attention");
+        assert_eq!(row.paused_from.as_deref(), Some(stage));
+        assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill ")));
+    }
+    Ok(())
+}
+
+#[test]
+fn daemon_loop_ticks_workflow_after_rotation() {
+    let src = include_str!("../src/ops.rs");
+    let rotation = src.find("rotation::tick(").expect("rotation tick");
+    let workflow = src.find("workflow.tick(").expect("workflow tick");
+    assert!(rotation < workflow);
+    assert!(src.contains("ShellGate"));
+}
+
+#[test]
+fn workflow_source_has_no_direct_kill() {
+    for source in [
+        include_str!("../src/workflow/mod.rs"),
+        include_str!("../src/workflow/engine.rs"),
+        include_str!("../src/workflow/gate.rs"),
+        include_str!("../src/workflow/meta.rs"),
+    ] {
+        for forbidden in [
+            "hc.kill(",
+            "hc.interrupt(",
+            "actions::interrupt",
+            "Caller::User",
+        ] {
+            assert!(!source.contains(forbidden), "{forbidden}");
+        }
+    }
 }

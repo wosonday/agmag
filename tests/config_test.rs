@@ -410,6 +410,17 @@ fn workflow_defaults_when_section_missing() {
 }
 
 #[test]
+fn workflow_gate_allow_defaults_for_builtin_and_old_config() {
+    assert!(WorkflowCfg::default().gate_allow.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[workflow]\ndefault_gate = 'echo old'\n").unwrap();
+    let workflow = Config::load(&path).unwrap().workflow;
+    assert!(workflow.gate_allow.is_empty());
+    assert_eq!(workflow.default_gate, "echo old");
+}
+
+#[test]
 fn workflow_section_parses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("providers.toml");

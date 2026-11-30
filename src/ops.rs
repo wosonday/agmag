@@ -230,6 +230,7 @@ pub fn daemon_loop(
     });
     let hc = HcCli::default();
     let git = GitCli;
+    let mut workflow = agmag::workflow::Engine::new(Box::new(agmag::workflow::gate::ShellGate));
     eprintln!("agm daemon: watching (every {interval}s). Ctrl+C to stop.");
     let mut last: Option<std::time::Instant> = None;
     loop {
@@ -266,6 +267,7 @@ pub fn daemon_loop(
             report("ghép terminal", correlate::link_all(store).map(|_| ()));
             report("policy", policy::tick(store, cfg, &hc, now));
             report("xoay vòng", rotation::tick(store, cfg, &hc, &git, now));
+            report("workflow", workflow.tick(store, cfg, &hc, &git, now));
         }
     }
 }
@@ -723,4 +725,170 @@ pub fn hook_install(agm_exe: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ---------- workflow ----------
+
+pub fn workflow_submit(
+    store: &Store,
+    cfg: &Config,
+    git: &dyn agmag::git::Git,
+    req: &agmag::workflow::SubmitReq,
+    caller: &Caller,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    let terminal = hc_terminal();
+    let actor = match caller {
+        Caller::User { .. } => terminal.as_deref().unwrap_or("user"),
+        Caller::Agent(terminal) => terminal.as_deref().unwrap_or("agent"),
+    };
+    let row = agmag::workflow::submit_with_hc(
+        store,
+        cfg,
+        Some(&HcCli::default()),
+        git,
+        req,
+        caller,
+        actor,
+        now,
+    )?;
+    if json_out {
+        return print_json(&row);
+    }
+    println!("Submitted {} (state {})", row.task_id, row.state);
+    Ok(())
+}
+
+pub fn workflow_ls(store: &Store, active_only: bool, json_out: bool) -> Result<()> {
+    let rows = agmag::workflow::list(store, active_only)?;
+    if json_out {
+        return print_json(&rows);
+    }
+    let mut t = crate::table(&["task", "tier", "attempt", "state", "terminal", "updated"]);
+    for r in &rows {
+        t.add_row(vec![
+            r.task_id.clone(),
+            r.tier.clone(),
+            r.attempt.to_string(),
+            r.state.clone(),
+            r.terminal.clone().unwrap_or_default(),
+            crate::hhmm(r.updated_ms),
+        ]);
+    }
+    println!("{t}");
+    Ok(())
+}
+
+pub fn workflow_show(store: &Store, task_id: &str, json_out: bool) -> Result<()> {
+    let row = store
+        .task_run(task_id)?
+        .with_context(|| format!("unknown workflow task {task_id}"))?;
+    if json_out {
+        return print_json(&row);
+    }
+    // Serialize once so every field (including last_error) is shown without a hand-written list.
+    let value = serde_json::to_value(&row)?;
+    let mut t = crate::table(&["field", "value"]);
+    if let Some(obj) = value.as_object() {
+        for (k, v) in obj {
+            let text = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            t.add_row(vec![k.clone(), text]);
+        }
+    }
+    println!("{t}");
+    Ok(())
+}
+
+pub fn workflow_resume(
+    store: &Store,
+    task_id: &str,
+    actor: &str,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    let row = agmag::workflow::resume(store, task_id, actor, now)?;
+    if json_out {
+        return print_json(&row);
+    }
+    println!("Resumed {} (state {})", row.task_id, row.state);
+    Ok(())
+}
+
+pub fn workflow_cancel(
+    store: &Store,
+    cfg: &Config,
+    task_id: &str,
+    actor: &str,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    let row = agmag::workflow::cancel(store, cfg, &HcCli::default(), task_id, actor, now)?;
+    if json_out {
+        return print_json(&row);
+    }
+    println!("Cancelled {} (state {})", row.task_id, row.state);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agmag::git::Git;
+    use agmag::workflow::SubmitReq;
+
+    struct SubmitGit;
+
+    impl Git for SubmitGit {
+        fn head(&self, cwd: &str) -> Result<String> {
+            self.rev_parse(cwd, "HEAD")
+        }
+
+        fn is_clean(&self, _cwd: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn rev_parse(&self, _cwd: &str, _rev: &str) -> Result<String> {
+            Ok("abc".into())
+        }
+    }
+
+    #[test]
+    fn user_cli_workflow_submit_accepts_unlisted_gate() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let caller = actions::detect_caller(&store, &HcCli::default(), None, true, false);
+        let req = SubmitReq {
+            task_id: "custom".into(),
+            repo_cwd: repo.path().to_string_lossy().into_owned(),
+            gate: Some("echo   custom".into()),
+            task_file: None,
+            tier: None,
+            manager: None,
+            worktree: None,
+            branch: None,
+            base: None,
+            review_template: None,
+            docs_template: None,
+        };
+        workflow_submit(
+            &store,
+            &Config::builtin(),
+            &SubmitGit,
+            &req,
+            &caller,
+            true,
+            0,
+        )?;
+        assert_eq!(store.task_run("custom")?.unwrap().gate_cmd, "echo   custom");
+        Ok(())
+    }
 }

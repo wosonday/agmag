@@ -250,6 +250,8 @@ claude mcp add -s user agm -- agm mcp
 | `agm_branch_get` | Đọc một mục trong `BRANCHES.md` (`branches_file` phải là đường dẫn tuyệt đối) |
 | `agm_branch_update` | Cập nhật một mục trong `BRANCHES.md` đã tồn tại (`branches_file` tuyệt đối; cùng quy tắc với `agm branch set`) |
 | `agm_approval_check` | Kiểm một hành động có được tự duyệt cho lane/task không (chỉ đọc; cùng luật và JSON với `agm approval check`) |
+| `agm_workflow_submit` | Gửi một lượt chạy workflow (`task_id`, `repo_cwd` tuyệt đối; tùy chọn `task_file`, `gate_cmd`, `tier`, `manager`); terminal vai trò `worker` bị từ chối |
+| `agm_workflow_status` | Liệt kê các lượt đang chạy, hoặc một lượt theo `task_id`; trả `{"runs":[…]}` |
 
 Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không bao giờ là `user`. Đối số lạ của tool bị từ chối. Chỉ bật MCP server `agm` trong profile quản lý/review (BOT-CEO, Copilot, reviewer), không bật trong profile thợ thường: `agm_spawn` có thể mở terminal giống `agm spawn`. `agm mcp` không có tool kill/interrupt/manage/cleanup (cũng không có reply/done); những việc đó chỉ người dùng làm. Cũng không có tool thêm/thu hồi grant approval: chỉ người dùng ở TTY mới làm được.
 
@@ -264,7 +266,7 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 | `agm quota [--refresh]` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`) |
 | `agm ls [--days N]` | Các phiên: nguồn, model, token, % ngữ cảnh, cảnh báo |
 | `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Tổng token, có hàng **SUM** in đậm; tóm tắt 24h/hôm nay/tháng này + bar chart 4 tháng theo giờ máy. **USD** = token × giá API niêm yết của từng model, tính cho mọi model (kể cả gói tháng, như số tiền nếu dùng qua API); `≥ $x` khi có token chưa biết giá, `?` khi không token nào có giá. Cột `billed (API)` trong `--summary` là tiền thực trả của model tính theo API |
-| `agm log <session> [--limit N] [--full]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude) |
+| `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude); hoặc tìm nhanh qua actions, tin nhắn và lỗi workflow (`--json`: mảng kết quả) |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Quét log Codex/Claude/agy/OpenCode ngay (các lệnh xem tự quét) |
 | `agm daemon [--interval 10] [--replay <tệp>]` | Chạy nền: sự kiện hc, quét log, ghép terminal↔phiên, ngân sách, xoay vòng (`--replay`: nạp sự kiện từ tệp để gỡ lỗi) |
 | `agm sys` | Tải máy hiện tại: CPU % kèm lưới **từng nhân logic** (`#0 ██████▏░ 76%`, dòng CPU ghi nhân bận nhất và số nhân rảnh), RAM (và swap), từng ổ đĩa (đã dùng/còn trống, đọc/ghi mỗi giây) và **cây tiến trình** của từng agent (`claude-code`, `codex`, `opencode`, `agy`; app desktop là `claude-app`, `codex-app`, `agy-app`): số tiến trình, RAM, % CPU toàn máy, kèm hàng **Σ SUM**. Báo cáo có màu gồm ba phần (MACHINE · DISKS · AGENTS), mở đầu bằng dòng đánh giá tải: xanh `● OK` (còn chỗ mở thêm thợ), vàng `● BUSY` (CPU hoặc RAM ≥ 60%), đỏ `● HIGH LOAD` (≥ 85%, tạm dừng mở thợ) và `⚠ <ổ> nearly full` khi ổ đầy từ 90%. Mỗi agent giữ màu như bảng TERMINALS và có thanh tỉ lệ RAM. Mất khoảng 1–1,5 giây (CPU % cần hai lần đo, cộng thời gian quét bảng tiến trình); không lưu gì. `--json` cho agent, `NO_COLOR=1` để in không màu |
@@ -274,7 +276,9 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 | `agm send <đích> --type <LOẠI> [--task ID] <tin>` | Gửi tin có ghi lại; đích `user` → hộp thư |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] -- <đối số…>` | Sinh agent (`hc run --bg --outlive-parent`), giữ nguyên từng đối số sau `--`; nếu `<template>` là template của hc, các đối số được gộp thành một chuỗi nhiệm vụ. Trên Windows, khi `hc run <template>` lỗi `cannot start "sh"`, agm dự phòng chạy thẳng `command:` của template và gửi thân template cùng nhiệm vụ vào terminal; nếu không gửi được brief đó (agent chưa sẵn sàng sau 20 giây, terminal đã thoát), brief vào hộp thư (`brief_failed`), địa chỉ vẫn được in và agm thoát mã **3** — terminal vẫn chạy, nên không dọn worktree và không spawn lại. Kiểm `max_workers` và ngân sách |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Đọc / cập nhật một mục của `BRANCHES.md` dưới khóa, ghi nguyên tử |
-| `agm mcp` | MCP server qua stdio với 8 tool (xem [MCP server](#mcp-server)) |
+| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--base REF] [--review-template T] [--docs-template T]` | Gửi việc cho engine workflow (worktree + branch do daemon tạo); in bản ghi `TaskRun` |
+| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | Liệt kê lượt đang chạy (`--all`: kể cả đã xong), xem mọi trường, tiếp tục lượt `paused`/`needs_attention`, hủy lượt chạy |
+| `agm mcp` | MCP server qua stdio với 10 tool (xem [MCP server](#mcp-server)) |
 | `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Dừng / ngắt — Codex, Claude, app chưa rõ: **chỉ bạn**, luôn phải gõ `y` (`--yes` không áp dụng) |
 | `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Bật/tắt quản lý xoay vòng cho phiên Claude Code hoặc Codex mở tay |
 | `agm rotate <t> [--yes]` | Xoay vòng ngay: OpenCode worker (bàn giao + dừng + sinh mới) hoặc Claude/Codex đã `manage` (bàn giao + mở mới, **không** dừng phiên cũ) |
@@ -375,7 +379,26 @@ stats_months = 4                # số tháng dương lịch gần nhất cho th
 agy_quota_poll_min = 15         # phút giữa hai lần đọc hạn mức agy (`agy --print /usage`); 0 = tắt
 codex_quota_poll_min = 15       # phút giữa hai lần đọc hạn mức Codex (`codex app-server`); 0 = tắt
 quota_stale_min = 60            # phút coi dữ liệu hạn mức là cũ/stale (cũng stale nếu có usage mới cùng gói sau đó)
+
+[workflow]
+fast_template = "worker-fast"      # tier → template của hc
+mid_template = "worker-mid"
+strong_template = "worker-strong"
+reviewer_template = "reviewer"     # "" = không có bước review
+docs_template = ""                 # "" = không có bước docs (mặc định)
+default_gate = ""                  # "" = không có; dùng khi chưa cung cấp lệnh gate
+gate_allow = []                    # các lệnh gate đầy đủ bổ sung mà agent được phép gửi
+block_lint_bypass = true
+retire_workers = true
+max_review_rounds = 3              # số verdict CHƯA ĐẠT trước needs_attention (>= 1)
+stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
+gate_timeout_min = 30              # một lần chạy gate (>= 1)
+worktree_root = ""                 # "" = <thư mục cha của repo>/<tên repo>.wt
 ```
+
+Khi gửi workflow qua MCP hoặc từ CLI với tư cách agent, toàn bộ lệnh gate phải khớp với
+`default_gate` hoặc một mục trong `gate_allow` sau khi chuẩn hóa khoảng trắng. Workflow chạy
+lệnh theo đúng cấu hình. Người dùng ở terminal tương tác có thể gửi lệnh gate riêng.
 
 Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
 
@@ -400,11 +423,12 @@ Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
 - Người gọi được xác định *không chắc thì coi là agent*: có `HC_TERMINAL_ID` mà không đọc được terminal, terminal là app agent, hoặc không có TTY → agent.
 - Dừng Codex/Claude: phải gõ `y` tại terminal; `--yes` không áp dụng cho chúng.
 - `agm manage` và `agm cleanup` chỉ người dùng chạy được và luôn cần xác nhận.
+- Engine workflow chỉ dừng thợ OpenCode, qua cùng cơ chế ủy quyền với `agm kill` (người gọi `agm-workflow`); không gọi `hc kill` trực tiếp.
 
 **Dữ liệu**
 
 - agm **chỉ đọc** log của Claude/Codex, `transcript.jsonl` + `conversation_summaries.db` của agy, và `opencode.db` (chỉ hai bảng phiên/tin nhắn — không bao giờ đọc bảng chứa thông tin đăng nhập). CSDL của các công cụ đó được mở ở chế độ `READ_ONLY`.
-- Ngoài `~/.agmag/`, agm chỉ ghi ở năm chỗ: `BRANCHES.md` và thư mục khóa `.agents/.runtime/locks/branches` (qua `agm branch set` hoặc tool MCP `agm_branch_update`), `statusLine` trong `~/.claude/settings.json` (khi bạn chạy `agm hook install`), dòng `.agents/handoff/` trong `info/exclude` của repo (khi xoay vòng phiên Claude/Codex đã `manage`; tệp bàn giao do chính agent ghi), và thư mục tạm `agmag-ask` cho `agm ask`.
+- Ngoài `~/.agmag/`, agm chỉ ghi ở sáu chỗ: `BRANCHES.md` và thư mục khóa `.agents/.runtime/locks/branches` (qua `agm branch set` hoặc tool MCP `agm_branch_update`), `statusLine` trong `~/.claude/settings.json` (khi bạn chạy `agm hook install`), dòng `.agents/handoff/` trong `info/exclude` của repo (khi xoay vòng phiên Claude/Codex đã `manage`; tệp bàn giao do chính agent ghi), thư mục tạm `agmag-ask` cho `agm ask`, và các git worktree do `agm workflow` tạo (dưới `[workflow].worktree_root`, hoặc mặc định `<thư mục cha của repo>/<tên repo>.wt`) cùng tệp `.agents/tasks/<id>.md` được sao chép vào đó.
 - Mọi thứ agm lưu nằm ở `~/.agmag/agm.db` trên máy bạn: token, hạn mức, tóm tắt ≤ 200 ký tự mỗi lượt, tin nhắn qua `agm send`, hộp thư, nhật ký can thiệp. Không gửi đi đâu.
 
 ## 12. Giới hạn đã biết

@@ -119,6 +119,25 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &["action"],
         ),
+        tool(
+            "agm_workflow_submit",
+            "Queue a workflow for the daemon. Worker terminals may not submit workflows.",
+            json!({
+                "task_id": {"type": "string"},
+                "repo_cwd": {"type": "string", "description": "absolute path to the main checkout"},
+                "task_file": {"type": "string"},
+                "gate_cmd": {"type": "string"},
+                "tier": {"type": "string"},
+                "manager": {"type": "string"},
+            }),
+            &["task_id", "repo_cwd"],
+        ),
+        tool(
+            "agm_workflow_status",
+            "List active workflow runs, or show one run by task ID.",
+            json!({"task_id": {"type": "string"}}),
+            &[],
+        ),
     ]
 }
 
@@ -149,6 +168,20 @@ fn mcp_actor<'a>(ctx: &'a McpCtx) -> &'a str {
         Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case("user") => t,
         _ => "agent",
     }
+}
+
+fn refuse_worker(ctx: &McpCtx, what: &str) -> Result<(), ToolError> {
+    if let Some(terminal) = ctx.caller_terminal.as_deref().map(str::trim)
+        && !terminal.is_empty()
+        && let Some(row) = ctx.store.terminal(terminal)?
+        && row
+            .role
+            .as_deref()
+            .is_some_and(|role| role.trim().eq_ignore_ascii_case("worker"))
+    {
+        return Err(anyhow::anyhow!("workers may not {what}").into());
+    }
+    Ok(())
 }
 
 /// `branches_file` phải là đường dẫn tuyệt đối (cwd của máy chủ MCP không đáng tin).
@@ -267,6 +300,50 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                 task.map(crate::actions::normalize_key),
             );
             Ok(decision.to_json(&action, lane.as_deref(), task.as_deref()))
+        }
+        "agm_workflow_submit" => {
+            refuse_worker(ctx, "submit workflows")?;
+            let actor = mcp_actor(ctx);
+            let req = crate::workflow::SubmitReq {
+                task_id: req_str(args, "task_id")?.into(),
+                repo_cwd: req_str(args, "repo_cwd")?.into(),
+                task_file: opt_str(args, "task_file")?.map(String::from),
+                gate: opt_str(args, "gate_cmd")?.map(String::from),
+                tier: opt_str(args, "tier")?.map(String::from),
+                manager: opt_str(args, "manager")?
+                    .or((actor != "agent").then_some(actor))
+                    .map(String::from),
+                worktree: None,
+                branch: None,
+                base: None,
+                review_template: None,
+                docs_template: None,
+            };
+            let cfg = crate::config::Config::load(&ctx.cfg_path)?;
+            let run = crate::workflow::submit_with_hc(
+                ctx.store,
+                &cfg,
+                Some(ctx.hc),
+                ctx.git,
+                &req,
+                &crate::actions::Caller::Agent(ctx.caller_terminal.clone()),
+                actor,
+                (ctx.clock)(),
+            )?;
+            Ok(serde_json::to_value(run).map_err(anyhow::Error::from)?)
+        }
+        "agm_workflow_status" => {
+            let runs = match opt_str(args, "task_id")? {
+                Some(id) => {
+                    let run = ctx
+                        .store
+                        .task_run(id)?
+                        .ok_or_else(|| anyhow::anyhow!("unknown workflow task_id: {id}"))?;
+                    vec![run]
+                }
+                None => ctx.store.task_runs(true)?,
+            };
+            Ok(json!({"runs": runs}))
         }
         "agm_ps" => {
             let all = opt_bool(args, "all")?;

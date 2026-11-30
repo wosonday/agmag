@@ -149,6 +149,29 @@ fn diff_since_shows_added_lines() -> anyhow::Result<()> {
 }
 
 #[test]
+fn diff_since_unquotes_non_ascii_and_splits_renames() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    fs::create_dir_all(d.join("src"))?;
+    fs::write(d.join("src/.eslintrc.json"), "{}\n")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "add config"]);
+    let base = GitCli.head(&cwd)?;
+    fs::write(d.join("é.ts"), "// eslint-disable-line\n")?;
+    fs::rename(d.join("src/.eslintrc.json"), d.join("src/lint.json"))?;
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "rename config"]);
+    let diff = GitCli.diff_since(&cwd, &base)?;
+    assert!(diff.contains("+++ b/é.ts"), "{diff}");
+    assert!(!diff.contains("\\303"), "{diff}");
+    assert!(diff.contains("--- a/src/.eslintrc.json"), "{diff}");
+    assert!(diff.contains("+++ b/src/lint.json"), "{diff}");
+    assert!(!diff.contains("rename from"), "{diff}");
+    Ok(())
+}
+
+#[test]
 fn current_branch_of_missing_dir_errs() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let missing = tmp.path().join("no-such-dir");

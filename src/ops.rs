@@ -701,11 +701,25 @@ pub fn workflow_submit(
     cfg: &Config,
     git: &dyn agmag::git::Git,
     req: &agmag::workflow::SubmitReq,
-    actor: &str,
+    caller: &Caller,
     json_out: bool,
     now: i64,
 ) -> Result<()> {
-    let row = agmag::workflow::submit(store, cfg, git, req, actor, now)?;
+    let terminal = hc_terminal();
+    let actor = match caller {
+        Caller::User { .. } => terminal.as_deref().unwrap_or("user"),
+        Caller::Agent(terminal) => terminal.as_deref().unwrap_or("agent"),
+    };
+    let row = agmag::workflow::submit_with_hc(
+        store,
+        cfg,
+        Some(&HcCli::default()),
+        git,
+        req,
+        caller,
+        actor,
+        now,
+    )?;
     if json_out {
         return print_json(&row);
     }
@@ -774,15 +788,74 @@ pub fn workflow_resume(
 
 pub fn workflow_cancel(
     store: &Store,
+    cfg: &Config,
     task_id: &str,
     actor: &str,
     json_out: bool,
     now: i64,
 ) -> Result<()> {
-    let row = agmag::workflow::cancel(store, task_id, actor, now)?;
+    let row = agmag::workflow::cancel(store, cfg, &HcCli::default(), task_id, actor, now)?;
     if json_out {
         return print_json(&row);
     }
     println!("Cancelled {} (state {})", row.task_id, row.state);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agmag::git::Git;
+    use agmag::workflow::SubmitReq;
+
+    struct SubmitGit;
+
+    impl Git for SubmitGit {
+        fn head(&self, cwd: &str) -> Result<String> {
+            self.rev_parse(cwd, "HEAD")
+        }
+
+        fn is_clean(&self, _cwd: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn rev_parse(&self, _cwd: &str, _rev: &str) -> Result<String> {
+            Ok("abc".into())
+        }
+    }
+
+    #[test]
+    fn user_cli_workflow_submit_accepts_unlisted_gate() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let caller = actions::detect_caller(&store, &HcCli::default(), None, true, false);
+        let req = SubmitReq {
+            task_id: "custom".into(),
+            repo_cwd: repo.path().to_string_lossy().into_owned(),
+            gate: Some("echo   custom".into()),
+            task_file: None,
+            tier: None,
+            manager: None,
+            worktree: None,
+            branch: None,
+            base: None,
+            review_template: None,
+            docs_template: None,
+        };
+        workflow_submit(
+            &store,
+            &Config::builtin(),
+            &SubmitGit,
+            &req,
+            &caller,
+            true,
+            0,
+        )?;
+        assert_eq!(store.task_run("custom")?.unwrap().gate_cmd, "echo   custom");
+        Ok(())
+    }
 }

@@ -1153,7 +1153,7 @@ fn run(cli: Cli) -> Result<()> {
                     review_template,
                     docs_template,
                 },
-                &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                &ops::caller(&store, false, None)?,
                 json,
                 now,
             ),
@@ -1168,6 +1168,7 @@ fn run(cli: Cli) -> Result<()> {
             ),
             WorkflowCmd::Cancel { task_id } => ops::workflow_cancel(
                 &store,
+                &cfg()?,
                 &task_id,
                 &ops::hc_terminal().unwrap_or_else(|| "user".into()),
                 json,

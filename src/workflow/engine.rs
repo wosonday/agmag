@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::actions::{self, Caller, SpawnReq};
 use crate::config::Config;
 use crate::git::Git;
-use crate::hc::{Hc, terminal_row_from};
+use crate::hc::{Hc, HcFailure, terminal_row_from};
 use crate::policy;
 use crate::store::{Store, TaskRun};
 
@@ -427,24 +427,7 @@ fn review_fail(
     if capped {
         return publish_attention(store, hc, run, limit_reason, now);
     }
-    // Keep the verdict durable if sending fails, and retain replies arriving during the send.
-    let seen = store.max_message_id()?;
-    if !send_worker_feedback(store, hc, run, verdict, now)? {
-        return Ok(());
-    }
-    let tx = rusqlite::Transaction::new_unchecked(
-        store.conn(),
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
-    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
-        return Ok(());
-    }
-    run.state = "working".into();
-    run.brief_extra = None;
-    run.msg_seen_id = seen;
-    save_stage(store, run, "queued", now)?;
-    tx.commit()?;
-    Ok(())
+    deliver_worker_feedback(store, hc, run, verdict, now)
 }
 
 fn finalize_ready(
@@ -502,6 +485,7 @@ fn apply_gate_outcome(
     run.attempt += 1;
     let mut attention = None;
     let mut escalation = None;
+    let mut feedback = None;
     let detail = if outcome.ok {
         run.tier_failures = 0;
         run.last_error = None;
@@ -538,16 +522,8 @@ fn apply_gate_outcome(
             } else {
                 attention = Some(("queued", "gate failed twice at strong"));
             }
-        } else if send_worker_feedback(
-            store,
-            hc,
-            run,
-            &gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error),
-            now,
-        )? {
-            run.state = "working".into();
-            run.msg_seen_id = store.max_message_id()?;
         } else {
+            feedback = Some(gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error));
             run.brief_extra = Some(error.clone());
             run.state = "queued".into();
         }
@@ -588,6 +564,8 @@ fn apply_gate_outcome(
         publish_attention(store, hc, run, reason, now)?;
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;
+    } else if let Some(feedback) = feedback {
+        deliver_worker_feedback(store, hc, run, &feedback, now)?;
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, None, now)?;
     } else if run.state == "ready" {
@@ -633,16 +611,26 @@ fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
         .then_some(address))
 }
 
-fn send_worker_feedback(
+fn deliver_worker_feedback(
     store: &Store,
     hc: &dyn Hc,
-    run: &TaskRun,
+    run: &mut TaskRun,
     feedback: &str,
     now: i64,
-) -> Result<bool> {
+) -> Result<()> {
+    // Serialize feedback delivery with cancellation of the queued run.
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
+        return Ok(());
+    }
     let Some(address) = live_worker(store, run)? else {
-        return Ok(false);
+        return Ok(());
     };
+    // Keep the queued fallback durable and retain replies that arrive during the send.
+    let seen = store.max_message_id()?;
     let message = actions::send(
         store,
         hc,
@@ -653,7 +641,14 @@ fn send_worker_feedback(
         feedback,
         now,
     )?;
-    Ok(message.status == "sent")
+    if message.status == "sent" {
+        run.state = "working".into();
+        run.brief_extra = None;
+        run.msg_seen_id = seen;
+        save_stage(store, run, "queued", now)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn begin_worker_spawn(
@@ -850,6 +845,24 @@ fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> 
     if t.state != "live" || t.app.as_deref() != Some("opencode") {
         return Ok(());
     }
+    let skip_reason = match hc.get(address) {
+        Ok(status) => match status["status"]["app"].as_str() {
+            Some("opencode") => None,
+            Some(app) => Some(format!("hc get reported app {app}")),
+            None => Some("hc get did not report an app".into()),
+        },
+        Err(err) => Some(format!("hc get failed: {err:#}")),
+    };
+    if let Some(reason) = skip_reason {
+        return store.log_action(
+            WORKFLOW_ACTOR,
+            "retire_skipped",
+            address,
+            &reason,
+            false,
+            now,
+        );
+    }
     match actions::kill(
         store,
         hc,
@@ -957,6 +970,24 @@ pub fn submit(
     cfg: &Config,
     git: &dyn Git,
     req: &SubmitReq,
+    caller: &Caller,
+    actor: &str,
+    now: i64,
+) -> Result<TaskRun> {
+    submit_with_hc(store, cfg, None, git, req, caller, actor, now)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "submit also accepts an optional hc probe"
+)]
+pub fn submit_with_hc(
+    store: &Store,
+    cfg: &Config,
+    hc: Option<&dyn Hc>,
+    git: &dyn Git,
+    req: &SubmitReq,
+    caller: &Caller,
     actor: &str,
     now: i64,
 ) -> Result<TaskRun> {
@@ -1004,6 +1035,18 @@ pub fn submit(
         .or(meta.verify.as_deref())
         .unwrap_or(&cfg.workflow.default_gate);
     ensure!(!split_gate(gate).is_empty(), "no gate command");
+    let gate = if matches!(caller, Caller::Agent(_)) {
+        let mut allowed = std::iter::once(cfg.workflow.default_gate.as_str())
+            .chain(cfg.workflow.gate_allow.iter().map(String::as_str));
+        // Whitespace can change shell semantics, so execute only the configured spelling.
+        allowed
+            .clone()
+            .find(|entry| *entry == gate)
+            .or_else(|| allowed.find(|entry| entry.split_whitespace().eq(gate.split_whitespace())))
+            .with_context(|| format!("gate command not allow-listed for agent callers: {gate}"))?
+    } else {
+        gate
+    };
     gate_preflight(gate)?;
     let base_sha = git.rev_parse(&req.repo_cwd, req.base.as_deref().unwrap_or("HEAD"))?;
     let worktree = if let Some(path) = &req.worktree {
@@ -1020,7 +1063,7 @@ pub fn submit(
         root.join(&req.task_id)
     };
     ensure!(worktree.is_absolute(), "worktree must be absolute");
-    let row = TaskRun {
+    let mut row = TaskRun {
         task_id: req.task_id.clone(),
         repo_cwd: req.repo_cwd.clone(),
         task_file: task_file.map(|p| p.to_string_lossy().into_owned()),
@@ -1063,6 +1106,17 @@ pub fn submit(
                 existing.state
             );
         }
+        for address in [&existing.terminal, &existing.stage_terminal]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                terminal_is_gone(store, hc, address)?,
+                "{} still has live terminal {address}; stop it or wait before resubmitting",
+                req.task_id
+            );
+        }
+        row.spawn_seq = existing.spawn_seq;
         store.delete_task_run(&req.task_id)?;
         store.log_action(
             actor,
@@ -1077,6 +1131,23 @@ pub fn submit(
     store.log_action(actor, "workflow_submit", &req.task_id, "queued", true, now)?;
     tx.commit()?;
     Ok(row)
+}
+
+fn terminal_is_gone(store: &Store, hc: Option<&dyn Hc>, address: &str) -> Result<bool> {
+    if store.terminal(address)?.is_some_and(|terminal| {
+        terminal.address == address && matches!(terminal.state.as_str(), "finished" | "removed")
+    }) {
+        return Ok(true);
+    }
+    let Some(hc) = hc else {
+        return Ok(false);
+    };
+    Ok(match hc.get(address) {
+        Ok(status) => status["address"] == address && status["state"] == "finished",
+        Err(err) => err
+            .downcast_ref::<HcFailure>()
+            .is_some_and(|failure| failure.kind == "not_found"),
+    })
 }
 
 pub fn list(store: &Store, active_only: bool) -> Result<Vec<TaskRun>> {
@@ -1105,7 +1176,14 @@ pub fn resume(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<Tas
     }
 }
 
-pub fn cancel(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<TaskRun> {
+pub fn cancel(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    task_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<TaskRun> {
     let mut row = get_run(store, task_id)?;
     ensure!(
         !FINAL_STATES.contains(&row.state.as_str()),
@@ -1118,6 +1196,14 @@ pub fn cancel(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<Tas
     row.updated_ms = now;
     if store.cas_task_run(&row, &expected)? {
         store.log_action(actor, "workflow_cancel", task_id, &expected, true, now)?;
+        if let Some(address) = &row.terminal {
+            retire(store, cfg, hc, address, now)?;
+        }
+        if let Some(address) = &row.stage_terminal
+            && row.terminal.as_ref() != Some(address)
+        {
+            retire(store, cfg, hc, address, now)?;
+        }
         Ok(row)
     } else {
         get_run(store, task_id)

@@ -331,8 +331,16 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                 docs_template: None,
             };
             let cfg = crate::config::Config::load(&ctx.cfg_path)?;
-            let run =
-                crate::workflow::submit(ctx.store, &cfg, ctx.git, &req, actor, (ctx.clock)())?;
+            let run = crate::workflow::submit_with_hc(
+                ctx.store,
+                &cfg,
+                Some(ctx.hc),
+                ctx.git,
+                &req,
+                &crate::actions::Caller::Agent(ctx.caller_terminal.clone()),
+                actor,
+                (ctx.clock)(),
+            )?;
             Ok(serde_json::to_value(run).map_err(anyhow::Error::from)?)
         }
         "agm_workflow_status" => {

@@ -184,7 +184,7 @@ fn section_desired_rows(sec: Section, data: &GlobalData, width: u16) -> u16 {
                 }
             })
             .unwrap_or(1),
-        Section::Usage | Section::Budgets | Section::System => data
+        Section::Usage | Section::Budgets | Section::System | Section::Workflows => data
             .snap
             .as_ref()
             .map(|snap| {
@@ -468,6 +468,7 @@ fn section_title(sec: Section) -> &'static str {
         Section::Budgets => "Budgets",
         Section::Inbox => "Inbox",
         Section::System => "System",
+        Section::Workflows => "Workflows",
         Section::Messages => "Messages",
     }
 }
@@ -626,7 +627,7 @@ fn draw_section(
         Section::Terminals => draw_terminals(frame, area, state, data, ctx),
         Section::Inbox => draw_inbox(frame, area, state, data, ctx),
         Section::Messages => draw_messages(frame, area, state, data, ctx),
-        Section::Usage | Section::Budgets | Section::System => {
+        Section::Usage | Section::Budgets | Section::System | Section::Workflows => {
             draw_bridged(frame, area, sec, state, data, ctx)
         }
     }

@@ -1370,6 +1370,7 @@ mod tests {
             terminals,
             live_rotation_pairs: Vec::new(),
             budgets: Vec::<BudgetView>::new(),
+            workflows: Vec::new(),
             inbox: inbox_items,
             messages: Vec::<MessageRow>::new(),
             system: None,

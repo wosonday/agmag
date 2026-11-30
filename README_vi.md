@@ -467,6 +467,10 @@ Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
 
 ## 13. Phát triển
 
+CI chạy trên GitHub Actions cho mỗi lần push và pull request. Linux và Windows chạy `cargo fmt --check`,
+`cargo clippy --locked --all-targets -- -D warnings` và `cargo test --locked --no-fail-fast`; một job
+harness trên Linux chạy `python scripts/lint_harness.py` và các bộ pytest markdown/routing.
+
 ```powershell
 cargo test                                    # ~190 test
 cargo clippy --all-targets

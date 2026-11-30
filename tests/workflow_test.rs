@@ -1216,6 +1216,17 @@ impl GateFixture {
         self.tick()
     }
 
+    fn enter_docs(&mut self) -> Result<()> {
+        let mut row = self.row()?;
+        row.docs_tpl = Some("docs".into());
+        assert!(self.store.cas_task_run(&row, "working")?);
+        self.pass_gate()?;
+        report(&self.store, "t2", "ĐẠT")?;
+        self.tick()?;
+        assert_eq!(self.row()?.state, "docs_updating");
+        Ok(())
+    }
+
     fn fail_twice(&mut self) -> Result<()> {
         for error in ["first failure", "second failure"] {
             self.enter_gate()?;
@@ -1677,13 +1688,8 @@ fn second_round_review_record_number() -> Result<()> {
 #[test]
 fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
-    let mut row = f.row()?;
-    row.docs_tpl = Some("docs".into());
-    assert!(f.store.cas_task_run(&row, "working")?);
-    f.pass_gate()?;
-    report(&f.store, "t2", "ĐẠT")?;
-    f.tick()?;
-    assert_eq!(f.row()?.state, "docs_updating");
+    f.cfg.workflow.regate_after_docs = false;
+    f.enter_docs()?;
     {
         let runs = f.hc.runs.borrow();
         assert_eq!(runs[2].name.as_deref(), Some("wf-abc-d3"));
@@ -1697,6 +1703,148 @@ fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
     f.tick()?;
     assert_eq!(f.row()?.state, "ready");
     assert_eq!(f.row()?.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    Ok(())
+}
+
+#[test]
+fn docs_commit_regates_then_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let spawns = f.hc.runs.borrow().len();
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert!(row.docs_done);
+    assert!(
+        action_kinds(&f.store)
+            .iter()
+            .any(|kind| kind == "workflow_docs")
+    );
+
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(row.attempt, 2);
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+    assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn docs_regate_failure_needs_attention_without_escalation() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let mut before = f.row()?;
+    before.tier_failures = 1;
+    before.brief_extra = Some("earlier feedback".into());
+    assert!(f.store.cas_task_run(&before, "docs_updating")?);
+    let spawns = f.hc.runs.borrow().len();
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+
+    let output = "compile failed\nsee compiler output";
+    f.gate.queue(false, output);
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert_eq!(row.attempt, before.attempt + 1);
+    assert_eq!(row.last_error.as_deref(), Some(output));
+    assert_eq!(row.tier, before.tier);
+    assert_eq!(row.tier_failures, before.tier_failures);
+    assert_eq!(row.brief_extra, before.brief_extra);
+    assert!(
+        !f.hc
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| { call.starts_with("send t1 ") && call.contains("Gate attempt") })
+    );
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+
+    let resumed = resume(&f.store, "abc", "ceo", f.now)?;
+    assert_eq!(resumed.state, "gate_checking");
+    assert!(resumed.docs_done);
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.last_error, None);
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+    Ok(())
+}
+
+#[test]
+fn docs_without_code_change_goes_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    report(&f.store, "t3", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(f.gate.starts(), 1);
+    Ok(())
+}
+
+#[test]
+fn docs_terminal_exit_also_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.store.finish_terminal("t3", None, f.now)?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert!(row.docs_done);
+    Ok(())
+}
+
+#[test]
+fn docs_regate_pass_with_dirty_worktree_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let spawns = f.hc.runs.borrow().len();
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 2);
+    f.git.clean.set(false);
+    f.gate
+        .0
+        .sender
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .send(GateOutcome {
+            ok: true,
+            output: "ok".into(),
+        })?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("uncommitted changes after gate")
+    );
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
     Ok(())
 }
 

@@ -288,7 +288,7 @@ fn advance_stage(
                 return review_fail(store, cfg, hc, run, &message.text, now);
             }
             ("docs_updating", "BÁO CÁO" | "ĐẠT") => {
-                return finalize_ready(store, cfg, hc, git, run, now);
+                return finish_docs(store, cfg, hc, git, run, now);
             }
             _ => {}
         }
@@ -310,7 +310,7 @@ fn advance_stage(
                     now,
                 )
             }
-            _ => finalize_ready(store, cfg, hc, git, run, now),
+            _ => finish_docs(store, cfg, hc, git, run, now),
         };
     }
     if terminal.as_ref().and_then(|t| t.status.as_deref()) == Some("blocked") {
@@ -464,6 +464,33 @@ fn review_fail(
     Ok(())
 }
 
+fn finish_docs(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    if !cfg.workflow.regate_after_docs || !head_moved(git, run)? {
+        return finalize_ready(store, cfg, hc, git, run, now);
+    }
+    run.docs_done = true;
+    run.state = "gate_checking".into();
+    if save_stage(store, run, "docs_updating", now)? {
+        retire_stage(store, cfg, hc, run, now)?;
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_docs",
+            &run.task_id,
+            "HEAD moved after docs: re-running gate",
+            true,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 fn finalize_ready(
     store: &Store,
     cfg: &Config,
@@ -518,15 +545,20 @@ fn apply_gate_outcome(
     let mut attention = None;
     let mut escalation = None;
     let mut feedback = None;
+    let first_line = outcome.output.lines().next().unwrap_or("");
+    let post_docs_failure = (run.docs_done && !outcome.ok)
+        .then(|| format!("gate failed after docs stage: {first_line}"));
     let detail = if outcome.ok {
-        run.tier_failures = 0;
         run.last_error = None;
         run.head_sha = Some(git.head(&run.worktree_path)?);
-        let role = if run.review_tpl.is_some() {
-            Some("reviewer")
-        } else {
-            run.docs_tpl.as_ref().map(|_| "docs")
+        let role = match (run.docs_done, run.review_tpl.is_some()) {
+            (true, _) => None,
+            (false, true) => Some("reviewer"),
+            (false, false) => run.docs_tpl.as_ref().map(|_| "docs"),
         };
+        if !run.docs_done {
+            run.tier_failures = 0;
+        }
         if let Some(role) = role {
             if run.spawn_seq < 99 {
                 prepare_spawn(store, run, role)?;
@@ -541,30 +573,29 @@ fn apply_gate_outcome(
         }
         format!("pass attempt {}", run.attempt)
     } else {
-        run.tier_failures += 1;
         let error = tail_chars(&outcome.output, 2000);
-        if run.tier_failures >= 2 {
-            run.brief_extra = Some(error.clone());
-            let tier = Tier::parse(&run.tier).context("unknown workflow tier")?;
-            if let Some(next) = tier.next() {
-                escalation = Some(format!("{} → {}", tier.as_str(), next.as_str()));
-                run.tier = next.as_str().into();
-                run.tier_failures = 0;
-                run.state = "queued".into();
-            } else {
-                attention = Some(("queued", "gate failed twice at strong"));
-            }
+        if let Some(reason) = &post_docs_failure {
+            mark_attention(run, "gate_checking", reason);
         } else {
-            feedback = Some(gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error));
+            run.tier_failures += 1;
+            if run.tier_failures >= 2 {
+                let tier = Tier::parse(&run.tier).context("unknown workflow tier")?;
+                if let Some(next) = tier.next() {
+                    escalation = Some(format!("{} → {}", tier.as_str(), next.as_str()));
+                    run.tier = next.as_str().into();
+                    run.tier_failures = 0;
+                    run.state = "queued".into();
+                } else {
+                    attention = Some(("queued", "gate failed twice at strong"));
+                }
+            } else {
+                feedback = Some(gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error));
+                run.state = "queued".into();
+            }
             run.brief_extra = Some(error.clone());
-            run.state = "queued".into();
         }
         run.last_error = Some(error);
-        format!(
-            "fail attempt {}: {}",
-            run.attempt,
-            outcome.output.lines().next().unwrap_or("")
-        )
+        format!("fail attempt {}: {first_line}", run.attempt)
     };
     if let Some((paused_from, reason)) = attention {
         mark_attention(run, paused_from, reason);
@@ -592,7 +623,10 @@ fn apply_gate_outcome(
         )?;
     }
     tx.commit()?;
-    if let Some((_, reason)) = attention {
+    if let Some(reason) = attention
+        .map(|(_, reason)| reason)
+        .or(post_docs_failure.as_deref())
+    {
         publish_attention(store, hc, run, reason, now)?;
     } else if let Some(detail) = escalation {
         notify_manager(store, hc, run, "LỖI", &detail, now)?;

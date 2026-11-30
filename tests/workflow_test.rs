@@ -1320,6 +1320,7 @@ fn gate_feedback_is_dropped_when_cancel_wins_the_cas() -> Result<()> {
 fn first_failure_with_dead_worker_respawns_same_tier() -> Result<()> {
     let mut f = GateFixture::new("mid", "opencode")?;
     f.store.finish_terminal("t1", None, f.now)?;
+    f.hc.terminals.borrow_mut()[0]["state"] = json!("finished");
     f.tick()?;
     f.gate.queue(false, "broken check");
     f.tick()?;
@@ -1932,6 +1933,27 @@ fn queued_review_feedback_pauses_if_old_worker_is_unverified() -> Result<()> {
 }
 
 #[test]
+fn stored_finished_worker_is_not_trusted_when_herdr_reports_a_live_terminal() -> Result<()> {
+    // herdr can reuse an address: the store says t1 finished but t1 now hosts a live Codex.
+    let mut f = queued_review_feedback()?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    f.hc.terminals.borrow_mut()[0]["status"]["app"] = json!("codex");
+    f.tick()?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert!(
+        row.last_error
+            .as_deref()
+            .unwrap()
+            .starts_with("old worker t1 unverified: ")
+    );
+    assert_eq!(f.hc.runs.borrow().len(), 2);
+    assert!(f.hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn queued_review_feedback_briefs_replacement_if_worker_is_confirmed_gone() -> Result<()> {
     for state in [None, Some("finished"), Some("removed")] {
         let mut f = queued_review_feedback()?;
@@ -1939,7 +1961,9 @@ fn queued_review_feedback_briefs_replacement_if_worker_is_confirmed_gone() -> Re
         if let Some(state) = state {
             f.hc.terminals.borrow_mut()[0]["state"] = json!(state);
         } else {
+            // Store and herdr agree; a store-only `finished` is not enough (address reuse).
             f.store.finish_terminal("t1", None, f.now)?;
+            f.hc.terminals.borrow_mut()[0]["state"] = json!("finished");
         }
         f.tick()?;
         let row = f.row()?;

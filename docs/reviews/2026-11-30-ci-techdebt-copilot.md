@@ -10,3 +10,7 @@ VERDICT: FAIL
 
 - Finding 1 (spawn beside an unverified worker): valid, fixed in task 3 (fail closed to `needs_attention`).
 - Finding 2 (feedback re-sent after a crash between `hc.send` and commit): accepted. Delivery is at-least-once; the only effect is the worker receiving the same `CHƯA ĐẠT` feedback twice. An outbox for exactly-once delivery is not worth its cost here. Do not re-report.
+
+## Round 2 (review of e524579)
+
+- **Major — store `finished`/`removed` trusted before a fresh `hc get`** (`retire_for_replacement`, `terminal_is_gone`): accepted. herdr can reuse a terminal address, so a stored state is not proof the old worker stopped. Fixed: when `hc` is available only a fresh `hc get` reporting `finished`/`removed` for the same address confirms the worker is gone (`not_found` still counts as gone only in `terminal_is_gone`, which is used for resubmit, as before); the stored state is a fallback only when no `hc` is available. Regression test `stored_finished_worker_is_not_trusted_when_herdr_reports_a_live_terminal`.

@@ -968,13 +968,8 @@ fn retire_for_replacement(
     address: &str,
     now: i64,
 ) -> Result<Option<String>> {
-    let stored = store.terminal(address)?.filter(|t| t.address == address);
-    if stored
-        .as_ref()
-        .is_some_and(|t| matches!(t.state.as_str(), "finished" | "removed"))
-    {
-        return Ok(None);
-    }
+    // A stored `finished`/`removed` row is not proof: herdr can reuse the address for a new
+    // terminal. Only a fresh `hc get` may confirm the old worker is gone.
     match fresh_worker_is_gone(hc, address) {
         Ok(true) => {
             store.finish_terminal(address, None, now)?;
@@ -998,6 +993,7 @@ fn retire_for_replacement(
             "worker is still live and retirement is disabled".into(),
         ));
     }
+    let stored = store.terminal(address)?.filter(|t| t.address == address);
     if !stored.is_some_and(|t| t.state == "live" && t.app.as_deref() == Some("opencode")) {
         return Ok(Some(
             "store does not identify a live OpenCode worker".into(),
@@ -1280,16 +1276,18 @@ pub fn submit_with_hc(
 }
 
 fn terminal_is_gone(store: &Store, hc: Option<&dyn Hc>, address: &str) -> Result<bool> {
-    if store.terminal(address)?.is_some_and(|terminal| {
-        terminal.address == address && matches!(terminal.state.as_str(), "finished" | "removed")
-    }) {
-        return Ok(true);
-    }
+    // With herdr reachable only a fresh `hc get` counts (addresses can be reused); the stored
+    // state is the fallback only when no `hc` is available.
     let Some(hc) = hc else {
-        return Ok(false);
+        return Ok(store.terminal(address)?.is_some_and(|terminal| {
+            terminal.address == address && matches!(terminal.state.as_str(), "finished" | "removed")
+        }));
     };
     Ok(match hc.get(address) {
-        Ok(status) => status["address"] == address && status["state"] == "finished",
+        Ok(status) => {
+            status["address"] == address
+                && matches!(status["state"].as_str(), Some("finished" | "removed"))
+        }
         Err(err) => err
             .downcast_ref::<HcFailure>()
             .is_some_and(|failure| failure.kind == "not_found"),

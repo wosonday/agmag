@@ -1,8 +1,10 @@
 mod common;
 
-use agmag::git::Git;
+use std::process::Command;
+
+use agmag::git::{Git, GitCli};
 use agmag::mcp::{McpCtx, handle_message, serve};
-use agmag::store::{ApprovalGrant, Store, TerminalRow};
+use agmag::store::{ApprovalGrant, Store, TaskRun, TerminalRow};
 use anyhow::Result;
 use common::FakeHc;
 use serde_json::{Value, json};
@@ -423,7 +425,7 @@ fn err_text(r: &Value) -> String {
 }
 
 #[test]
-fn tool_list_is_exactly_the_phase1_set() {
+fn tool_list_is_exactly_the_current_set() {
     with_ctx(|ctx| {
         let r =
             handle_message(ctx, &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).unwrap();
@@ -443,7 +445,9 @@ fn tool_list_is_exactly_the_phase1_set() {
                 "agm_spawn",
                 "agm_branch_get",
                 "agm_branch_update",
-                "agm_approval_check"
+                "agm_approval_check",
+                "agm_workflow_submit",
+                "agm_workflow_status",
             ]
         );
     });
@@ -576,6 +580,154 @@ fn branch_update_writes_for_non_worker() {
 }
 
 #[test]
+fn workflow_submit_tool_inserts_queued_run() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=MCP Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "core.hooksPath=.git/no-hooks",
+        "commit",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "-qm",
+        "init",
+    ]);
+
+    let store = Store::open_in_memory().unwrap();
+    let hc = FakeHc::default();
+    let ctx = McpCtx {
+        store: &store,
+        hc: &hc,
+        git: &GitCli,
+        cfg_path: repo.path().join("providers.toml"),
+        caller_terminal: Some("ceo-1".into()),
+        clock: || 42,
+    };
+    let r = call(
+        &ctx,
+        "agm_workflow_submit",
+        json!({"task_id": "abc", "repo_cwd": repo.path(), "gate_cmd": "git --version"}),
+    );
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let run = store.task_run("abc").unwrap().unwrap();
+    assert_eq!(run.state, "queued");
+    assert_eq!(run.manager.as_deref(), Some("ceo-1"));
+    assert_eq!(run.created_ms, 42);
+    assert_eq!(r["result"]["structuredContent"], json!(run));
+
+    let r = call(
+        &ctx,
+        "agm_workflow_submit",
+        json!({"task_id": "managed", "repo_cwd": repo.path(), "gate_cmd": "git --version", "manager": "lead"}),
+    );
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(r["result"]["structuredContent"]["manager"], "lead");
+
+    let ctx = McpCtx {
+        caller_terminal: None,
+        ..ctx
+    };
+    let r = call(
+        &ctx,
+        "agm_workflow_submit",
+        json!({"task_id": "anonymous", "repo_cwd": repo.path(), "gate_cmd": "git --version"}),
+    );
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(r["result"]["structuredContent"]["manager"], Value::Null);
+    assert!(hc.calls.borrow().is_empty());
+}
+
+#[test]
+fn workflow_submit_refuses_worker_caller() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let hc = FakeHc::default();
+    let ctx = McpCtx {
+        store: &store,
+        hc: &hc,
+        git: &FakeGit,
+        cfg_path: repo.path().join("providers.toml"),
+        caller_terminal: Some("t9".into()),
+        clock: || 0,
+    };
+    for role in ["worker", " Worker "] {
+        store
+            .upsert_terminal(&TerminalRow {
+                address: "t9".into(),
+                role: Some(role.into()),
+                state: "live".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let r = call(
+            &ctx,
+            "agm_workflow_submit",
+            json!({"task_id": "abc", "repo_cwd": repo.path(), "gate_cmd": "git --version", "manager": "ceo-1"}),
+        );
+        assert!(err_text(&r).contains("worker"));
+        assert!(store.task_run("abc").unwrap().is_none());
+    }
+}
+
+#[test]
+fn workflow_submit_requires_absolute_repo() {
+    with_ctx(|ctx| {
+        let r = call(
+            ctx,
+            "agm_workflow_submit",
+            json!({"task_id": "abc", "repo_cwd": ".", "gate_cmd": "git --version"}),
+        );
+        assert!(err_text(&r).contains("repo_cwd"));
+        assert!(ctx.store.task_run("abc").unwrap().is_none());
+    });
+}
+
+#[test]
+fn workflow_status_lists_runs_and_rejects_unknown_id() {
+    with_ctx(|ctx| {
+        let queued = TaskRun {
+            task_id: "abc".into(),
+            state: "queued".into(),
+            ..Default::default()
+        };
+        let done = TaskRun {
+            task_id: "done".into(),
+            state: "ready".into(),
+            ..Default::default()
+        };
+        ctx.store.insert_task_run(&queued).unwrap();
+        ctx.store.insert_task_run(&done).unwrap();
+
+        let r = call(ctx, "agm_workflow_status", json!({}));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(r["result"]["structuredContent"], json!({"runs": [queued]}));
+
+        let r = call(ctx, "agm_workflow_status", json!({"task_id": "done"}));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(r["result"]["structuredContent"], json!({"runs": [done]}));
+
+        let r = call(ctx, "agm_workflow_status", json!({"task_id": "missing"}));
+        assert!(err_text(&r).contains("missing"));
+    });
+}
+
+#[test]
 fn no_tool_call_ever_kills() {
     let store = Store::open_in_memory().unwrap();
     let hc = FakeHc::default();
@@ -608,6 +760,11 @@ fn no_tool_call_ever_kills() {
             json!({"branches_file": file, "entry": "feat/x", "fields": {"status": "wip"}}),
         ),
         ("agm_approval_check", json!({"action": "spawn_worker"})),
+        (
+            "agm_workflow_submit",
+            json!({"task_id": "abc", "repo_cwd": dir, "gate_cmd": "git --version"}),
+        ),
+        ("agm_workflow_status", json!({})),
     ];
     for (n, a) in calls {
         call(&ctx, n, a);
@@ -645,6 +802,10 @@ fn unknown_argument_keys_are_rejected() {
             json!({"to": "user", "kind": "GIAO", "text": "x", "from": "user"}),
         );
         assert!(err_text(&r).contains("from"));
+        for tool in ["agm_workflow_submit", "agm_workflow_status"] {
+            let r = call(ctx, tool, json!({"bogus": 1}));
+            assert!(err_text(&r).contains("bogus"));
+        }
         assert!(ctx.store.inbox(false).unwrap().is_empty());
     });
 }

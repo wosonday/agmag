@@ -7,10 +7,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use agmag::actions::Caller;
 use agmag::config::Config;
 use agmag::git::Git;
-use agmag::hc::{Hc, RunSpec};
+use agmag::hc::{Hc, HcFailure, RunSpec};
 use agmag::store::{MessageRow, Store, TaskRun};
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
-use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit};
+use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit, submit_with_hc};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -60,7 +60,13 @@ impl Hc for WfHc {
             .iter()
             .find(|t| t["address"] == address)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing {address}"))
+            .ok_or_else(|| {
+                HcFailure {
+                    kind: "not_found".into(),
+                    message: format!("missing {address}"),
+                }
+                .into()
+            })
     }
 
     fn send(&self, address: &str, text: &str, _if_idle: bool, _force: bool) -> Result<Value> {
@@ -1708,6 +1714,91 @@ fn cancelling_docs_retires_only_a_confirmed_opencode_stage() -> Result<()> {
             assert!(action_kinds(&f.store).contains(&"retire_skipped".into()));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn resubmit_refuses_cancelled_run_with_live_worker() -> Result<()> {
+    let f = GateFixture::new("fast", "codex")?;
+    assert_cancelled_resubmit_refused(&f, "t1")
+}
+
+#[test]
+fn resubmit_refuses_cancelled_run_with_live_stage() -> Result<()> {
+    for role in ["reviewer", "docs"] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        if role == "docs" {
+            let mut row = f.row()?;
+            row.review_tpl = None;
+            row.docs_tpl = Some("docs".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        f.pass_gate()?;
+        assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t2"));
+        f.hc.terminals.borrow_mut()[1]["status"]["app"] = json!("claude-code");
+        assert_cancelled_resubmit_refused(&f, "t2")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resubmit_refuses_live_worker_with_retirement_disabled() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.retire_workers = false;
+    assert_cancelled_resubmit_refused(&f, "t1")
+}
+
+fn assert_cancelled_resubmit_refused(f: &GateFixture, address: &str) -> Result<()> {
+    let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    assert_eq!(cancelled.state, "cancelled");
+    let terminal = f.store.terminal(address)?.unwrap();
+    assert_eq!(terminal.state, "live");
+    let actions = action_kinds(&f.store);
+    let calls = f.hc.calls.borrow().clone();
+    let err = queued(&f.store, &f.cfg, &f.git, f._root.path(), "abc").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("abc still has live terminal {address}; stop it or wait before resubmitting")
+    );
+    assert_eq!(f.row()?, cancelled);
+    assert_eq!(f.store.terminal(address)?, Some(terminal));
+    assert_eq!(action_kinds(&f.store), actions);
+    assert_eq!(*f.hc.calls.borrow(), calls);
+    Ok(())
+}
+
+#[test]
+fn resubmit_accepts_finished_worker_and_carries_spawn_sequence() -> Result<()> {
+    let f = GateFixture::new("fast", "codex")?;
+    let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    f.store.finish_terminal("t1", None, f.now)?;
+
+    let row = queued(&f.store, &f.cfg, &f.git, f._root.path(), "abc")?;
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.spawn_seq, cancelled.spawn_seq);
+    assert_eq!(row.terminal, None);
+    Ok(())
+}
+
+#[test]
+fn resubmit_accepts_terminal_confirmed_missing_by_hc() -> Result<()> {
+    let f = GateFixture::new("fast", "codex")?;
+    let cancelled = cancel(&f.store, &f.cfg, &f.hc, "abc", "ceo", f.now)?;
+    assert_eq!(f.store.terminal("t1")?.unwrap().state, "live");
+    f.hc.terminals.borrow_mut().clear();
+
+    let row = submit_with_hc(
+        &f.store,
+        &f.cfg,
+        Some(&f.hc),
+        &f.git,
+        &request(f._root.path()),
+        &USER,
+        "ceo",
+        f.now + 1,
+    )?;
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.spawn_seq, cancelled.spawn_seq);
     Ok(())
 }
 

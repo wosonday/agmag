@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::actions::{self, Caller, SpawnReq};
 use crate::config::Config;
 use crate::git::Git;
-use crate::hc::{Hc, terminal_row_from};
+use crate::hc::{Hc, HcFailure, terminal_row_from};
 use crate::policy;
 use crate::store::{Store, TaskRun};
 
@@ -914,6 +914,23 @@ pub fn submit(
     actor: &str,
     now: i64,
 ) -> Result<TaskRun> {
+    submit_with_hc(store, cfg, None, git, req, caller, actor, now)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "submit also accepts an optional hc probe"
+)]
+pub fn submit_with_hc(
+    store: &Store,
+    cfg: &Config,
+    hc: Option<&dyn Hc>,
+    git: &dyn Git,
+    req: &SubmitReq,
+    caller: &Caller,
+    actor: &str,
+    now: i64,
+) -> Result<TaskRun> {
     ensure!(
         valid_task_id(&req.task_id),
         "invalid task_id: {}",
@@ -1029,6 +1046,16 @@ pub fn submit(
                 existing.state
             );
         }
+        for address in [&existing.terminal, &existing.stage_terminal]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                terminal_is_gone(store, hc, address)?,
+                "{} still has live terminal {address}; stop it or wait before resubmitting",
+                req.task_id
+            );
+        }
         row.spawn_seq = existing.spawn_seq;
         store.delete_task_run(&req.task_id)?;
         store.log_action(
@@ -1044,6 +1071,23 @@ pub fn submit(
     store.log_action(actor, "workflow_submit", &req.task_id, "queued", true, now)?;
     tx.commit()?;
     Ok(row)
+}
+
+fn terminal_is_gone(store: &Store, hc: Option<&dyn Hc>, address: &str) -> Result<bool> {
+    if store.terminal(address)?.is_some_and(|terminal| {
+        terminal.address == address && matches!(terminal.state.as_str(), "finished" | "removed")
+    }) {
+        return Ok(true);
+    }
+    let Some(hc) = hc else {
+        return Ok(false);
+    };
+    Ok(match hc.get(address) {
+        Ok(status) => status["address"] == address && status["state"] == "finished",
+        Err(err) => err
+            .downcast_ref::<HcFailure>()
+            .is_some_and(|failure| failure.kind == "not_found"),
+    })
 }
 
 pub fn list(store: &Store, active_only: bool) -> Result<Vec<TaskRun>> {

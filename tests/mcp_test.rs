@@ -739,6 +739,71 @@ fn workflow_submit_tool_inserts_queued_run() {
 }
 
 #[test]
+fn workflow_resubmit_checks_fresh_terminal_status() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let cfg_path = repo.path().join("providers.toml");
+    std::fs::write(&cfg_path, "[workflow]\ndefault_gate = 'echo ok'\n")?;
+    for (status, fail_get, accepted) in [
+        (json!({"address": "old", "state": "finished"}), false, true),
+        (json!({"address": "old", "state": "live"}), false, false),
+        (json!({"address": "old"}), false, false),
+        (
+            json!({"address": "other", "state": "finished"}),
+            false,
+            false,
+        ),
+        (Value::Null, true, false),
+    ] {
+        let store = Store::open_in_memory()?;
+        let old = TaskRun {
+            task_id: "abc".into(),
+            state: "ready".into(),
+            stage_terminal: Some("old".into()),
+            spawn_seq: 4,
+            ..Default::default()
+        };
+        store.insert_task_run(&old)?;
+        store.upsert_terminal(&TerminalRow {
+            address: "old".into(),
+            state: "live".into(),
+            ..Default::default()
+        })?;
+        let hc = FakeHc {
+            get_responses: [("old".into(), status)].into(),
+            fail_get,
+            ..Default::default()
+        };
+        let ctx = McpCtx {
+            store: &store,
+            hc: &hc,
+            git: &FakeGit,
+            cfg_path: cfg_path.clone(),
+            caller_terminal: None,
+            clock: || 42,
+        };
+        let result = call(
+            &ctx,
+            "agm_workflow_submit",
+            json!({"task_id": "abc", "repo_cwd": repo.path()}),
+        );
+        assert_eq!(result["result"]["isError"], !accepted, "{result}");
+        let row = store.task_run("abc")?.unwrap();
+        if accepted {
+            assert_eq!(row.state, "queued");
+            assert_eq!(row.spawn_seq, old.spawn_seq);
+        } else {
+            assert_eq!(row, old);
+            let actions: i64 = store
+                .conn()
+                .query_row("SELECT COUNT(*) FROM actions", [], |r| r.get(0))?;
+            assert_eq!(actions, 0);
+        }
+        assert!(hc.calls.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn workflow_submit_refuses_worker_caller() {
     let repo = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory().unwrap();

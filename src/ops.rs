@@ -692,7 +692,16 @@ pub fn workflow_submit(
         Caller::User { .. } => terminal.as_deref().unwrap_or("user"),
         Caller::Agent(terminal) => terminal.as_deref().unwrap_or("agent"),
     };
-    let row = agmag::workflow::submit(store, cfg, git, req, caller, actor, now)?;
+    let row = agmag::workflow::submit_with_hc(
+        store,
+        cfg,
+        Some(&HcCli::default()),
+        git,
+        req,
+        caller,
+        actor,
+        now,
+    )?;
     if json_out {
         return print_json(&row);
     }

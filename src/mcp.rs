@@ -318,9 +318,10 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                 docs_template: None,
             };
             let cfg = crate::config::Config::load(&ctx.cfg_path)?;
-            let run = crate::workflow::submit(
+            let run = crate::workflow::submit_with_hc(
                 ctx.store,
                 &cfg,
+                Some(ctx.hc),
                 ctx.git,
                 &req,
                 &crate::actions::Caller::Agent(ctx.caller_terminal.clone()),

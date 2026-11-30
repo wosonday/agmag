@@ -18,9 +18,11 @@ fn sandbox(codex_model: Option<&str>) -> TempDir {
         codex = codex.replace(r#""model":"gpt-6.1-sol""#, &format!(r#""model":"{model}""#));
     }
     fs::write(codex_dir.join("rollout-a.jsonl"), codex).unwrap();
-    fs::copy(
-        "tests/fixtures/claude/mini.jsonl",
+    // Ghi lại nội dung thay vì fs::copy: trên Windows fs::copy giữ mtime cũ của
+    // fixture, khiến phiên rơi khỏi cửa sổ quét SCAN_DAYS sau 7 ngày.
+    fs::write(
         claude_dir.join("s-1.jsonl"),
+        fs::read("tests/fixtures/claude/mini.jsonl").unwrap(),
     )
     .unwrap();
     tmp

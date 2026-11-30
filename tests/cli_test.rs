@@ -1657,6 +1657,23 @@ fn cli_workflow_submit_rejects_prose_gate() {
 }
 
 #[test]
+fn cli_sys_check_human_output_without_json() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["sys", "--check", "--samples", "1"]);
+    let code = out.status.code().expect("exit code");
+    assert!(
+        code == 0 || code == 7,
+        "unexpected exit {code}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("ok") || stdout.starts_with("busy:"),
+        "expected human verdict, got: {stdout}"
+    );
+}
+
+#[test]
 fn cli_sys_check_json_shape() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["sys", "--check", "--json", "--samples", "1"]);

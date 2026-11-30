@@ -27,14 +27,14 @@ Implementation plan: `docs/superpowers/plans/2026-11-30-agm-phase2-workflow-plan
 | Schema **v4**, `src/store/schema_v4.sql` | Schema **v6**, `src/store/schema_v6.sql`, `SCHEMA_VERSION = 6` | v4 = `sessions.effort` (0.3.0), v5 = `approval_grants` (0.5.0) — see `Store::initialize` in `src/store/mod.rs` |
 | Target v0.3.0 | **0.6.0** | 0.3.x–0.5.0 already released |
 | `tier` values `nhanh/vừa/mạnh` | stored as `fast/mid/strong`, aliases accepted | repo task files use `tier: mid` |
-| `task_id` ≤ 27 chars | `[a-z0-9_-]{1,24}` | engine terminal names `wf-<task>-<w|r|d><n>` must pass `actions::valid_name` (≤ 32) |
+| `task_id` ≤ 27 chars | `[a-z0-9_-]{1,24}` | engine terminal names `wf-<task>-<w\|r\|d><n>` must pass `actions::valid_name` (≤ 32) |
 | `task_runs` has 16 columns | + `task_file, base_sha, tier_failures, review_rounds, paused_from, stage_terminal, spawn_role, spawn_name, spawn_seq, brief_extra, msg_seen_id, stage_ms`; `gate_cmd` is NOT NULL | needed for restart safety, escalation counting and message watermarks |
 | `workflow::tick` is a free function | `workflow::Engine::tick(&mut self, …)` | the engine owns in-memory gate jobs (background threads); everything else is in the DB |
 | `daemon_loop` in the lib | it lives in `src/ops.rs` (binary crate) | code reality; the engine is in the lib and is wired there |
 | Gate checks the diff for `eslint-disable` etc. in all files | only JS/TS sources (`*.ts *.tsx *.js *.jsx *.mjs *.cjs *.mts *.cts`) + any change to `eslint.config.*` / `.eslintrc*` | same rule as `docs/ESLINT-CI-GUARDRAILS.md` §4–5; Markdown that mentions the words is not a bypass |
 | `agm log --grep` via `LIKE` / FTS5, `actions` + `task_runs.last_error` | `LIKE` only (no FTS5) over `actions`, `messages` and `task_runs.last_error`; "< 2 ms" is a release-build target, the test uses a generous bound | `LIKE` on these small tables is fast enough; `--task`/`--kind` naturally match messages |
 | MCP `agm_workflow_submit` / `agm_workflow_status` (listed in §3.1) | added in Phase 2; `agm_workflow_submit` refuses callers whose terminal role is `worker` (same rule as `branches::ensure_writer`) | Phase 3 generalises this into role-filtered MCP |
-| Resume only (`agm workflow resume`) | `agm workflow submit | ls | show | resume | cancel` | an operator needs to see and stop runs; `cancel` never kills |
+| Resume only (`agm workflow resume`) | `agm workflow submit \| ls \| show \| resume \| cancel` | an operator needs to see and stop runs; `cancel` never kills |
 | Gate on `verify:` of the task file | precedence `--gate` > task-file `gate:` > task-file `verify:` > `[workflow].default_gate`, and every gate segment's program must be on `PATH` at submit time | `verify:` is often prose ("Run the project's Markdown checks…"); running prose would burn six worker spawns before failing |
 
 Deferred to **Phase 2b** (not in this plan): selectable gate shell (`pwsh`), auto-update of `BRANCHES.md` on `ready`,

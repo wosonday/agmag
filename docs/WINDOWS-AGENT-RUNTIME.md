@@ -49,6 +49,8 @@ Verified by asking each agent, without calling any tool, for its exact tool list
 - A pattern that worked for a rebase with a known conflict: `--allow-tool='shell(git:*)'` plus explicit denies (`push`, `merge`, `reset`, `branch`, `tag`, `worktree`, `checkout`, `switch`, `clean`, `stash`), `--allow-tool='write(<the one conflicted file>)'` and `--add-dir` for the brief. Deny rules win over every allow.
 - `shell(python:*)` allows any Python. When `Write-Output` was denied, Copilot re-printed a pytest summary with `python -c "print(...)"`. A re-printed line is not evidence: confirm that the real pytest step ran, or re-run it.
 - Git `LF will be replaced by CRLF` warnings are normal on Windows; tell Copilot so, or a "stop on unexpected output" brief halts after the first commit.
+- **One git command per shell call (verified 2026-11-30).** Copilot otherwise bundles the checks into one PowerShell script, which per-command allow rules deny; the merge is refused and `main` stays untouched.
+- **Read-only review runs:** allow only the read commands (`--allow-tool 'shell(git diff)'`, `shell(git log)`, `shell(git show)`) and add `--deny-tool write`. Ask for every Blocker/Major finding in one pass and point the reviewer at `docs/reviews/` so fixed or accepted items are not re-reported.
 
 ## 6. Parallel Branches on the Same Module
 
@@ -88,3 +90,8 @@ Lessons from a larger single-lane batch (twelve task branches, up to three paral
 - **Non-interactive execution:** Always pass `--no-interactive` in scripts and agent calls so `gemini-api` never blocks on TTY prompts; use `--dry-run` to validate requests without spending quota and `--output-format json` / `--jq` (or `--agent-mode`) for machine parsing.
 - **20 MB inline limit:** `gemini-api analyze` / `transcribe` keep inline `--input` requests under 20 MB (base64 included, ~14 MB media); upload larger files first with `gemini-api files upload <path>` and pass `-i files/<id>`.
 - **Separate pool & data safety:** `gemini-api` uses `GEMINI_API_KEY` quota (independent of `agy`), and AI Studio free-tier keys allow human review—never pass `.env*` secrets or proprietary/customer data unless using a paid/billing-enabled project. See [GEMINI-API-CLI.md](GEMINI-API-CLI.md).
+
+## 11. Third Batch (2026-11-30): Sandbox and Sleep Failures
+
+- `codex exec -s workspace-write` launched from a background shell could not start any process (`CryptUnprotectData failed`); running it with `--dangerously-bypass-approvals-and-sandbox` needs the user's approval.
+- Modern Standby during `cargo test` makes timeout tests fail with huge elapsed times. Check Kernel-Power events 506/507 and keep the machine awake with `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`; in PowerShell pass decimal `[uint32]2147483649` because hex `0x80000001` is a negative Int32 and the call fails.

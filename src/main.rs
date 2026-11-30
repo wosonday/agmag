@@ -259,6 +259,11 @@ enum Cmd {
     },
     /// Serve agm tools to MCP clients over stdio (JSON-RPC)
     Mcp,
+    /// Inspect and resolve skills from the configured roots
+    Skills {
+        #[command(subcommand)]
+        cmd: SkillsCmd,
+    },
     /// RAM / CPU / disk of this machine and how much each agent's process tree uses (live, not stored)
     Sys,
     /// Run the monitoring UI in a herdr pane
@@ -312,6 +317,17 @@ fn parse_pair(s: &str) -> Result<String, String> {
     } else {
         Err(format!("đối số '{s}' phải có dạng khóa=giá-trị"))
     }
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    /// List skills found in the configured roots
+    Ls,
+    /// Print absolute SKILL.md paths for comma-separated skill names
+    Resolve {
+        /// Comma-separated skill names, in input order
+        csv: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -455,6 +471,8 @@ fn run(cli: Cli) -> Result<()> {
     let db_path = home.join("agm.db");
     let store = Store::open(&db_path)?;
     let json = cli.json || !std::io::stdout().is_terminal();
+    // Skills output follows --json only: piped sessions use `resolve` to fill skill_refs with plain paths.
+    let explicit_json = cli.json;
     let now = now_ms();
 
     let scan_since_ms = match &cli.cmd {
@@ -688,6 +706,10 @@ fn run(cli: Cli) -> Result<()> {
             let stdin = std::io::stdin();
             agmag::mcp::serve(&ctx, stdin.lock(), std::io::stdout().lock())
         }
+        Cmd::Skills { cmd: SkillsCmd::Ls } => ops::skills_ls(&cfg()?, explicit_json),
+        Cmd::Skills {
+            cmd: SkillsCmd::Resolve { csv },
+        } => ops::skills_resolve(&cfg()?, &csv, explicit_json),
         Cmd::Branch {
             cmd: BranchCmd::Get { entry, file },
         } => ops::branch_get(&file, &entry, json),

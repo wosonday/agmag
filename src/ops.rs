@@ -116,6 +116,72 @@ pub fn branch_set(
     Ok(())
 }
 
+// ---------- skills ----------
+
+fn print_skills_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("agm: skills: {warning}");
+    }
+}
+
+fn skill_json(skill: &agmag::skills::Skill) -> serde_json::Value {
+    json!({
+        "name": skill.name,
+        "description": skill.description,
+        "dir": skill.dir.to_string_lossy(),
+        "skill_md": skill.skill_md.to_string_lossy(),
+        "uri": format!("skill://{}/SKILL.md", skill.name),
+    })
+}
+
+/// Print the catalog from `providers.toml`, with scan warnings on stderr.
+pub fn skills_ls(cfg: &Config, json_out: bool) -> Result<()> {
+    let cat = agmag::skills::scan(&cfg.skills.paths);
+    print_skills_warnings(&cat.warnings);
+    if json_out {
+        let skills: Vec<_> = cat.skills.iter().map(skill_json).collect();
+        let shadowed: Vec<_> = cat.shadowed.iter().map(skill_json).collect();
+        return print_json(&json!({
+            "skills": skills,
+            "shadowed": shadowed,
+            "warnings": cat.warnings,
+        }));
+    }
+    let mut t = comfy_table::Table::new();
+    t.load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
+        .set_header(["name", "source dir", "description"]);
+    for skill in &cat.skills {
+        t.add_row(vec![
+            skill.name.clone(),
+            skill.dir.display().to_string(),
+            agmag::skills::short_description(&skill.description),
+        ]);
+    }
+    println!("{t}");
+    for skill in &cat.shadowed {
+        println!("shadowed: {} ({})", skill.name, skill.dir.display());
+    }
+    Ok(())
+}
+
+/// Print absolute `SKILL.md` paths in input order; unknown names fail before any stdout output.
+pub fn skills_resolve(cfg: &Config, csv: &str, json_out: bool) -> Result<()> {
+    let cat = agmag::skills::scan(&cfg.skills.paths);
+    print_skills_warnings(&cat.warnings);
+    let resolved = agmag::skills::resolve(&cat, csv)?;
+    if json_out {
+        let rows: Vec<_> = resolved
+            .iter()
+            .map(|(name, path)| json!({"name": name, "path": path.to_string_lossy()}))
+            .collect();
+        return print_json(&rows);
+    }
+    for (_, path) in &resolved {
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
 // ---------- daemon ----------
 
 pub fn daemon_replay(store: &Store, file: &Path, now: i64) -> Result<usize> {

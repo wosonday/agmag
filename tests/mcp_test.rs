@@ -314,6 +314,161 @@ fn restricted_role_can_read_builtin_skill() {
     });
 }
 
+fn prompt_names(ctx: &McpCtx) -> Vec<String> {
+    request(ctx, "prompts/list", json!({}))["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn initialize_advertises_prompts() {
+    with_ctx(|ctx| {
+        let r = handle_message(
+            ctx,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            r["result"]["capabilities"]["prompts"],
+            json!({"listChanged": false})
+        );
+        assert_eq!(
+            r["result"]["capabilities"]["tools"],
+            json!({"listChanged": false})
+        );
+        assert_eq!(
+            r["result"]["capabilities"]["resources"],
+            json!({"subscribe": false, "listChanged": false})
+        );
+    });
+}
+
+#[test]
+fn prompts_list_has_catalog_skills() {
+    ctx_with_skills(|ctx| {
+        let r = request(ctx, "prompts/list", json!({}));
+        let prompts = r["result"]["prompts"].as_array().unwrap();
+        assert_eq!(
+            prompt_names(ctx),
+            [
+                "agm-branch-ready-protocol",
+                "agm-reviewer-protocol",
+                "agm-worker-protocol",
+                "tdd",
+            ]
+        );
+        for prompt in prompts {
+            assert_eq!(
+                prompt["arguments"],
+                json!([{
+                    "name": "request",
+                    "description": "What to apply the skill to (optional)",
+                    "required": false,
+                }]),
+                "{prompt}"
+            );
+            assert!(
+                !prompt["description"].as_str().unwrap().is_empty(),
+                "{prompt}"
+            );
+        }
+    });
+}
+
+#[test]
+fn prompts_get_returns_skill_text() {
+    ctx_with_skills(|ctx| {
+        let r = request(
+            ctx,
+            "prompts/get",
+            json!({"name": "tdd", "arguments": {"request": "parser"}}),
+        );
+        assert_eq!(r["result"]["description"], "Test-driven development", "{r}");
+        let messages = r["result"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"]["type"], "text");
+        let text = messages[0]["content"]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("Apply the skill \"tdd\" to: parser.\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("# TDD"), "{text}");
+
+        let r = request(ctx, "prompts/get", json!({"name": "tdd"}));
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.starts_with("Apply the skill \"tdd\".\n\n"), "{text}");
+    });
+}
+
+#[test]
+fn prompts_get_errors() {
+    ctx_with_skills(|ctx| {
+        let temp = ctx.cfg_path.parent().unwrap();
+        // A skill-looking directory outside every configured root must never be read.
+        let outside = temp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "SECRET").unwrap();
+        let cases = [
+            (json!({}), "name must be a string"),
+            (json!({"name": 42}), "name must be a string"),
+            (json!({"name": "missing"}), "unknown prompt: missing"),
+            (json!({"name": "../x"}), "unknown prompt: ../x"),
+            (json!({"name": "outside"}), "unknown prompt: outside"),
+            (
+                json!({"name": "tdd", "arguments": {"foo": "x"}}),
+                "unknown prompt argument: foo",
+            ),
+            (
+                json!({"name": "tdd", "arguments": {"request": 1}}),
+                "prompt argument request must be a string",
+            ),
+        ];
+        for (params, message) in cases {
+            let r = request(ctx, "prompts/get", params);
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+            assert_eq!(r["error"]["message"], message, "{r}");
+            assert!(!r.to_string().contains("SECRET"), "{r}");
+        }
+    });
+}
+
+#[test]
+fn prompts_with_broken_config_is_internal_error() {
+    ctx_with_skills(|ctx| {
+        fs::write(&ctx.cfg_path, "[skills").unwrap();
+        for (method, params) in [
+            ("prompts/list", json!({})),
+            ("prompts/get", json!({"name": "tdd"})),
+        ] {
+            let r = request(ctx, method, params);
+            assert_eq!(r["error"]["code"], -32603, "{r}");
+        }
+    });
+}
+
+#[test]
+fn prompts_open_to_restricted_roles() {
+    ctx_with_skills_role(Some("worker"), |ctx| {
+        let r = request(ctx, "prompts/list", json!({}));
+        assert!(r.get("error").is_none(), "{r}");
+        assert_eq!(prompt_names(ctx).len(), 4);
+        let r = request(ctx, "prompts/get", json!({"name": "agm-worker-protocol"}));
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.starts_with("Apply the skill \"agm-worker-protocol\".\n\n"),
+            "{text}"
+        );
+    });
+}
+
 #[test]
 fn initialize_reports_release_version() {
     with_ctx(|ctx| {

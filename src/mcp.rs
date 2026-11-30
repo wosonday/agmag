@@ -490,6 +490,83 @@ fn with_skill_catalog(
     }
 }
 
+fn prompts_list(ctx: &McpCtx, id: &Value) -> Value {
+    with_skill_catalog(ctx, id, |catalog| {
+        let prompts: Vec<_> = catalog
+            .skills
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.name,
+                    "description": skills::short_description(&skill.description),
+                    "arguments": [{
+                        "name": "request",
+                        "description": "What to apply the skill to (optional)",
+                        "required": false,
+                    }],
+                })
+            })
+            .collect();
+        ok(id, json!({"prompts": prompts}))
+    })
+}
+
+fn prompts_get(ctx: &McpCtx, id: &Value, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return err(id, -32602, "name must be a string");
+    };
+    let request = match params.get("arguments") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let mut request = None;
+            for (key, value) in map {
+                if key != "request" {
+                    return err(id, -32602, &format!("unknown prompt argument: {key}"));
+                }
+                let Value::String(text) = value else {
+                    return err(
+                        id,
+                        -32602,
+                        &format!("prompt argument {key} must be a string"),
+                    );
+                };
+                request = Some(text.as_str());
+            }
+            request
+        }
+        Some(_) => return err(id, -32602, "arguments must be an object"),
+    };
+    with_skill_catalog(ctx, id, |catalog| {
+        // Catalog membership is checked before any skill file is read.
+        let Some(skill) = catalog.skills.iter().find(|skill| skill.name == name) else {
+            return err(id, -32602, &format!("unknown prompt: {name}"));
+        };
+        let uri = format!("skill://{name}/SKILL.md");
+        match skills::read_resource(catalog, &uri) {
+            Ok(content) => {
+                let mut text = format!("Apply the skill \"{name}\"");
+                if let Some(request) = request.filter(|request| !request.is_empty()) {
+                    text.push_str(&format!(" to: {request}"));
+                }
+                text.push_str(".\n\n");
+                text.push_str(&content.text);
+                ok(
+                    id,
+                    json!({
+                        "description": skills::short_description(&skill.description),
+                        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                    }),
+                )
+            }
+            Err(ResourceError::Invalid(message)) => err(id, -32602, &message),
+            Err(ResourceError::NotFound(_)) => {
+                err(id, -32002, &format!("resource not found: {uri}"))
+            }
+            Err(ResourceError::Io(message)) => err(id, -32603, &message),
+        }
+    })
+}
+
 fn resources_read(ctx: &McpCtx, id: &Value, params: &Value) -> Value {
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
         return err(id, -32602, "uri must be a string");
@@ -534,6 +611,7 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
                     "capabilities": {
                         "tools": {"listChanged": false},
                         "resources": {"subscribe": false, "listChanged": false},
+                        "prompts": {"listChanged": false},
                     },
                     "serverInfo": {"name": "agm", "version": env!("CARGO_PKG_VERSION")},
                 }),
@@ -572,6 +650,8 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
             )
         }),
         "resources/read" => resources_read(ctx, id, &params),
+        "prompts/list" => prompts_list(ctx, id),
+        "prompts/get" => prompts_get(ctx, id, &params),
         _ => err(id, -32601, &format!("method not found: {method}")),
     })
 }

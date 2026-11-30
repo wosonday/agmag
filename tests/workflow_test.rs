@@ -743,6 +743,150 @@ fn new_engine_never_respawns() -> Result<()> {
     Ok(())
 }
 
+fn run_happy_path(restart_after_tick: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let gate = FakeGate::default();
+    let mut engine = Engine::new(Box::new(gate.clone()));
+    let mut tick = |now| -> Result<TaskRun> {
+        engine.tick(&store, &cfg, &hc, &git, now)?;
+        if restart_after_tick {
+            engine = Engine::new(Box::new(gate.clone()));
+        }
+        Ok(store.task_run("abc")?.unwrap())
+    };
+
+    assert_eq!(
+        queued(&store, &cfg, &git, root.path(), "abc")?.state,
+        "queued"
+    );
+    let worker = tick(10)?;
+    assert_eq!(worker.state, "working");
+    report(&store, worker.terminal.as_deref().unwrap(), "BÁO CÁO")?;
+    assert_eq!(tick(11)?.state, "gate_checking");
+
+    gate.queue(true, "ok");
+    let reviewer = tick(12)?;
+    assert_eq!(reviewer.state, "reviewing");
+    assert_eq!(reviewer.attempt, 1);
+    report(&store, reviewer.stage_terminal.as_deref().unwrap(), "ĐẠT")?;
+    assert_eq!(tick(13)?.state, "ready");
+    assert_eq!(tick(14)?.state, "ready");
+
+    let runs = hc.runs.borrow();
+    let names: Vec<_> = runs.iter().map(|run| run.name.as_deref()).collect();
+    assert_eq!(names, [Some("wf-abc-w1"), Some("wf-abc-r2")]);
+    assert_eq!(gate.starts(), 1);
+    let inbox = store.inbox(false)?;
+    let ready: Vec<_> = inbox
+        .iter()
+        .filter(|item| item.source == "workflow" && item.kind.as_deref() == Some("ready"))
+        .collect();
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].text.contains("abc"));
+    Ok(())
+}
+
+#[test]
+fn happy_path_end_to_end() -> Result<()> {
+    run_happy_path(false)
+}
+
+#[test]
+fn restart_at_every_step_never_double_spawns() -> Result<()> {
+    run_happy_path(true)
+}
+
+#[test]
+fn crash_between_cas_and_run() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    std::fs::create_dir_all(&row.worktree_path)?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    assert!(store.terminals(false)?.is_empty());
+    assert!(hc.ls(false)?.is_empty());
+
+    engine().tick(&store, &cfg, &hc, &git, 10)?;
+    engine().tick(&store, &cfg, &hc, &git, 11)?;
+
+    let runs = hc.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].name.as_deref(), Some("wf-abc-w1"));
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "working");
+    assert_eq!(row.terminal.as_deref(), Some("t1"));
+    assert_eq!(row.spawn_seq, 1);
+    Ok(())
+}
+
+#[test]
+fn two_runs_in_parallel_progress_independently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.max_workers = 2;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    let gate = FakeGate::default();
+    let mut engine = Engine::new(Box::new(gate.clone()));
+    let row = |id| -> Result<TaskRun> { Ok(store.task_run(id)?.unwrap()) };
+    let send = |task: &str, from: &str, kind: &str| {
+        store.add_message(&MessageRow {
+            from: from.into(),
+            to: "user".into(),
+            kind: kind.into(),
+            task: Some(task.into()),
+            status: "inbox".into(),
+            ..Default::default()
+        })
+    };
+
+    queued(&store, &cfg, &git, root.path(), "abc")?;
+    queued(&store, &cfg, &git, root.path(), "def")?;
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    let first = row("abc")?;
+    let second = row("def")?;
+    assert_eq!(first.state, "working");
+    assert_eq!(second.state, "working");
+    assert_ne!(first.terminal, second.terminal);
+
+    send("abc", first.terminal.as_deref().unwrap(), "BÁO CÁO")?;
+    engine.tick(&store, &cfg, &hc, &git, 11)?;
+    assert_eq!(row("abc")?.state, "gate_checking");
+    assert_eq!(row("def")?.state, "working");
+    gate.queue(true, "ok");
+    engine.tick(&store, &cfg, &hc, &git, 12)?;
+    let first = row("abc")?;
+    assert_eq!(first.state, "reviewing");
+    assert_eq!(row("def")?.attempt, 0);
+
+    send("abc", first.stage_terminal.as_deref().unwrap(), "ĐẠT")?;
+    send("def", second.terminal.as_deref().unwrap(), "BÁO CÁO")?;
+    engine.tick(&store, &cfg, &hc, &git, 13)?;
+    assert_eq!(row("abc")?.state, "ready");
+    assert_eq!(row("def")?.state, "gate_checking");
+    gate.queue(true, "ok");
+    engine.tick(&store, &cfg, &hc, &git, 14)?;
+    let second = row("def")?;
+    assert_eq!(second.state, "reviewing");
+    assert_eq!(second.attempt, 1);
+    assert_ne!(first.stage_terminal, second.stage_terminal);
+
+    send("def", second.stage_terminal.as_deref().unwrap(), "ĐẠT")?;
+    engine.tick(&store, &cfg, &hc, &git, 15)?;
+    assert_eq!(row("abc")?.state, "ready");
+    assert_eq!(row("def")?.state, "ready");
+    assert_eq!(hc.runs.borrow().len(), 4);
+    Ok(())
+}
+
 #[test]
 fn classify_spawn_error_detects_brief_undelivered() {
     use agmag::workflow::engine::{SpawnError, classify_spawn_error};

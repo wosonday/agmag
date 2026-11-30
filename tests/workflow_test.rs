@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use agmag::config::Config;
 use agmag::git::Git;
 use agmag::hc::{Hc, RunSpec};
-use agmag::store::{Store, TaskRun};
+use agmag::store::{MessageRow, Store, TaskRun};
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
 use agmag::workflow::{Engine, SubmitReq, cancel, list, resume, submit};
 use anyhow::{Result, bail};
@@ -155,18 +156,37 @@ impl Git for WfGit {
     }
 }
 
+#[derive(Clone, Default)]
+struct FakeGate(Rc<FakeGateState>);
+
 #[derive(Default)]
-struct FakeGate {
+struct FakeGateState {
     outcomes: RefCell<VecDeque<GateOutcome>>,
     starts: Cell<usize>,
+    sender: RefCell<Option<Sender<GateOutcome>>>,
+}
+
+impl FakeGate {
+    fn queue(&self, ok: bool, output: &str) {
+        self.0.outcomes.borrow_mut().push_back(GateOutcome {
+            ok,
+            output: output.into(),
+        });
+    }
+
+    fn starts(&self) -> usize {
+        self.0.starts.get()
+    }
 }
 
 impl GateExec for FakeGate {
     fn start(&self, _job: GateJob) -> Receiver<GateOutcome> {
-        self.starts.set(self.starts.get() + 1);
+        self.0.starts.set(self.starts() + 1);
         let (tx, rx) = mpsc::channel();
-        if let Some(outcome) = self.outcomes.borrow_mut().pop_front() {
+        if let Some(outcome) = self.0.outcomes.borrow_mut().pop_front() {
             tx.send(outcome).unwrap();
+        } else {
+            self.0.sender.replace(Some(tx));
         }
         rx
     }
@@ -437,7 +457,7 @@ fn resume_and_cancel_rules() -> Result<()> {
         ]
     );
     assert!(hc.calls.borrow().is_empty());
-    assert_eq!(gate.starts.get(), 0);
+    assert_eq!(gate.starts(), 0);
     Ok(())
 }
 
@@ -871,4 +891,330 @@ fn attention_notifies_manager_but_never_sends_to_user() -> Result<()> {
         );
     }
     Ok(())
+}
+
+struct GateFixture {
+    store: Store,
+    cfg: Config,
+    git: WfGit,
+    hc: WfHc,
+    gate: FakeGate,
+    engine: Engine,
+    now: i64,
+    _root: tempfile::TempDir,
+}
+
+impl GateFixture {
+    fn new(tier: &str, app: &str) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        let hc = WfHc {
+            apps: HashMap::from([(format!("worker-{tier}"), app.into())]),
+            ..Default::default()
+        };
+        let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
+        row.tier = tier.into();
+        assert!(store.cas_task_run(&row, "queued")?);
+        let gate = FakeGate::default();
+        let mut f = Self {
+            store,
+            cfg,
+            git,
+            hc,
+            engine: Engine::new(Box::new(gate.clone())),
+            gate,
+            now: 10,
+            _root: root,
+        };
+        f.tick()?;
+        assert_eq!(f.row()?.state, "working");
+        Ok(f)
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.now += 1;
+        self.engine
+            .tick(&self.store, &self.cfg, &self.hc, &self.git, self.now)
+    }
+
+    fn row(&self) -> Result<TaskRun> {
+        Ok(self.store.task_run("abc")?.unwrap())
+    }
+
+    fn enter_gate(&mut self) -> Result<()> {
+        report(&self.store, "t1", "BÁO CÁO")?;
+        self.tick()?;
+        assert_eq!(self.row()?.state, "gate_checking");
+        Ok(())
+    }
+
+    fn fail_twice(&mut self) -> Result<()> {
+        for error in ["first failure", "second failure"] {
+            self.enter_gate()?;
+            self.gate.queue(false, error);
+            self.tick()?;
+        }
+        Ok(())
+    }
+}
+
+fn report(store: &Store, from: &str, kind: &str) -> Result<i64> {
+    store.add_message(&MessageRow {
+        from: from.into(),
+        to: "user".into(),
+        kind: kind.into(),
+        task: Some("abc".into()),
+        status: "inbox".into(),
+        ..Default::default()
+    })
+}
+
+const LINT_BYPASS_DIFF: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n+// eslint-disable-next-line";
+
+#[test]
+fn report_moves_to_gate_and_pass_spawns_reviewer() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    *f.git.head.borrow_mut() = "abcdef0123456789abcdef0123456789abcdef01".into();
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.attempt, 1);
+    assert_eq!(row.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    assert_eq!(row.state, "reviewing");
+    assert_eq!(row.stage_terminal.as_deref(), Some("t2"));
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs[1].name.as_deref(), Some("wf-abc-r2"));
+    assert_eq!(runs[1].labels["agm.role"], "reviewer");
+    Ok(())
+}
+
+#[test]
+fn finished_worker_goes_to_gate() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.row()?.attempt, 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn dirty_worktree_fails_gate_without_running_it() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.git.clean.set(false);
+    f.enter_gate()?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(f.gate.starts(), 0);
+    assert!(row.last_error.unwrap().contains("uncommitted"));
+    assert_eq!(row.tier_failures, 1);
+    Ok(())
+}
+
+#[test]
+fn eslint_disable_blocked_with_zero_llm_tokens() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.git.diff.replace(LINT_BYPASS_DIFF.into());
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 0);
+    assert!(
+        f.hc.runs
+            .borrow()
+            .iter()
+            .all(|r| r.labels["agm.role"] != "reviewer")
+    );
+    assert!(f.row()?.last_error.unwrap().contains("eslint-disable"));
+    let ok: bool = f.store.conn().query_row(
+        "SELECT ok FROM actions WHERE kind = 'workflow_gate' AND target = 'abc'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(!ok);
+    Ok(())
+}
+
+#[test]
+fn block_lint_bypass_false_skips_scan() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.block_lint_bypass = false;
+    f.git.diff.replace(LINT_BYPASS_DIFF.into());
+    f.enter_gate()?;
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn first_failure_sends_error_to_live_worker() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.gate.queue(false, "broken check");
+    f.tick()?;
+    assert!(f.hc.calls.borrow().iter().any(|call| {
+        call.starts_with("send t1 ")
+            && call.contains("[CHƯA ĐẠT] [ID abc]")
+            && call.contains("broken check")
+    }));
+    let feedback = f.store.messages(1)?.pop().unwrap();
+    assert_eq!(feedback.status, "sent");
+    assert_eq!(f.row()?.state, "working");
+    assert!(f.row()?.msg_seen_id >= feedback.id);
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn first_failure_with_dead_worker_respawns_same_tier() -> Result<()> {
+    let mut f = GateFixture::new("mid", "opencode")?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    f.tick()?;
+    f.gate.queue(false, "broken check");
+    f.tick()?;
+    assert_eq!(f.row()?.state, "queued");
+    assert!(
+        !f.hc
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("send t1 "))
+    );
+    f.tick()?;
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs[1].name.as_deref(), Some("wf-abc-w2"));
+    assert_eq!(runs[1].argv[0], "worker-mid");
+    assert!(runs[1].argv[1].contains("Previous attempt failed:"));
+    assert!(runs[1].argv[1].contains("broken check"));
+    Ok(())
+}
+
+#[test]
+fn two_failures_escalate_tier() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.fail_twice()?;
+    let row = f.row()?;
+    assert_eq!(row.tier, "mid");
+    assert_eq!(row.tier_failures, 0);
+    assert_eq!(row.state, "queued");
+    f.tick()?;
+    assert_eq!(f.hc.runs.borrow()[1].argv[0], "worker-mid");
+    let detail: String = f.store.conn().query_row(
+        "SELECT detail FROM actions WHERE kind = 'workflow_escalate'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(detail, "fast → mid");
+    Ok(())
+}
+
+#[test]
+fn strong_exhausted_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("strong", "opencode")?;
+    f.fail_twice()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("queued"));
+    assert_eq!(row.brief_extra.as_deref(), Some("second failure"));
+    assert!(f.store.inbox(true)?.iter().any(|i| {
+        i.source == "workflow" && i.text.contains("abc") && i.text.contains("resume")
+    }));
+    f.tick()?;
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn retire_kills_only_opencode() -> Result<()> {
+    for (app, killed) in [("opencode", true), ("claude-code", false), ("codex", false)] {
+        let mut f = GateFixture::new("fast", app)?;
+        f.fail_twice()?;
+        f.tick()?;
+        let calls = f.hc.calls.borrow();
+        assert_eq!(calls.iter().any(|c| c == "kill t1"), killed);
+        assert!(!calls.iter().any(|c| c.starts_with("interrupt")));
+        assert_eq!(
+            f.store.terminal("t1")?.unwrap().state,
+            if killed { "finished" } else { "live" }
+        );
+        assert!(f.store.inbox(true)?.iter().all(|i| i.source != "request"));
+    }
+    Ok(())
+}
+
+#[test]
+fn retire_disabled_never_kills() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.retire_workers = false;
+    f.fail_twice()?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill")));
+    Ok(())
+}
+
+#[test]
+fn pending_gate_waits() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    for _ in 0..2 {
+        f.tick()?;
+        assert_eq!(f.row()?.state, "gate_checking");
+        assert_eq!(f.row()?.attempt, 0);
+        assert_eq!(f.gate.starts(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_restarted_after_engine_restart() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 2);
+    assert_eq!(f.row()?.attempt, 0);
+    f.gate
+        .0
+        .sender
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .send(GateOutcome {
+            ok: true,
+            output: "ok".into(),
+        })?;
+    f.tick()?;
+    assert_eq!(f.row()?.attempt, 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn workflow_source_has_no_direct_kill() {
+    for source in [
+        include_str!("../src/workflow/mod.rs"),
+        include_str!("../src/workflow/engine.rs"),
+        include_str!("../src/workflow/gate.rs"),
+        include_str!("../src/workflow/meta.rs"),
+    ] {
+        for forbidden in [
+            "hc.kill(",
+            "hc.interrupt(",
+            "actions::interrupt",
+            "Caller::User",
+        ] {
+            assert!(!source.contains(forbidden), "{forbidden}");
+        }
+    }
 }

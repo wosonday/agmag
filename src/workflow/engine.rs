@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -11,19 +12,20 @@ use crate::hc::{Hc, terminal_row_from};
 use crate::policy;
 use crate::store::{Store, TaskRun};
 
-use super::gate::{GateExec, GateOutcome};
+use super::gate::{GateExec, GateJob, GateOutcome, lint_bypass_violations};
+use super::gate_feedback;
 use super::{FINAL_STATES, Tier, gate_preflight, parse_task_file, split_gate, valid_task_id};
 use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, worker_brief};
 
 pub struct Engine {
-    _exec: Box<dyn GateExec>,
+    exec: Box<dyn GateExec>,
     pending: HashMap<String, Receiver<GateOutcome>>,
 }
 
 impl Engine {
     pub fn new(exec: Box<dyn GateExec>) -> Self {
         Self {
-            _exec: exec,
+            exec,
             pending: HashMap::new(),
         }
     }
@@ -45,7 +47,17 @@ impl Engine {
                 .any(|r| &r.task_id == id && r.state == "gate_checking")
         });
         for mut run in runs {
-            if let Err(err) = advance(store, cfg, hc, git, &mut run, now) {
+            let result = if run.state == "gate_checking" {
+                self.check_gate(cfg, git, &run).and_then(|outcome| {
+                    if let Some(outcome) = outcome {
+                        apply_gate_outcome(store, cfg, hc, git, &mut run, outcome, now)?;
+                    }
+                    Ok(())
+                })
+            } else {
+                advance(store, cfg, hc, git, &mut run, now)
+            };
+            if let Err(err) = result {
                 eprintln!("workflow {}: {err:#}", run.task_id);
                 store.log_action(
                     WORKFLOW_ACTOR,
@@ -58,6 +70,54 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn check_gate(
+        &mut self,
+        cfg: &Config,
+        git: &dyn Git,
+        run: &TaskRun,
+    ) -> Result<Option<GateOutcome>> {
+        if let Some(rx) = self.pending.remove(&run.task_id) {
+            match rx.try_recv() {
+                Ok(outcome) => return Ok(Some(outcome)),
+                Err(TryRecvError::Empty) => {
+                    self.pending.insert(run.task_id.clone(), rx);
+                    return Ok(None);
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if !git.is_clean(&run.worktree_path)? {
+            return Ok(Some(GateOutcome {
+                ok: false,
+                output: "worktree has uncommitted changes: commit your work".into(),
+            }));
+        }
+        if cfg.workflow.block_lint_bypass {
+            let violations =
+                lint_bypass_violations(&git.diff_since(&run.worktree_path, &run.base_sha)?);
+            if !violations.is_empty() {
+                return Ok(Some(GateOutcome {
+                    ok: false,
+                    output: format!("lint bypass blocked:\n{}", violations.join("\n")),
+                }));
+            }
+        }
+        let rx = self.exec.start(GateJob {
+            task_id: run.task_id.clone(),
+            cwd: run.worktree_path.clone(),
+            cmd: run.gate_cmd.clone(),
+            timeout: Duration::from_secs(cfg.workflow.gate_timeout_min.saturating_mul(60)),
+        });
+        match rx.try_recv() {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(TryRecvError::Empty) => {
+                self.pending.insert(run.task_id.clone(), rx);
+                Ok(None)
+            }
+            Err(TryRecvError::Disconnected) => Ok(None),
+        }
     }
 }
 
@@ -115,8 +175,190 @@ fn advance(
             begin_spawn(store, cfg, hc, run, "worker", now)
         }
         "spawning" => attempt_spawn(store, cfg, hc, run, now),
+        "working" => advance_worker(store, run, now),
         _ => Ok(()),
     }
+}
+
+fn advance_worker(store: &Store, run: &mut TaskRun, now: i64) -> Result<()> {
+    let mut senders = Vec::new();
+    let mut live = false;
+    if let Some(address) = &run.terminal {
+        senders.push(address.clone());
+        if let Some(terminal) = store.terminal(address)? {
+            senders.extend(terminal.name);
+            live = terminal.state == "live";
+        }
+    }
+    let mut to_gate = !live;
+    let seen = run.msg_seen_id;
+    for message in store.messages_from_since(&senders, seen)? {
+        run.msg_seen_id = message.id;
+        if matches!(message.kind.as_str(), "BÁO CÁO" | "ĐẠT" | "LỖI") {
+            to_gate = true;
+            break;
+        }
+    }
+    if to_gate {
+        run.state = "gate_checking".into();
+        run.stage_ms = now;
+    }
+    if to_gate || run.msg_seen_id != seen {
+        run.updated_ms = now;
+        store.cas_task_run(run, "working")?;
+    }
+    Ok(())
+}
+
+fn apply_gate_outcome(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &mut TaskRun,
+    outcome: GateOutcome,
+    now: i64,
+) -> Result<()> {
+    run.attempt += 1;
+    let mut attention = None;
+    let mut escalation = None;
+    let detail = if outcome.ok {
+        run.tier_failures = 0;
+        run.last_error = None;
+        run.head_sha = Some(git.head(&run.worktree_path)?);
+        let role = if run.review_tpl.is_some() {
+            Some("reviewer")
+        } else {
+            run.docs_tpl.as_ref().map(|_| "docs")
+        };
+        if let Some(role) = role {
+            if run.spawn_seq < 99 {
+                prepare_spawn(store, run, role)?;
+            } else {
+                attention = Some(("gate_checking", "too many spawns"));
+            }
+        } else if git.is_clean(&run.worktree_path)? {
+            run.state = "ready".into();
+        } else {
+            attention = Some(("gate_checking", "uncommitted changes after gate"));
+        }
+        format!("pass attempt {}", run.attempt)
+    } else {
+        run.tier_failures += 1;
+        let error = tail_chars(&outcome.output, 2000);
+        if run.tier_failures >= 2 {
+            run.brief_extra = Some(error.clone());
+            let tier = Tier::parse(&run.tier).context("unknown workflow tier")?;
+            if let Some(next) = tier.next() {
+                escalation = Some(format!("{} → {}", tier.as_str(), next.as_str()));
+                run.tier = next.as_str().into();
+                run.tier_failures = 0;
+                run.state = "queued".into();
+            } else {
+                attention = Some(("queued", "gate failed twice at strong"));
+            }
+        } else if send_gate_feedback(store, hc, run, &error, now)? {
+            run.state = "working".into();
+            run.msg_seen_id = store.max_message_id()?;
+        } else {
+            run.brief_extra = Some(error.clone());
+            run.state = "queued".into();
+        }
+        run.last_error = Some(error);
+        format!(
+            "fail attempt {}: {}",
+            run.attempt,
+            outcome.output.lines().next().unwrap_or("")
+        )
+    };
+    if let Some((paused_from, reason)) = attention {
+        mark_attention(run, paused_from, reason);
+    }
+    run.stage_ms = now;
+    run.updated_ms = now;
+    let tx = store.conn().unchecked_transaction()?;
+    if !store.cas_task_run(run, "gate_checking")? {
+        return Ok(());
+    }
+    store.log_action(
+        WORKFLOW_ACTOR,
+        "workflow_gate",
+        &run.task_id,
+        &detail,
+        outcome.ok,
+        now,
+    )?;
+    if let Some(detail) = &escalation {
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_escalate",
+            &run.task_id,
+            detail,
+            true,
+            now,
+        )?;
+    }
+    tx.commit()?;
+    if let Some((_, reason)) = attention {
+        publish_attention(store, hc, run, reason, now)?;
+    } else if let Some(detail) = escalation {
+        notify_manager(store, hc, run, "LỖI", &detail, now)?;
+    } else if run.state == "spawning" {
+        attempt_spawn(store, cfg, hc, run, now)?;
+    } else if run.state == "ready" {
+        if let Some(address) = &run.terminal {
+            retire(store, cfg, hc, address, now)?;
+        }
+        let head: String = run
+            .head_sha
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(12)
+            .collect();
+        let text = format!(
+            "workflow {} ready: branch {} head {head} worktree {}",
+            run.task_id, run.branch, run.worktree_path
+        );
+        store.open_inbox(None, "workflow", Some("ready"), &text, now)?;
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_ready",
+            &run.task_id,
+            &text,
+            true,
+            now,
+        )?;
+        notify_manager(store, hc, run, "ĐẠT", &text, now)?;
+    }
+    Ok(())
+}
+
+fn send_gate_feedback(
+    store: &Store,
+    hc: &dyn Hc,
+    run: &TaskRun,
+    error: &str,
+    now: i64,
+) -> Result<bool> {
+    let Some(address) = &run.terminal else {
+        return Ok(false);
+    };
+    if !store.terminal(address)?.is_some_and(|t| t.state == "live") {
+        return Ok(false);
+    }
+    let feedback = gate_feedback(run.attempt, &run.tier, &run.gate_cmd, error);
+    let message = actions::send(
+        store,
+        hc,
+        WORKFLOW_ACTOR,
+        address,
+        "CHƯA ĐẠT",
+        Some(&run.task_id),
+        &feedback,
+        now,
+    )?;
+    Ok(message.status == "sent")
 }
 
 fn begin_spawn(
@@ -132,6 +374,16 @@ fn begin_spawn(
         return needs_attention(store, hc, run, &from, "too many spawns", now);
     }
     let expected = run.state.clone();
+    prepare_spawn(store, run, role)?;
+    run.stage_ms = now;
+    run.updated_ms = now;
+    if store.cas_task_run(run, &expected)? {
+        attempt_spawn(store, cfg, hc, run, now)?;
+    }
+    Ok(())
+}
+
+fn prepare_spawn(store: &Store, run: &mut TaskRun, role: &str) -> Result<()> {
     let letter = match role {
         "worker" => 'w',
         "reviewer" => 'r',
@@ -143,11 +395,6 @@ fn begin_spawn(
     run.spawn_name = Some(stage_name(&run.task_id, letter, run.spawn_seq));
     run.msg_seen_id = store.max_message_id()?;
     run.state = "spawning".into();
-    run.stage_ms = now;
-    run.updated_ms = now;
-    if store.cas_task_run(run, &expected)? {
-        attempt_spawn(store, cfg, hc, run, now)?;
-    }
     Ok(())
 }
 
@@ -334,14 +581,28 @@ fn needs_attention(
     now: i64,
 ) -> Result<()> {
     let expected = run.state.clone();
-    run.state = "needs_attention".into();
-    run.paused_from = Some(paused_from.into());
-    run.last_error = Some(tail_chars(reason, 2000));
+    mark_attention(run, paused_from, reason);
     run.stage_ms = now;
     run.updated_ms = now;
     if !store.cas_task_run(run, &expected)? {
         return Ok(());
     }
+    publish_attention(store, hc, run, reason, now)
+}
+
+fn mark_attention(run: &mut TaskRun, paused_from: &str, reason: &str) {
+    run.state = "needs_attention".into();
+    run.paused_from = Some(paused_from.into());
+    run.last_error = Some(tail_chars(reason, 2000));
+}
+
+fn publish_attention(
+    store: &Store,
+    hc: &dyn Hc,
+    run: &TaskRun,
+    reason: &str,
+    now: i64,
+) -> Result<()> {
     let text = format!(
         "workflow {} needs attention: {reason} — fix it, then run `agm workflow resume {}`",
         run.task_id, run.task_id
@@ -355,15 +616,26 @@ fn needs_attention(
         true,
         now,
     )?;
+    notify_manager(store, hc, run, "LỖI", &text, now)
+}
+
+fn notify_manager(
+    store: &Store,
+    hc: &dyn Hc,
+    run: &TaskRun,
+    kind: &str,
+    text: &str,
+    now: i64,
+) -> Result<()> {
     if let Some(manager) = run.manager.as_deref().filter(|m| *m != "user") {
         actions::send(
             store,
             hc,
             WORKFLOW_ACTOR,
             manager,
-            "LỖI",
+            kind,
             Some(&run.task_id),
-            &text,
+            text,
             now,
         )?;
     }

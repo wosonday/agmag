@@ -2084,6 +2084,122 @@ fn question_pauses_and_resume_continues() -> Result<()> {
 }
 
 #[test]
+fn auto_resume_off_keeps_paused() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    Ok(())
+}
+
+#[test]
+fn auto_resume_answered_by_message() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "working");
+    assert_eq!(row.paused_from, None);
+    let (actor, detail): (String, String) = f.store.conn().query_row(
+        "SELECT actor, detail FROM actions WHERE kind = 'workflow_resume'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(actor, "agm-workflow");
+    assert!(detail.contains("auto"), "{detail}");
+    Ok(())
+}
+
+#[test]
+fn auto_resume_answered_by_reply() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    f.store
+        .set_terminal_status("t1", Some("idle"), None, None, 0, f.now)?;
+    f.store
+        .log_action("user", "reply", "t1", "yes", true, f.now + 1)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    f.store
+        .set_terminal_status("t1", Some("idle"), None, None, 0, f.now)?;
+    f.store
+        .log_action("user", "reply", "t1", "no", false, f.now + 1)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    Ok(())
+}
+
+#[test]
+fn auto_resume_requires_live_unblocked_terminal() -> Result<()> {
+    // Finished terminal.
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+
+    // Still blocked.
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    answer(&f.store, "ceo", "t1", "use the new one")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "paused");
+    Ok(())
+}
+
+#[test]
+fn needs_attention_never_auto_resumes() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.auto_resume = "answered".into();
+    f.cfg.workflow.stage_timeout_min = 1;
+    f.now = f.row()?.stage_ms + 60_001;
+    f.tick()?;
+    let attention = f.row()?;
+    assert_eq!(attention.state, "needs_attention");
+    answer(&f.store, "ceo", "t1", "are you there?")?;
+    f.tick()?;
+    assert_eq!(f.row()?, attention);
+    Ok(())
+}
+
+fn answer(store: &Store, from: &str, to: &str, text: &str) -> Result<i64> {
+    store.add_message(&MessageRow {
+        from: from.into(),
+        to: to.into(),
+        kind: "BÁO CÁO".into(),
+        task: Some("abc".into()),
+        text: text.into(),
+        status: "sent".into(),
+        ..Default::default()
+    })
+}
+
+#[test]
 fn blocked_status_pauses() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.store

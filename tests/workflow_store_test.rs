@@ -181,6 +181,47 @@ fn max_message_id_and_messages_from_since() -> anyhow::Result<()> {
 }
 
 #[test]
+fn answered_since_rules() -> anyhow::Result<()> {
+    let msg = |from: &str, to: &str| MessageRow {
+        ts_ms: 100,
+        from: from.into(),
+        to: to.into(),
+        kind: "BÁO CÁO".into(),
+        status: "sent".into(),
+        ..Default::default()
+    };
+
+    let store = Store::open_in_memory()?;
+    let watermark = store.add_message(&msg("ceo", "t1"))?;
+    assert!(store.answered_since(&["t1".into()], watermark - 1, 0)?);
+    assert!(!store.answered_since(&["t1".into()], watermark, 0)?);
+
+    // A message from the terminal itself is not an answer.
+    let store = Store::open_in_memory()?;
+    let own = store.add_message(&msg("t1", "t1"))?;
+    assert!(!store.answered_since(&["t1".into()], own - 1, 0)?);
+
+    // Address and name are both accepted.
+    let store = Store::open_in_memory()?;
+    let named = store.add_message(&msg("ceo", "w-a"))?;
+    assert!(store.answered_since(&["t1".into(), "w-a".into()], named - 1, 0)?);
+    assert!(!store.answered_since(&["t1".into()], named - 1, 0)?);
+
+    // A successful reply counts from `since_ms`; a failed one never counts.
+    let store = Store::open_in_memory()?;
+    store.add_message(&msg("ceo", "t1"))?;
+    store.log_action("user", "reply", "t1", "yes", true, 500)?;
+    assert!(store.answered_since(&["t1".into()], 1, 500)?);
+    assert!(!store.answered_since(&["t1".into()], 1, 501)?);
+    assert!(!store.answered_since(&["other".into()], 1, 500)?);
+
+    let store = Store::open_in_memory()?;
+    store.log_action("user", "reply", "t1", "no", false, 500)?;
+    assert!(!store.answered_since(&["t1".into()], 1, 500)?);
+    Ok(())
+}
+
+#[test]
 fn delete_task_run_reports_found() -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;
     store.insert_task_run(&run("abc"))?;

@@ -247,8 +247,57 @@ fn advance(
         }
         "spawning" => attempt_spawn(store, cfg, hc, run, None, now),
         "working" | "reviewing" | "docs_updating" => advance_stage(store, cfg, hc, git, run, now),
+        "paused" => maybe_auto_resume(store, cfg, run, now),
         _ => Ok(()),
     }
+}
+
+fn maybe_auto_resume(store: &Store, cfg: &Config, run: &mut TaskRun, now: i64) -> Result<()> {
+    if cfg.workflow.auto_resume != "answered" {
+        return Ok(());
+    }
+    let Some(stage) = run.paused_from.clone() else {
+        return Ok(());
+    };
+    if !matches!(stage.as_str(), "working" | "reviewing" | "docs_updating") {
+        return Ok(());
+    }
+    let address = if stage == "working" {
+        run.terminal.clone()
+    } else {
+        run.stage_terminal.clone()
+    };
+    let Some(address) = address else {
+        return Ok(());
+    };
+    let Some(terminal) = store.terminal(&address)? else {
+        return Ok(());
+    };
+    if terminal.state != "live" || terminal.status.as_deref() == Some("blocked") {
+        return Ok(());
+    }
+    let mut senders = vec![address];
+    if let Some(name) = terminal.name {
+        senders.push(name);
+    }
+    if !store.answered_since(&senders, run.msg_seen_id, run.stage_ms)? {
+        return Ok(());
+    }
+    run.state = stage;
+    run.paused_from = None;
+    run.stage_ms = now;
+    run.updated_ms = now;
+    if store.cas_task_run(run, "paused")? {
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_resume",
+            &run.task_id,
+            &format!("{} (auto: answered)", run.state),
+            true,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 fn advance_stage(

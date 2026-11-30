@@ -255,4 +255,50 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+
+    /// A message to one of `terminals` with id > after_id whose sender is not one of `terminals`, or a successful
+    /// `reply` action (actions.kind = 'reply', ok = 1) targeting one of them with ts_ms >= since_ms.
+    pub fn answered_since(
+        &self,
+        terminals: &[String],
+        after_id: i64,
+        since_ms: i64,
+    ) -> Result<bool> {
+        if terminals.is_empty() {
+            return Ok(false);
+        }
+        let ph = numbered_placeholders(terminals.len());
+        let after_idx = terminals.len() + 1;
+        let since_idx = terminals.len() + 1;
+        let mut binds: Vec<&dyn ToSql> = terminals.iter().map(|t| t as &dyn ToSql).collect();
+        binds.push(&after_id);
+        let message = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM messages
+                     WHERE to_t IN ({ph}) AND from_t NOT IN ({ph}) AND id > ?{after_idx} LIMIT 1"
+                ),
+                binds.as_slice(),
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if message.is_some() {
+            return Ok(true);
+        }
+        binds.pop();
+        binds.push(&since_ms);
+        let reply = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM actions
+                     WHERE kind = 'reply' AND ok = 1 AND target IN ({ph}) AND ts_ms >= ?{since_idx} LIMIT 1"
+                ),
+                binds.as_slice(),
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(reply.is_some())
+    }
 }

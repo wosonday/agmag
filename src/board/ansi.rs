@@ -238,7 +238,12 @@ mod tests {
         let snap =
             dashboard::snapshot(&store, &crate::config::Config::builtin(), 1_800_000_000_000)
                 .expect("snapshot");
-        for sec in [Section::Usage, Section::Budgets, Section::System] {
+        for sec in [
+            Section::Usage,
+            Section::Budgets,
+            Section::System,
+            Section::Workflows,
+        ] {
             let body = dashboard::render_section_body(&snap, sec, 100);
             let text = ansi_to_text(&body);
             assert!(!text.lines.is_empty(), "{sec:?} produced no lines");

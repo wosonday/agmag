@@ -1,8 +1,11 @@
 use agmag::config::Config;
-use agmag::dashboard::{TuiCmd, parse_command, render, render_scoped, snapshot};
+use agmag::dashboard::{
+    Section, TuiCmd, parse_command, parse_view, render, render_scoped, render_view, snapshot,
+};
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
 use agmag::report::QuotaRow;
-use agmag::store::{BudgetRow, Store, TerminalRow};
+use agmag::store::{BudgetRow, Store, TaskRun, TerminalRow};
+use unicode_width::UnicodeWidthStr;
 
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1194,4 +1197,127 @@ fn snapshot_loads_more_messages_than_plain_prints() -> anyhow::Result<()> {
         .count();
     assert_eq!(shown, agmag::dashboard::PLAIN_MESSAGES, "{plain}");
     Ok(())
+}
+
+const WF_NOW: i64 = 1_800_000_000_000;
+
+fn wf_run(task_id: &str, state: &str, updated_ms: i64) -> TaskRun {
+    TaskRun {
+        task_id: task_id.into(),
+        tier: "mid".into(),
+        attempt: 2,
+        state: state.into(),
+        terminal: Some("t5".into()),
+        updated_ms,
+        ..Default::default()
+    }
+}
+
+fn workflow_store() -> anyhow::Result<Store> {
+    let store = seeded()?;
+    store.insert_task_run(&TaskRun {
+        last_error: Some("gate failed\nmore".into()),
+        ..wf_run("wf-attention", "needs_attention", WF_NOW - 120_000)
+    })?;
+    store.insert_task_run(&wf_run("wf-working", "working", WF_NOW - 60_000))?;
+    store.insert_task_run(&TaskRun {
+        terminal: None,
+        ..wf_run("wf-ready", "ready", WF_NOW - 2 * 86_400_000)
+    })?;
+    Ok(store)
+}
+
+#[test]
+fn snapshot_collects_workflows() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    assert_eq!(
+        snap.workflows.len(),
+        2,
+        "final run older than 24 h is hidden"
+    );
+    assert_eq!(snap.workflows[0].task_id, "wf-attention");
+    assert_eq!(snap.workflows[0].last_error.as_deref(), Some("gate failed"));
+    assert_eq!(snap.workflows[0].terminal, "w-login-7-1");
+    assert_eq!(snap.workflows[1].task_id, "wf-working");
+    Ok(())
+}
+
+#[test]
+fn workflows_section_renders_rows_at_110() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 110, &[Section::Workflows], None));
+    for needle in [
+        "WORKFLOWS",
+        "wf-attention",
+        "mid",
+        "needs_attention",
+        "w-login-7-1",
+        "└ gate failed",
+    ] {
+        assert!(plain.contains(needle), "missing {needle:?}:\n{plain}");
+    }
+    for (i, line) in plain.lines().enumerate() {
+        assert!(
+            line.width() <= 109,
+            "line {i} is {} cells:\n{line}",
+            line.width()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn workflows_section_bounded_at_60() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 60, &[Section::Workflows], None));
+    for (i, line) in plain.lines().enumerate() {
+        assert!(
+            line.width() <= 59,
+            "line {i} is {} cells:\n{line}",
+            line.width()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn workflows_section_empty_hint() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 110, &[Section::Workflows], None));
+    assert!(plain.contains("agm workflow submit"), "{plain}");
+    Ok(())
+}
+
+#[test]
+fn workflows_section_caps_rows() -> anyhow::Result<()> {
+    let store = seeded()?;
+    for i in 0..25_i64 {
+        store.insert_task_run(&wf_run(
+            &format!("wf-{i:02}"),
+            "working",
+            WF_NOW - i * 1_000,
+        ))?;
+    }
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 110, &[Section::Workflows], None));
+    assert_eq!(
+        plain.lines().filter(|l| l.contains("wf-")).count(),
+        20,
+        "{plain}"
+    );
+    assert!(plain.contains("… 5 more"), "{plain}");
+    Ok(())
+}
+
+#[test]
+fn view_accepts_workflows() {
+    assert_eq!(
+        parse_view("workflows quota"),
+        Ok(vec![Section::Quota, Section::Workflows])
+    );
+    assert_eq!(Section::from_name("WORKFLOWS"), Some(Section::Workflows));
 }

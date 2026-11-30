@@ -11,8 +11,9 @@ use crate::actions::{KINDS, KINDS_EN, kind_to_english};
 use crate::config::Config;
 use crate::policy::{budget_value, enabled, session_context_pct};
 use crate::report::{QuotaRow, UsageBucket, UsageSummary, spark_bar, usage_summary};
-use crate::store::{InboxRow, MessageRow, Store};
+use crate::store::{InboxRow, MessageRow, Store, TaskRun};
 use crate::sysmon::{CpuStats, SysStats, human_bytes, mount_label};
+use crate::workflow::FINAL_STATES;
 
 pub(crate) const RESET: &str = "\x1b[0m";
 pub(crate) const DIM: &str = "\x1b[2m";
@@ -65,6 +66,20 @@ pub struct BudgetView {
     pub hard: f64,
 }
 
+/// One workflow run in the `workflows` dashboard section.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowView {
+    pub task_id: String,
+    pub tier: String,
+    pub attempt: i64,
+    pub state: String,
+    /// Current stage terminal: its name when the store knows it, else its address, else `-`.
+    pub terminal: String,
+    pub age_s: i64,
+    /// First line only, and only for `paused` / `needs_attention`.
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub now_s: i64,
@@ -74,6 +89,7 @@ pub struct Snapshot {
     pub terminals: Vec<TermView>,
     pub live_rotation_pairs: Vec<(String, String, String)>,
     pub budgets: Vec<BudgetView>,
+    pub workflows: Vec<WorkflowView>,
     pub inbox: Vec<InboxRow>,
     pub messages: Vec<MessageRow>,
     /// Live RAM/CPU/disk readings; `agm tui` fills this in (the database has none). `None` = not measured.
@@ -94,6 +110,64 @@ pub fn format_status(status: Option<&str>, kind: Option<&str>) -> String {
 /// Messages a snapshot loads (enough to fill a tall Messages panel) and how many `--plain` prints.
 pub const SNAPSHOT_MESSAGES: usize = 50;
 pub const PLAIN_MESSAGES: usize = 5;
+
+/// Non-final runs plus final ones from the last 24 h: attention first, then paused, then active, then final.
+fn workflow_views(store: &Store, now_ms: i64) -> Result<Vec<WorkflowView>> {
+    let mut runs = store.task_runs(false)?;
+    runs.retain(|r| {
+        !FINAL_STATES.contains(&r.state.as_str()) || now_ms - r.updated_ms < 86_400_000
+    });
+    let rank = |r: &TaskRun| match r.state.as_str() {
+        "needs_attention" => 0,
+        "paused" => 1,
+        s if FINAL_STATES.contains(&s) => 3,
+        _ => 2,
+    };
+    runs.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    let mut out = Vec::new();
+    for r in runs.into_iter().take(50) {
+        let addr = r
+            .stage_terminal
+            .as_deref()
+            .or(r.terminal.as_deref())
+            .unwrap_or("");
+        let terminal = if addr.is_empty() {
+            "-".to_string()
+        } else {
+            match store.terminal(addr)? {
+                Some(t) => match t.name.as_deref().filter(|n| !n.trim().is_empty()) {
+                    Some(n) => n.to_string(),
+                    None => addr.to_string(),
+                },
+                None => addr.to_string(),
+            }
+        };
+        let last_error = if matches!(r.state.as_str(), "paused" | "needs_attention") {
+            r.last_error
+                .as_deref()
+                .and_then(|e| e.lines().next())
+                .filter(|e| !e.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        out.push(WorkflowView {
+            task_id: r.task_id,
+            tier: r.tier,
+            attempt: r.attempt,
+            state: r.state,
+            terminal,
+            age_s: now_ms.saturating_sub(r.updated_ms) / 1000,
+            last_error,
+        });
+    }
+    Ok(out)
+}
 
 pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
     let mut terminals = Vec::new();
@@ -189,6 +263,7 @@ pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
         terminals,
         live_rotation_pairs,
         budgets,
+        workflows: workflow_views(store, now_ms)?,
         inbox: store.inbox(true)?,
         // The full-screen app's Messages panel grows with free space; `--plain` still shows the newest 5.
         messages: store.messages(SNAPSHOT_MESSAGES)?,
@@ -1041,6 +1116,7 @@ pub enum Section {
     Budgets,
     Inbox,
     System,
+    Workflows,
     Messages,
 }
 
@@ -1048,23 +1124,25 @@ pub enum Section {
 pub const MAX_VIEW: usize = 3;
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::Quota,
         Section::Usage,
         Section::Terminals,
         Section::Budgets,
         Section::Inbox,
         Section::System,
+        Section::Workflows,
         Section::Messages,
     ];
     /// Sections `view` can pick; RECENT MESSAGES is always shown, just above the command bar.
-    pub const SELECTABLE: [Section; 6] = [
+    pub const SELECTABLE: [Section; 7] = [
         Section::Quota,
         Section::Usage,
         Section::Terminals,
         Section::Budgets,
         Section::Inbox,
         Section::System,
+        Section::Workflows,
     ];
     pub const DEFAULT: [Section; 3] = [Section::Quota, Section::Terminals, Section::Inbox];
 
@@ -1076,6 +1154,7 @@ impl Section {
             Section::Budgets => "budgets",
             Section::Inbox => "inbox",
             Section::System => "system",
+            Section::Workflows => "workflows",
             Section::Messages => "messages",
         }
     }
@@ -1574,6 +1653,70 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
         Section::System => {
             out += &section("◉", "SYSTEM (live · agent = its whole process tree)", width);
             out += &render_system(s.system.as_ref(), max_w);
+        }
+        Section::Workflows => {
+            out += &section("◇", "WORKFLOWS", width);
+            if s.workflows.is_empty() {
+                for l in wrap_plain_words(
+                    "(no workflow runs — agm workflow submit <ID> --repo <PATH>)",
+                    "  ",
+                    "  ",
+                    max_w,
+                ) {
+                    out += &format!("{}\n", paint(GRAY, &l));
+                }
+            } else {
+                // Fixed columns: 2 indent + 5 gaps + attempt 3 + age 6 + the four padded cells.
+                let (task_w, tier_w, state_w, term_w) = if max_w >= 75 {
+                    (24, 6, 15, 14)
+                } else if max_w >= 52 {
+                    (14, 5, 10, 9)
+                } else {
+                    (8, 4, 8, 6)
+                };
+                out += &format!(
+                    "  {} {} {:>3} {} {} {:>6}\n",
+                    paint(GRAY, &pad_cells(&one_line("task", task_w), task_w)),
+                    paint(GRAY, &pad_cells(&one_line("tier", tier_w), tier_w)),
+                    paint(GRAY, "att"),
+                    paint(GRAY, &pad_cells(&one_line("state", state_w), state_w)),
+                    paint(GRAY, &pad_cells(&one_line("terminal", term_w), term_w)),
+                    paint(GRAY, "age"),
+                );
+                for v in s.workflows.iter().take(20) {
+                    let col = match v.state.as_str() {
+                        "needs_attention" => BRIGHT_RED,
+                        "paused" => BRIGHT_YELLOW,
+                        "ready" => BRIGHT_GREEN,
+                        "cancelled" => GRAY,
+                        _ => BRIGHT_CYAN,
+                    };
+                    out += &format!(
+                        "  {} {} {} {} {} {}\n",
+                        paint(WHITE, &pad_cells(&one_line(&v.task_id, task_w), task_w)),
+                        paint(CYAN, &pad_cells(&one_line(&v.tier, tier_w), tier_w)),
+                        paint(GRAY, &format!("{:>3}", v.attempt)),
+                        paint(col, &pad_cells(&one_line(&v.state, state_w), state_w)),
+                        paint(WHITE, &pad_cells(&one_line(&v.terminal, term_w), term_w)),
+                        paint(GRAY, &format!("{:>6}", format_age_s(v.age_s))),
+                    );
+                    if let Some(err) = &v.last_error {
+                        out += &format!(
+                            "{}\n",
+                            paint(
+                                GRAY,
+                                &format!("    └ {}", one_line(err, max_w.saturating_sub(6)))
+                            )
+                        );
+                    }
+                }
+                if s.workflows.len() > 20 {
+                    out += &format!(
+                        "{}\n",
+                        paint(GRAY, &format!("  … {} more", s.workflows.len() - 20))
+                    );
+                }
+            }
         }
         Section::Messages => {
             out += &section("»", "RECENT MESSAGES", width);

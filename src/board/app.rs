@@ -1711,6 +1711,7 @@ mod tests {
             terminals: vec![ov_term("t1", "worker-1"), ov_term("t2", "worker-2")],
             live_rotation_pairs: Vec::new(),
             budgets: Vec::new(),
+            workflows: Vec::new(),
             inbox: vec![ov_inbox(7), ov_inbox(8)],
             messages: vec![MessageRow {
                 id: 1,

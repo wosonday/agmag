@@ -178,7 +178,7 @@ fn open_creates_file() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        6
+        agmag::store::SCHEMA_VERSION
     );
     assert_eq!(
         store
@@ -340,7 +340,7 @@ fn concurrent_open_on_fresh_db_all_succeed() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        6
+        agmag::store::SCHEMA_VERSION
     );
     Ok(())
 }

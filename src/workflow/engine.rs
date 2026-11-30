@@ -1093,6 +1093,7 @@ fn notify_manager(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct SubmitReq {
     pub task_id: String,
     pub repo_cwd: String,

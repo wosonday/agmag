@@ -18,7 +18,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -127,6 +127,17 @@ impl Store {
             if version < 6 {
                 conn.execute_batch(include_str!("schema_v6.sql"))?;
                 conn.execute_batch("PRAGMA user_version = 6;")?;
+            }
+            if version < 7 {
+                for (col, def) in [
+                    ("gate_shell", "TEXT"),                      // NULL = platform default shell
+                    ("docs_done", "INTEGER NOT NULL DEFAULT 0"), // docs stage finished; a gate pass goes straight to ready
+                    ("review_ref", "TEXT"), // ".agents/reviews/<id>-<n>.md@<gated sha>" of the PASS verdict
+                    ("branch_entry", "TEXT"), // BRANCHES.md entry; NULL = <repo dir>/<task_id>
+                ] {
+                    Self::add_column_if_missing(&conn, "task_runs", col, def)?;
+                }
+                conn.execute_batch("PRAGMA user_version = 7;")?;
             }
             Ok(())
         };

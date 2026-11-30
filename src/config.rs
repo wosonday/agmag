@@ -319,6 +319,10 @@ pub struct WorkflowCfg {
     pub stage_timeout_min: u64,
     pub gate_timeout_min: u64,
     pub worktree_root: String,
+    pub gate_shell: String,
+    pub regate_after_docs: bool,
+    pub update_branches: bool,
+    pub auto_resume: String,
 }
 
 impl Default for WorkflowCfg {
@@ -337,6 +341,10 @@ impl Default for WorkflowCfg {
             stage_timeout_min: 120,
             gate_timeout_min: 30,
             worktree_root: String::new(),
+            gate_shell: String::new(),
+            regate_after_docs: true,
+            update_branches: false,
+            auto_resume: "off".into(),
         }
     }
 }
@@ -368,6 +376,27 @@ impl WorkflowCfg {
         }
         if !self.worktree_root.is_empty() && !Path::new(&self.worktree_root).is_absolute() {
             anyhow::bail!("worktree_root must be an absolute path or empty");
+        }
+        let gate_shell = self.gate_shell.trim();
+        if !gate_shell.is_empty()
+            && !["cmd", "pwsh", "powershell", "sh", "bash"]
+                .iter()
+                .any(|shell| gate_shell.eq_ignore_ascii_case(shell))
+        {
+            anyhow::bail!(
+                "gate_shell = {:?} must be empty or one of cmd, pwsh, powershell, sh, bash",
+                self.gate_shell
+            );
+        }
+        let auto_resume = self.auto_resume.trim();
+        if !["off", "answered"]
+            .iter()
+            .any(|mode| auto_resume.eq_ignore_ascii_case(mode))
+        {
+            anyhow::bail!(
+                "auto_resume = {:?} must be \"off\" or \"answered\"",
+                self.auto_resume
+            );
         }
         Ok(())
     }

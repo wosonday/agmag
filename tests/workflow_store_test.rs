@@ -30,6 +30,10 @@ fn run(task_id: &str) -> TaskRun {
         stage_ms: 600,
         created_ms: 700,
         updated_ms: 800,
+        gate_shell: None,
+        docs_done: false,
+        review_ref: None,
+        branch_entry: None,
     }
 }
 
@@ -116,6 +120,28 @@ fn cas_never_changes_created_ms_or_task_id() -> anyhow::Result<()> {
     assert!(!store.cas_task_run(&changed, "spawning")?);
     assert_eq!(store.task_run("different")?, None);
     assert_eq!(store.task_run("abc")?.unwrap().task_id, "abc");
+    Ok(())
+}
+
+#[test]
+fn new_columns_round_trip_and_cas() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut row = run("abc");
+    row.gate_shell = Some("pwsh".into());
+    row.docs_done = true;
+    row.review_ref = Some(".agents/reviews/abc-1.md@0123456789ab".into());
+    row.branch_entry = Some("repo/abc".into());
+    store.insert_task_run(&row)?;
+    assert_eq!(store.task_run("abc")?, Some(row.clone()));
+
+    let mut changed = row.clone();
+    changed.state = "spawning".into();
+    changed.gate_shell = Some("cmd".into());
+    changed.docs_done = false;
+    changed.review_ref = Some(".agents/reviews/abc-2.md@abcdef012345".into());
+    changed.branch_entry = Some("repo/other".into());
+    assert!(store.cas_task_run(&changed, "queued")?);
+    assert_eq!(store.task_run("abc")?, Some(changed));
     Ok(())
 }
 

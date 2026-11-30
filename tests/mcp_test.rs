@@ -1253,6 +1253,38 @@ fn workflow_submit_refuses_worker_caller() {
 }
 
 #[test]
+fn workflow_submit_branch_entry_schema() {
+    with_ctx(|ctx| {
+        let listed =
+            handle_message(ctx, &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).unwrap();
+        let submit = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "agm_workflow_submit")
+            .unwrap();
+        assert_eq!(
+            submit["inputSchema"]["properties"]["branch_entry"]["type"],
+            "string"
+        );
+    });
+}
+
+#[test]
+fn workflow_submit_rejects_invalid_branch_entry() {
+    let repo = tempfile::tempdir().unwrap();
+    with_ctx_at(repo.path().join("providers.toml"), |ctx| {
+        let r = call(
+            ctx,
+            "agm_workflow_submit",
+            json!({"task_id": "abc", "repo_cwd": repo.path(), "branch_entry": "Bad Entry"}),
+        );
+        assert!(err_text(&r).contains("Bad Entry"), "{r}");
+        assert!(ctx.store.task_run("abc").unwrap().is_none());
+    });
+}
+
+#[test]
 fn workflow_submit_requires_absolute_repo() {
     with_ctx(|ctx| {
         let r = call(

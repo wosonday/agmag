@@ -355,6 +355,9 @@ enum WorkflowCmd {
         /// Branch name for the worktree
         #[arg(long)]
         branch: Option<String>,
+        /// BRANCHES.md entry updated when the run is ready (default: <repo dir>/<task id>; needs [workflow].update_branches = true)
+        #[arg(long, value_name = "REPO/SLUG")]
+        branch_entry: Option<String>,
         /// Base git ref for the worktree
         #[arg(long)]
         base: Option<String>,
@@ -1164,6 +1167,7 @@ fn run(cli: Cli) -> Result<()> {
                 manager,
                 worktree,
                 branch,
+                branch_entry,
                 base,
                 review_template,
                 docs_template,
@@ -1181,6 +1185,7 @@ fn run(cli: Cli) -> Result<()> {
                     manager,
                     worktree,
                     branch,
+                    branch_entry,
                     base,
                     review_template,
                     docs_template,

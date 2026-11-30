@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::actions::{self, Caller, SpawnReq};
+use crate::branches::{self, BranchUpdate};
 use crate::config::Config;
 use crate::git::Git;
 use crate::hc::{Hc, HcFailure, terminal_row_from};
@@ -519,7 +520,7 @@ fn finalize_ready(
         if dirty {
             publish_attention(store, hc, run, &reason, now)?;
         } else {
-            publish_ready(store, cfg, hc, run, now)?;
+            publish_ready(store, cfg, hc, git, run, now)?;
         }
     }
     Ok(())
@@ -635,24 +636,29 @@ fn apply_gate_outcome(
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, None, now)?;
     } else if run.state == "ready" {
-        publish_ready(store, cfg, hc, run, now)?;
+        publish_ready(store, cfg, hc, git, run, now)?;
     }
     Ok(())
 }
 
-fn publish_ready(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i64) -> Result<()> {
+fn publish_ready(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &TaskRun,
+    now: i64,
+) -> Result<()> {
     if let Some(address) = &run.terminal {
         retire(store, cfg, hc, address, now)?;
     }
-    let head: String = run
+    let head = run
         .head_sha
         .as_deref()
-        .context("ready workflow has no head")?
-        .chars()
-        .take(12)
-        .collect();
+        .context("ready workflow has no head")?;
+    let short_head: String = head.chars().take(12).collect();
     let text = format!(
-        "workflow {} ready: branch {} head {head} worktree {}",
+        "workflow {} ready: branch {} head {short_head} worktree {}",
         run.task_id, run.branch, run.worktree_path
     );
     store.open_inbox(None, "workflow", Some("ready"), &text, now)?;
@@ -664,7 +670,90 @@ fn publish_ready(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i
         true,
         now,
     )?;
+    if cfg.workflow.update_branches {
+        branch_ready(store, git, run, head, now)?;
+    }
     notify_manager(store, hc, run, "ĐẠT", &text, now)
+}
+
+/// Derive the BRANCHES.md entry from the checkout directory and task ID.
+pub fn default_branch_entry(repo_cwd: &str, task_id: &str) -> String {
+    let repo = Path::new(repo_cwd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+    let slug: String = repo
+        .bytes()
+        .map(|byte| match byte.to_ascii_lowercase() {
+            b @ (b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-') => char::from(b),
+            _ => '-',
+        })
+        .collect();
+    format!("{slug}/{task_id}")
+}
+
+fn branch_ready(store: &Store, git: &dyn Git, run: &TaskRun, head: &str, now: i64) -> Result<()> {
+    let file = Path::new(&run.repo_cwd).join("BRANCHES.md");
+    let entry = run
+        .branch_entry
+        .clone()
+        .unwrap_or_else(|| default_branch_entry(&run.repo_cwd, &run.task_id));
+    let result = (|| -> Result<()> {
+        let review = run
+            .review_ref
+            .as_deref()
+            .context("no review record (the run had no review stage)")?;
+        ensure!(
+            file.is_file(),
+            "{} not found (agm never creates BRANCHES.md)",
+            file.display()
+        );
+        branches::update(
+            store,
+            git,
+            Some(WORKFLOW_ACTOR),
+            &BranchUpdate {
+                file: file.clone(),
+                entry: entry.clone(),
+                fields: vec![
+                    ("status".into(), "ready".into()),
+                    ("head".into(), head.into()),
+                    ("review".into(), review.into()),
+                ],
+                worktree: Some(run.worktree_path.clone()),
+            },
+            Duration::from_secs(5),
+            now,
+        )?;
+        Ok(())
+    })();
+    let detail = match result {
+        Ok(()) => format!("{entry} ready"),
+        Err(ref error) => format!("{error:#}"),
+    };
+    store.log_action(
+        WORKFLOW_ACTOR,
+        "workflow_branch",
+        &run.task_id,
+        &detail,
+        result.is_ok(),
+        now,
+    )?;
+    if result.is_err() {
+        let review = run
+            .review_ref
+            .as_deref()
+            .unwrap_or(".agents/reviews/<id>-<n>.md@<sha>");
+        let text = format!(
+            "workflow {} ready but BRANCHES.md was not updated: {detail} — run: \
+             agm branch set {entry} status=ready head={head} review={review} --worktree \"{}\" --file \"{}\"",
+            run.task_id,
+            run.worktree_path,
+            file.display(),
+        );
+        store.open_inbox(None, "workflow", Some("branch"), &text, now)?;
+    }
+    Ok(())
 }
 
 fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
@@ -1159,6 +1248,7 @@ pub struct SubmitReq {
     pub manager: Option<String>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    pub branch_entry: Option<String>,
     pub base: Option<String>,
     pub review_template: Option<String>,
     pub docs_template: Option<String>,
@@ -1211,6 +1301,9 @@ pub fn submit_with_hc(
         "invalid task_id: {}",
         req.task_id
     );
+    if let Some(entry) = &req.branch_entry {
+        branches::validate_entry(entry)?;
+    }
     let repo = Path::new(&req.repo_cwd);
     ensure!(
         repo.is_absolute() && repo.is_dir(),
@@ -1287,6 +1380,7 @@ pub fn submit_with_hc(
             .branch
             .clone()
             .unwrap_or_else(|| format!("feat/{}", req.task_id)),
+        branch_entry: req.branch_entry.clone(),
         base_sha,
         tier: tier.as_str().into(),
         state: "queued".into(),

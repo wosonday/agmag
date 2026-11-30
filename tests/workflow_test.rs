@@ -262,6 +262,45 @@ fn request(repo: &Path) -> SubmitReq {
 }
 
 #[test]
+fn default_branch_entry_sanitizes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("x");
+    for (repo_name, task, expected) in [
+        ("My Repo", "abc", "my-repo/abc"),
+        ("agmag", "t1", "agmag/t1"),
+        ("A_é.B", "t1", "a_--.b/t1"),
+    ] {
+        let repo = root.join(repo_name);
+        assert_eq!(
+            agmag::workflow::default_branch_entry(repo.to_str().unwrap(), task),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn submit_validates_branch_entry() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    let mut req = request(repo.path());
+    req.branch_entry = Some("Bad Entry".into());
+    let err = submit(&store, &cfg, &git, &req, &USER, "user", 1).unwrap_err();
+    assert!(err.to_string().contains("Bad Entry"), "{err}");
+    assert!(store.task_run("abc")?.is_none());
+
+    req.branch_entry = Some("repo/abc".into());
+    submit(&store, &cfg, &git, &req, &USER, "user", 2)?;
+    assert_eq!(
+        store.task_run("abc")?.unwrap().branch_entry.as_deref(),
+        Some("repo/abc")
+    );
+    Ok(())
+}
+
+#[test]
 fn submit_gate_shell_rules() -> Result<()> {
     let repo = tempfile::tempdir()?;
     let store = Store::open_in_memory()?;
@@ -1585,6 +1624,139 @@ fn review_pass_without_docs_goes_ready() -> Result<()> {
     );
     assert!(calls.iter().any(|c| c == "kill t2"));
     assert!(calls.iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+fn complete_branch_review(f: &mut GateFixture, committed: bool) -> Result<String> {
+    f.pass_gate()?;
+    let gated = f.row()?.head_sha.unwrap();
+    if committed {
+        f.git
+            .head
+            .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+        *f.git.outside.borrow_mut() = Ok(vec![]);
+        f.git.files_at_head.borrow_mut().insert(
+            ".agents/reviews/abc-1.md".into(),
+            format!("review of {}", &gated[..12]),
+        );
+    }
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "ready");
+    Ok(gated)
+}
+
+fn branch_notice(store: &Store) -> Result<String> {
+    Ok(store
+        .inbox(true)?
+        .into_iter()
+        .find(|i| i.source == "workflow" && i.kind.as_deref() == Some("branch"))
+        .expect("open workflow branch inbox item")
+        .text)
+}
+
+#[test]
+fn ready_updates_branches_when_enabled() -> Result<()> {
+    for explicit in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.update_branches = true;
+        let mut row = f.row()?;
+        let file = Path::new(&row.repo_cwd).join("BRANCHES.md");
+        std::fs::write(&file, "# BRANCHES\n")?;
+        if explicit {
+            row.branch_entry = Some("custom/entry".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        let entry = row
+            .branch_entry
+            .unwrap_or_else(|| agmag::workflow::default_branch_entry(&row.repo_cwd, &row.task_id));
+        let gated = complete_branch_review(&mut f, true)?;
+        let head = f.git.head.borrow().clone();
+        let fields = agmag::branches::get(&file, &entry)?.expect("branch entry was published");
+        for (key, value) in [
+            ("status", "ready".into()),
+            ("head", head),
+            ("review", format!(".agents/reviews/abc-1.md@{gated}")),
+        ] {
+            assert!(fields.contains(&(key.into(), value)), "{fields:?}");
+        }
+        for kind in ["workflow_branch", "branch"] {
+            let ok = f.store.conn().query_row(
+                "SELECT ok FROM actions WHERE kind = ?1 AND actor = 'agm-workflow'",
+                [kind],
+                |r| r.get::<_, bool>(0),
+            )?;
+            assert!(ok, "{kind}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn branches_refusal_leaves_run_ready_and_opens_inbox() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.update_branches = true;
+    let row = f.row()?;
+    let file = Path::new(&row.repo_cwd).join("BRANCHES.md");
+    std::fs::write(&file, "# BRANCHES\n")?;
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    let gated = complete_branch_review(&mut f, false)?;
+    let notice = branch_notice(&f.store)?;
+    assert!(notice.contains("BRANCHES.md was not updated"), "{notice}");
+    assert!(notice.contains("agm branch set "), "{notice}");
+    assert!(
+        notice.contains(&format!(
+            "status=ready head={gated} review=.agents/reviews/abc-1.md@{gated}"
+        )),
+        "{notice}"
+    );
+    assert_eq!(std::fs::read_to_string(file)?, "# BRANCHES\n");
+    let ok = f.store.conn().query_row(
+        "SELECT ok FROM actions WHERE kind = 'workflow_branch'",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    assert!(!ok);
+    Ok(())
+}
+
+#[test]
+fn branches_missing_file_or_no_review_stage() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.update_branches = true;
+    let file = Path::new(&f.row()?.repo_cwd).join("BRANCHES.md");
+    complete_branch_review(&mut f, true)?;
+    let notice = branch_notice(&f.store)?;
+    assert!(notice.contains("not found"), "{notice}");
+    assert!(!file.exists());
+
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.update_branches = true;
+    let mut row = f.row()?;
+    row.review_tpl = None;
+    let file = Path::new(&row.repo_cwd).join("BRANCHES.md");
+    std::fs::write(&file, "# BRANCHES\n")?;
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.pass_gate()?;
+    assert_eq!(f.row()?.state, "ready");
+    let notice = branch_notice(&f.store)?;
+    assert!(notice.contains("no review record"), "{notice}");
+    assert!(
+        notice.contains("review=.agents/reviews/<id>-<n>.md@<sha>"),
+        "{notice}"
+    );
+    assert_eq!(std::fs::read_to_string(file)?, "# BRANCHES\n");
+    Ok(())
+}
+
+#[test]
+fn branches_untouched_when_disabled() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let file = Path::new(&f.row()?.repo_cwd).join("BRANCHES.md");
+    std::fs::write(&file, "# BRANCHES\n")?;
+    complete_branch_review(&mut f, true)?;
+    assert_eq!(std::fs::read_to_string(file)?, "# BRANCHES\n");
+    assert!(!action_kinds(&f.store).contains(&"workflow_branch".into()));
     Ok(())
 }
 

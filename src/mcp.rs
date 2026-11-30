@@ -132,6 +132,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "repo_cwd": {"type": "string", "description": "absolute path to the main checkout"},
                 "task_file": {"type": "string"},
                 "gate_cmd": {"type": "string"},
+                "branch_entry": {"type": "string"},
                 "tier": {"type": "string"},
                 "manager": {"type": "string"},
             }),
@@ -355,6 +356,7 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                 repo_cwd: req_str(args, "repo_cwd")?.into(),
                 task_file: opt_str(args, "task_file")?.map(String::from),
                 gate: opt_str(args, "gate_cmd")?.map(String::from),
+                branch_entry: opt_str(args, "branch_entry")?.map(String::from),
                 tier: opt_str(args, "tier")?.map(String::from),
                 manager: opt_str(args, "manager")?
                     .or((actor != "agent").then_some(actor))

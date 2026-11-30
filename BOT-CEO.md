@@ -36,7 +36,7 @@ Chi tiết đầy đủ về model, phân quyền bộ nhớ và Ponytail nằm 
 | **Docs & Báo cáo cuối** | `agy`: `gemini-3.8-flash-medium` / `hydrogen-low` (`hydrogen-medium` chỉ cho docs dài) | — | Cập nhật docs & `.agents/reports/<ID>.md` sau Reviewer, trước `copilot-git` |
 | **Bot GIT** | GitHub Copilot CLI (`copilot-git`, đúng 1 phiên) | — | Merge tuần tự đúng `head` SHA, chạy Audit hậu merge, chặn nhánh non-CEO sửa `published/`/`.ua/`, dọn worktree |
 
-*Lưu ý:* [NVIDIA nền](docs/NVIDIA-BACKGROUND.md) chỉ đọc, không chặn merge, tối đa 1 việc thủ công trên cả nhóm alias.
+*Lưu ý:* [NVIDIA nền](docs/NVIDIA-BACKGROUND.md) chỉ đọc, không chặn merge, tối đa 1 việc thủ công trên cả nhóm alias. Với tác vụ ngoài code như tóm tắt/bóc tách dữ liệu crawl, đọc PDF/ảnh chụp màn hình/log dài, `transcribe` hoặc `deep-research` nền, có thể giảm tải sang **`gemini-api`** ([docs/GEMINI-API-CLI.md](docs/GEMINI-API-CLI.md)) chạy trên `GEMINI_API_KEY` (pool quota tách riêng khỏi `agy`).
 
 ## 2.1. Ủy quyền CEO theo whitelist
 
@@ -111,10 +111,10 @@ agm branch get <lane>/<slug> --file /abs/BRANCHES.md
 2. **Đọc ngữ cảnh tối giản:** Truy vấn **Understand-Anything (`.ua/`)** (`/understand-chat`, `/understand-diff`) + đọc `.agents/memory/published/` và `BRANCHES.md` (kiểm điểm nóng). Không nhồi toàn bộ `.ua/knowledge-graph.json` cho worker.
 3. **Giữ chỗ & giao việc trực tiếp:** Ghi `status: wip` bằng `agm branch set` (hoặc `agm_branch_update`). Viết `.agents/tasks/<ID>.md` (mục tiêu, `files_allowed`, `tier`, `phase`, `work_type`, `ponytail`, `skills`, `skill_refs`, lý do bổ sung và lệnh kiểm; nguồn/model đã kiểm qua `agm quota --refresh`). Chọn một workflow + một domain theo [Skill Routing](docs/SKILL-ROUTING.md), giữ verification và các skill bắt buộc, kiểm khả dụng đúng runtime rồi gọi `dispatch.sh <ID>` (`agm spawn`). Nhiều đầu việc độc lập (tệp/module/test tách biệt) thì khởi động song song trong cùng một đợt, trong mức `max_workers` (chỉ đếm `--role worker`) và ngân sách đã duyệt.
 4. **Theo dõi & chặn vòng lặp:** Nhận tín hiệu ngắn qua `agm send`; câu hỏi cần người dùng quyết đi qua `agm send user --type HỎI`. Khi vòng review trả `CHƯA ĐẠT`, chỉ đính kèm mục `Previous blockers` vào Brief (không truyền lịch sử chat). **Tối đa 2 vòng sửa** — lần 2 vẫn fail thì CEO trực tiếp chẩn đoán/leo thang.
-5. **Cổng chất lượng:** `Audit (script/CI + ESLint --max-warnings 0)` → `Reviewer (1 tầng độc lập, không tự review)` → `Docs & Report (agy flash-medium / hydrogen-low nếu có thay đổi)`.
+5. **Cổng chất lượng:** `Audit (script/CI + ESLint --max-warnings 0)` → `Reviewer (1 tầng độc lập, không tự review)` → `Docs & Report (agy flash-medium / hydrogen-low nếu có thay đổi; có thể dùng gemini-api analyze để sơ chế log/tài liệu dài trước khi tổng hợp báo cáo)`.
 6. **Rebase & bàn giao `copilot-git`:** Rebase lên `main`, chạy lại kiểm chứng, lấy `HEAD_SHA=$(git rev-parse --short=12 HEAD)`, đặt `status: ready` bằng `agm branch set ... status=ready head=$HEAD_SHA verify=... review=.agents/reviews/<ID>-<n>.md@<sha đã review> docs=... registered=... --worktree <worktree>` (guard kiểm git và bằng chứng review, xem §3) và nhắn `agm send copilot-git --type GIAO --task <ID> "..."`.
 7. **Chốt Shared Memory & Đồ thị (sau merge):**
-   - Duyệt `.agents/memory/inbox/` (proposals từ Codex/Agy và conflict flags từ Agy) → gộp tri thức dài hạn vào `.agents/memory/published/`, **xóa tệp đã xử lý trong `inbox/`**, cập nhật `HANDOFF.md` (≤ 30 dòng).
+   - Duyệt `.agents/memory/inbox/` (proposals từ Codex/Agy và conflict flags từ Agy) + đối chiếu nhật ký `agm log` / `.agents/log/` → gộp tri thức dài hạn vào `.agents/memory/published/`, **xóa tệp đã xử lý trong `inbox/`**, cập nhật `HANDOFF.md` (≤ 30 dòng).
    - Khi có thay đổi cấu trúc/module lớn, chạy batch incremental `/understand` trên `main` và commit `.ua/`.
    - Cuối sprint: chạy `/ponytail-debt` để chốt các `shortcut:` tồn đọng vào `published/gotchas.md`.
 
@@ -131,6 +131,8 @@ agm branch get <lane>/<slug> --file /abs/BRANCHES.md
 | Quyền dừng Claude / Codex | **Chỉ người dùng** (TTY + xác nhận `y`) |
 
 **Cấm tuyệt đối:** đọc sâu mã lane khác không chung hotspot; sửa `BRANCHES.md` bằng tay hoặc tự `mkdir` khóa (chỉ qua `agm branch set` / `agm_branch_update`); đặt `ready` thiếu Audit/Reviewer; tự merge/push/deploy; tự bật Extra Usage hoặc vượt trần chi phí; bật `ponytail ultra` mặc định; cho phép non-CEO ghi `.agents/memory/published/`.
+
+**Bài học vận hành đã kiểm chứng (2026-11-24):** hai nhánh song song cùng sửa một module phải được merge thử cả hai đầu và chạy đủ test trước khi merge; số test kỳ vọng tính bằng phép cộng; đặc tả sửa cho đường thoát đồng thời cần được phản biện trước khi giao vì thợ làm đúng từng chữ; thợ `opencode run` không báo được khi terminal CEO đang bận nên CEO theo dõi trạng thái `hc`. Chi tiết: [docs/WINDOWS-AGENT-RUNTIME.md](docs/WINDOWS-AGENT-RUNTIME.md).
 
 ---
 

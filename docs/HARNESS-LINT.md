@@ -29,7 +29,7 @@ python -B scripts/lint_harness.py --format json
 | Models | `MODEL*` | Verified DeepSeek Go/NVIDIA IDs and snapshot variants; rejects obsolete free IDs and Personal/API substitutions in operational docs |
 | Routing | `POLICY*` | Complete, correct, unique model roles and phase workflows; no NVIDIA worker/reviewer assignments; NVIDIA safety contract matches policy A; Ponytail cannot replace debug/review/verification workflows |
 | Single language | `POLICY006` | `docs/` is English-only: each policy guide exists once under `docs/`; the root rule documents stay Vietnamese |
-| Secrets | `SEC001` | Selected common NVIDIA/Anthropic/OpenAI key patterns; values are not printed in diagnostics |
+| Secrets | `SEC001` | Selected common NVIDIA/Anthropic/OpenAI/Google AI key patterns; values are not printed in diagnostics |
 | Input | `IO*` | Valid root, required documents, traversable/readable inputs; symlinks are not silently followed outside the tree |
 
 Scans every `.md` under the root except `.git`, `.wt`, `.agents`, `.opencode`, `.ua`, `.venv`, `node_modules`, `__pycache__`. Fenced/inline code examples are not treated as live links/headings. Symlinks outside ignored directories fail without reading their target tree.

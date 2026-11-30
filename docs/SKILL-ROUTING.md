@@ -14,6 +14,24 @@ Keep skills discoverable and read their full instructions only when relevant. Ch
 
 For CEO and Codex High, use [Context Rotation](CONTEXT-ROTATION.md): proactively request a managed handoff at 50% context used, with a safe handoff band through 55%; choose an earlier target (normally 40%) for long/context-heavy work. Preserve selected skills, resolved references, approved permissions and active task IDs in the successor's handoff instead of restarting discovery or duplicating work.
 
+### 1.1. Task Complexity Scoring (SNC Rubric for Tier Selection)
+
+Before assigning a worker tier (`tier: nhanh | vừa | mạnh`) or skipping design/planning, the manager scores the task on three axes adapted from `common-task-complexity-routing` ([agent-skills-standard](https://github.com/HoangNguyen0403/agent-skills-standard)):
+
+| Axis | `0` (Low) | `1` (Medium) | `2` (High) |
+|---|---|---|---|
+| **Spread (`S`)** | 1-2 files inside one module | 3-5 files across 1-2 modules | Cross-cutting (>5 files or multi-package/schema/IPC boundary) |
+| **Novelty (`N`)** | Existing pattern, rename or mechanical fix | Clear spec with minor edge-case decisions | Ambiguous spec, new algorithm/protocol or 2 prior gate failures |
+| **Centrality (`C`)** | Leaf utility, docs or isolated UI/test | Shared service or standard API handler | Core auth, lock/state machine, DB migration, security or `touches_hotspot: true` |
+
+Map the total **SNC score (`S + N + C`, 0-6)** and any hotspot flag to the execution tier and phase gates:
+
+| SNC Score / Guard | Default `tier` | Phase and routing requirement |
+|---|---|---|
+| **0-1** (with `C = 0`) | `nhanh` (`worker-fast`) | Direct `implementation`; use `work_type: mechanical` (`skills:` empty) for pure rename/format tasks, or `feature`/`bugfix` when logic changes |
+| **2-3** (with `C <= 1`) | `vừa` (`worker-mid`) | Direct `implementation` with one primary workflow (`test-driven-development` or `systematic-debugging`) plus one domain skill |
+| **4-6**, `C = 2`, or `touches_hotspot: true` | `mạnh` (`worker-strong`, Codex or agy) | Do **not** dispatch to `worker-fast`; run `system-design` / `adr` / `writing-plans` first when `N = 2`, and require independent cross-family review for high-risk paths |
+
 ## 2. Canonical Workflow Matrix
 
 The first column contains logical phase IDs, not CLI commands. The third column identifies the owner and the condition for any additional skill. Lint rejects deleted or weakened rows.
@@ -70,10 +88,21 @@ The matrix chooses a workflow, not a model. Existing model qualification, quota,
 | Task | Domain skill to consider | Boundary |
 |---|---|---|
 | Rust logic, ownership or error handling | `rust-best-practices` | Select for Rust changes, not every worktree |
+| TypeScript / JavaScript modules or Node services | Available TypeScript/Node domain skill (e.g. `typescript-best-practices` from `agent-skills-standard`) | Pair with static `eslint --max-warnings 0` and typecheck gates |
 | Streamlit implementation or troubleshooting | `developing-with-streamlit` | Follow the installed Streamlit version and the skill's own scope |
-| React changes | Available React best-practices skill | Use the actual installed name/namespace; no assumed generic skill ID |
-| SQL, schema or database behavior | Available database/provider skill | Match the existing provider and task; do not migrate a backend to fit a skill |
+| React or Next.js frontend changes | Available React/Next.js best-practices skill | Use the actual installed name/namespace; no assumed generic skill ID |
+| Python, Go or backend service logic | Available language/framework domain skill | Load only the active stack skill for the target worktree |
+| SQL, schema, migration or query behavior | Available database/provider skill | Match the existing provider and task; do not migrate a backend to fit a skill |
+| Auth, input trust boundary, secrets or IPC | Available security domain skill (e.g. `common-owasp`) | Supplement, never replace, independent review and deterministic CI checks |
 | DOCX, PDF, slides or spreadsheets | Relevant artifact skill | Select by requested output format; plain Markdown docs use `documentation` |
+
+### 4.1. Pre-Dispatch Index Resolution
+
+When a domain catalog such as [agent-skills-standard](https://github.com/HoangNguyen0403/agent-skills-standard) is installed, **only the coordinator/manager** (Claude CEO or Codex manager) consults category indexes (`_INDEX.md`) to map file globs and task keywords to a concrete domain `SKILL.md` before dispatch:
+
+- **Manager resolves, worker executes:** Free workers (`worker-fast` / `worker-mid`) must **not** spend turns traversing `AGENTS.md -> _INDEX.md` trees at runtime or loading raw SDLC router tables that conflict with Section 2.
+- **No wholesale SDLC override:** Import only **Layer 3 domain playbooks** and the **Section 1.1 SNC rubric** from external skill collections; keep Section 2 (`harness:skill-routing`) as the sole workflow authority.
+- **Skills over MCP (`skill://` central discovery — planned in [AGM-UPGRADE-SPEC.md](../AGM-UPGRADE-SPEC.md#35-phần-e--skills-over-mcp-skill-resources--lọc-tool-theo-vai-trò)):** Once Phase 3 of `agm mcp` exposes `resources/list` and `resources/read` (`skill://<name>/SKILL.md`) from `[skills].paths` in `~/.agmag/providers.toml` (with role-filtered MCP hiding `agm_spawn` / `agm_branch_update` on `worker` profiles), all connected CLIs can discover and lazy-load the same canonical skills on demand without per-CLI folder duplication, while `skill_refs` accepts either a verified local path or a `skill://<name>/SKILL.md` URI.
 
 The matrix uses logical skill names. **Available in Codex does not imply available in Claude Code, OpenCode or agy.** Before dispatch, the manager resolves each selected name to an installed skill ID/path or an approved equivalent playbook in that runtime. Record the resolved reference in `skill_refs`; a cache directory alone is not proof that a client exposes it.
 
@@ -148,5 +177,6 @@ Run `python -B scripts/lint_harness.py` and `python -B -m unittest discover -s t
 These checks verify document contracts and the example wrapper. They do not prove that every CLI discovers a skill or that a model applies it correctly; resolve and smoke-check the intended runtime separately before operational rollout.
 
 - [Ponytail rules](https://github.com/DietrichGebert/ponytail/blob/main/skills/ponytail/SKILL.md)
+- [Agent Skills Standard (domain playbooks and SNC complexity rubric)](https://github.com/HoangNguyen0403/agent-skills-standard)
 - [OpenAI skill discovery and progressive disclosure](https://learn.chatgpt.com/docs/build-skills)
 - [OpenCode skill discovery, loading and permissions](https://opencode.ai/docs/skills/)

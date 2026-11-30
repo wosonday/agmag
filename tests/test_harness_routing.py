@@ -76,6 +76,13 @@ class ModelTests(unittest.TestCase):
         self.assertIn("SEC001", {issue.code for issue in doc.issues})
         self.assertNotIn(fake, str(doc.issues))
 
+    def test_google_api_key_rejected_and_redacted(self):
+        fake = "AIza" + "X" * 35
+        doc = parse_document("docs/a.md", f"# T\n{fake}\n")
+        check_model_ids(doc)
+        self.assertIn("SEC001", {issue.code for issue in doc.issues})
+        self.assertNotIn(fake, str(doc.issues))
+
 
 class ContractTests(unittest.TestCase):
     def parse(self, text: str, expected=None):

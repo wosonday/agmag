@@ -12,7 +12,7 @@ OpenCode v2 (`@opencode/cli`) is the primary execution engine for worktree-isola
    Verify in **both PowerShell and Git Bash** so you don't accidentally invoke a legacy v1 binary in `~/.opencode/bin`.
 2. Enable auto-update: set `"update": "auto"` in `~/.config/opencode/opencode.json`.
 3. **Fully quit OpenCode before upgrading:** the background `opencode serve --service` locks `.exe`, causing `npm i -g` / `opencode upgrade` to hang or delete the `opencode` command.
-4. **v2 stores credentials in SQLite (`~/.local/share/opencode/opencode.db`), not `auth.json`:** check authenticated providers with `opencode auth list`. `agm` opens `opencode.db` in `READ_ONLY` mode and reads only session/message tables—never `credential`/`account`.
+4. **v2 stores credentials in SQLite (`~/.local/share/opencode/opencode.db`), not `auth.json`:** check authenticated providers with `opencode auth list`, and switch between multiple stored credentials for a provider (such as two OpenAI accounts) with `opencode auth switch <provider> "<label>"`. Note that `auth list` does not mark which credential is currently active, and `auth switch` changes the machine-wide active credential in `opencode.db` rather than per-session ([Codex switching guide](CODEX-ENGINEERING.md#switching-openai-accounts-in-opencode-v242), [Windows runtime](WINDOWS-AGENT-RUNTIME.md#2-opencode-run-is-non-interactive)). `agm` opens `opencode.db` in `READ_ONLY` mode and reads only session/message tables—never `credential`/`account`.
 
 ---
 
@@ -30,6 +30,8 @@ The workspace catalog confirms the two DeepSeek Go IDs below. Catalog presence i
 | `worker-strong` | `opencode-go/deepseek-v4-pro` | Suitable work after qualification; reserve Codex for genuinely difficult engineering/risk escalation |
 | `reviewer` | `opencode-go/deepseek-v4-pro` | Fresh independent session, one stage after Audit; different model family when Pro authored the code |
 <!-- harness:routing:end -->
+
+**Reviewer order (user decision 2026-11-24):** when `agy` has quota, the default review runs on `agy` `gemini-4-hydrogen-high`, hard or high-risk cases on `gemini-4-neon-high`, and Claude Opus only after Neon fails ([agy guide](AGY-GEMINI-OPUS.md#15-reviewer-routing-hydrogen-high--neon-high--claude)). The OpenCode `reviewer` row above is the fallback when `agy` quota is unavailable, and the choice for a second opinion from a different model family.
 
 NVIDIA stays off the critical path: see [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md). It is neither a worker/reviewer nor a mandatory pre-review stage. Capable preapproved free/local sources are fallbacks when Go quota is unavailable; do not silently use Personal/API `opencode/deepseek-*` outside the plan.
 
@@ -76,7 +78,7 @@ The `worker-fast`/`reviewer` agents must already exist with scoped permissions. 
 
 - **Strict per-role permissions & `agm mcp` scoping:**
   - `worker-*`: use v2 `permissions` to restrict `edit` and `shell`. Allow only approved writes; block out-of-role Git operations, `.agents/memory/published/`, `.ua/`, and deny access to secrets through both file and shell tools. **Do NOT attach `agm` MCP (`"mcp": { "agm": ... }`) to regular worker profiles** (because `agm_spawn` can spawn terminals); workers report via CLI `agm send` (`REPORT|BLOCKED|ERROR` or Vietnamese equivalents) and are rejected from writing `BRANCHES.md`.
-  - `auditor` / `reviewer`: forbidden from editing product source code. Only manager/review profiles (such as `reviewer`) may mount `agm` MCP (`type: "local", command: ["agm", "mcp"]`).
+  - `auditor` / `reviewer`: forbidden from editing product source code. Start every read-only profile with `"*": deny` and explicit `read`/`glob`/`grep` allows: denying only `bash` and `execute` exposes plugin tools such as `browse_*` and the worktree tools ([verified lessons](WINDOWS-AGENT-RUNTIME.md#3-read-only-boundary-for-opencode-agents)). Only manager/review profiles (such as `reviewer`) may mount `agm` MCP (`type: "local", command: ["agm", "mcp"]`).
 - **Automatic rotation via `agm daemon`:**
   - Ordinary OpenCode workers retain the shared **`ctx_rotate` (example/default 70%)** fallback: `agm` requests a handoff in `.agents/log/<ID>.md` + commit, verifies a clean worktree, then replaces the old OpenCode session in the same worktree. A task explicitly using the **Codex High** profile follows the earlier [50% proactive request policy](CONTEXT-ROTATION.md), normally 40% for context-heavy work, by calling `agm rotate` on its own OpenCode terminal and using the existing worker handoff protocol. This does not authorize killing interactive Codex/Claude sessions or change all workers' thresholds.
 - **Concurrency:** hard-capped by `[policy].max_workers` in `~/.agmag/providers.toml`.

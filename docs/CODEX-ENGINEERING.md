@@ -1,6 +1,6 @@
 # Codex Guide — Senior Engineering & Single-Lane Management
 
-> **Critical Quota Warning (verified in `agmag`):** OpenCode running `openai/gpt-6.1-sol` **shares the exact same ChatGPT (5h / 7d) subscription quota as Codex CLI** (quota is tracked per OpenAI provider, not per CLI). Therefore, **do not** use `gpt-6.1-sol` as the default Reviewer or for administrative report writing.
+> **Critical Quota Warning (verified in `agmag`):** OpenCode running `openai/gpt-6.1-sol` **shares the exact same ChatGPT (5h / 7d) subscription quota as Codex CLI** whenever both use the same OpenAI account (quota is tracked per OpenAI account, not per CLI). If two OpenAI accounts are stored in OpenCode, you can switch between them via `opencode auth switch openai "<label>"`, while still reserving `gpt-6.1-sol` for hard engineering/cross-reviews rather than routine reviews or administrative reports.
 
 ## 1. When to Use Codex (and When NOT To)
 
@@ -16,9 +16,9 @@
 
 1. **Via OpenCode v2 per task (recommended for strong workers):**
    ```powershell
-   opencode run --model openai/gpt-6.1-sol ...
+   $null | opencode run --standalone --model openai/gpt-6.1-sol "..."
    ```
-   Or attach to `worker-strong.md` when escalating a specific worktree (`agm spawn worker-strong --task <ID> --role worker --cwd <worktree>`).
+   On Windows PowerShell, prefix `$null |` and pass `--standalone` so `opencode run` does not hang waiting on stdin and picks up the active credential cleanly ([Windows runtime](WINDOWS-AGENT-RUNTIME.md#2-opencode-run-is-non-interactive)). Or attach to `worker-strong.md` when escalating a specific worktree (`agm spawn worker-strong --task <ID> --role worker --cwd <worktree>`).
 2. **Interactive Codex CLI (`codex-mgr` in single-lane projects, or strong worker):**
    - Launch in `herdr-core` (named `codex-mgr` or `w-<ID>-<n>`).
    - For long-lived manual sessions (like `codex-mgr`), the user enables `agm manage codex-mgr` once. Codex High/high-reasoning sessions then proactively request `agm rotate <own-terminal>` at 50% context used, with 50–55% reserved for a safe handoff; long/context-heavy tasks normally use 40% (35–45%) or earlier. Follow [Context Rotation](CONTEXT-ROTATION.md), preserve current work and active task IDs, and never kill the old protected session. This is a session-initiated request; AGM 0.4.0 still has a shared daemon threshold, not a per-role setting.
@@ -32,7 +32,32 @@
   ```
 - **Recommended threshold:** if `codex 7d` has under **20–30% left** (`agm quota` shows the remaining share), reserve Codex for genuine blockers. For `worker-strong`, use a capable Go model within allocation or another approved source; never fall back to unapproved pay-as-you-go APIs.
 - Fast/mid may share Flash Go; changing templates is not a capability upgrade. Pro Go needs its own coding trial for suitable strong work; use a different Reviewer family when Pro authored code. [Background NVIDIA](NVIDIA-BACKGROUND.md) supplies synthesis/proposals, not workers or review gates.
-- Note in `agm`: quota consumed by OpenCode via `openai/gpt-6.1-sol` does not appear in OpenCode's own DB; it surfaces on the next `rate_limits` entry written by Codex.
+- Note in `agm`: quota consumed by OpenCode via `openai/gpt-6.1-sol` does not appear in OpenCode's own DB; it surfaces on the next `rate_limits` entry written by Codex CLI for whichever account Codex CLI is signed into. `agm quota` does **not** track or separate the remaining 5h / 7d quota of a second OpenAI account stored only in OpenCode.
+
+### Switching OpenAI Accounts in OpenCode (v2.4.2)
+
+Verified on Windows (`opencode v2.4.2`) across two stored OpenAI accounts (`"OpenAI"` and `"OpenAI 2"`):
+
+1. Inspect configured credentials and switch the active OpenAI account:
+   ```powershell
+   opencode auth list
+   opencode auth switch openai "OpenAI 2"
+   ```
+2. Continue the same OpenCode session across account switches using `-c` (or `-s <session-id>`) with `--standalone` and closed stdin (`$null |`):
+   ```powershell
+   opencode auth switch openai "OpenAI 2"
+   $null | opencode run --standalone -m openai/gpt-6.1-sol "<task prompt>"
+
+   opencode auth switch openai "OpenAI"
+   $null | opencode run --standalone -c -m openai/gpt-6.1-sol "<follow-up prompt>"
+   ```
+   Conversation history lives in `opencode.db` and remains intact after switching accounts.
+
+Operational limits to respect:
+- **Global state, not per-session:** `opencode auth switch` flips the machine-wide active `openai` credential in `opencode.db`. Do not switch mid-flight while another concurrent OpenCode session expects the previous OpenAI account.
+- **No active marker in `auth list`:** `opencode auth list` prints `stored` for every account without marking which one is active; rely on an explicit `opencode auth switch` exiting `0` before launching a run.
+- **No automatic failover:** OpenCode CLI has no built-in auto-switch on `429` or quota exhaustion. Any retry/failover loop in scripts must explicitly call `opencode auth switch` between attempts (exit-code/output handling on `429` is not automatically handled by `opencode` or `agm`).
+- **TUI and shared background service unverified:** switching was verified across sequential `--standalone` `opencode run` calls, not while an interactive TUI or shared background `opencode service` session is already open.
 
 ## 4. Shared Context, Memory & Ponytail Policy
 

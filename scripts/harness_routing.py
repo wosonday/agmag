@@ -58,7 +58,7 @@ MODEL_ID = re.compile(
     re.I,
 )
 RETIRED = "deepseek-v4.1-flash-free"
-SECRET = re.compile(r"\b(?:nvapi-[A-Za-z0-9_-]{20,}|sk-(?:ant-api|proj-)[A-Za-z0-9_-]{20,})")
+SECRET = re.compile(r"\b(?:nvapi-[A-Za-z0-9_-]{20,}|sk-(?:ant-api|proj-)[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})")
 
 
 def check_model_ids(doc: Document) -> None:

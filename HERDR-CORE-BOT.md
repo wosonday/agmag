@@ -88,7 +88,7 @@ Thêm vào `.gitignore` của dự án:
 
 Template nằm tại `%APPDATA%\herdr-core\templates\` (Windows) hoặc `~/.config/herdr-core/templates/` (Linux/macOS; ghi đè bằng `AGM_HC_TEMPLATES`).
 
-Trên Windows, `hc run <template>` có thể lỗi `cannot start "sh"`; `agm` tự dự phòng chạy thẳng `command:` rồi gửi thân template + nhiệm vụ vào terminal. Nếu terminal đã mở mà brief không tới được, `agm spawn` vẫn in địa chỉ nhưng **thoát mã 3** (brief nằm trong `agm inbox`, mục `brief_failed`): không coi là thành công, không dọn worktree, không spawn lại.
+Trên Windows, `hc run <template>` có thể lỗi `cannot start "sh"`; `agm` tự dự phòng chạy thẳng `command:` rồi gửi thân template + nhiệm vụ vào terminal. Nếu terminal đã mở mà brief không tới được, `agm spawn` vẫn in địa chỉ nhưng **thoát mã 3** (brief nằm trong `agm inbox`, mục `brief_failed`): không coi là thành công, không dọn worktree, không spawn lại. Đã kiểm 2026-11-24: `command:` có tham số (ví dụ `agy --model ...`) luôn hỏng vì thiếu `sh`, và TUI OpenCode 2.4 không có `--model`; khi cần khóa model, dùng dạng argv `hc run --bg --name ... opencode run --agent <vai> --model <id> "<brief>"` rồi tự kiểm `max_workers`/ngân sách ([bài học Windows](docs/WINDOWS-AGENT-RUNTIME.md)).
 
 Các mẫu dưới đây dùng [Skill Routing](docs/SKILL-ROUTING.md): một workflow + một domain là mặc định; thêm skill đúng giai đoạn khi cần và luôn giữ verification. Đây là mẫu tài liệu; cập nhật chúng không tự sửa template đang cài trên máy hay cài skill cho mọi CLI.
 

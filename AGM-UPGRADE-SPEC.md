@@ -151,6 +151,43 @@ Thêm module `src/branches.rs` và subcommand `Cmd::Branch`:
    *(Lưu ý `Config` hiện đang dùng `#[serde(deny_unknown_fields)]`, nên cần thêm struct `WorkflowCfg` với `#[serde(default)]` vào `src/config.rs` để không vỡ tệp `providers.toml` cũ.)*
 2. **Nâng cấp `agm budget` cho provider:** bổ sung `--action block` cho `provider:<tên>:<phút>` (tùy chọn), nếu vượt cứng thì `spawn_precheck` cảnh báo hoặc từ chối spawn template gắn với provider đó.
 3. **Hiển thị trong `agm tui`:** thêm một mục ngắn `── WORKFLOWS ──` (hiện `task_id`, `tier`, `attempt`, `state`, `terminal`) để người dùng nhìn thấy cả đường ống chạy tự động ngay trên một màn hình.
+4. **Tra cứu lịch sử 0-token (`agm log --grep` thay thế hoàn toàn `claude-mem`):**
+   - Mở rộng `agm log` với cờ `--grep <từ-khóa>`, `--task <id>`, `--kind <loại>` (truy vấn trực tiếp bảng `actions` và `task_runs.last_error` trong `agm.db` bằng SQLite `LIKE` / FTS5, độ trễ < 2ms, **0 token nén LLM**, **0 tiến trình Node.js chạy nền**).
+   - Kết hợp với `.agents/log/<ID>.md` (≤ 300 từ) và `.agents/memory/published/`, `agm.db` trở thành sổ cái lịch sử tình huống duy nhất mà không làm lệch Prompt Cache hay rò rỉ dữ liệu qua DB bên thứ ba.
+
+---
+
+### 3.5. Phần E — Skills over MCP (`skill://` Resources & Lọc Tool theo Vai trò)
+
+Giải quyết bài toán phân phối một kho `SKILL.md` duy nhất cho cả 5 CLI (`Claude Code`, `Codex`, `Antigravity agy`, `OpenCode`, `GitHub Copilot`) mà không cần copy/symlink trùng lặp hay nạp sẵn toàn bộ tài liệu vào Context Window đầu phiên:
+
+1. **Cấu hình thư mục Skill gốc trong `~/.agmag/providers.toml`:**
+   ```toml
+   [skills]
+   paths = [
+     "D:/.harnessing/hydromet-viz-v1/skills",
+     "D:/.harnessing/ielts-learning-v1/skills",
+     "C:/Users/thanh/.gemini/config/plugins/teach/skills",
+     "C:/Users/thanh/.gemini/config/plugins/claude-learn/skills"
+   ]
+   ```
+   *(Thêm struct `SkillsCfg` với `#[serde(default)]` vào `src/config.rs` để tương thích ngược 100%).*
+
+2. **Discovery & Progressive Disclosure qua MCP Resources (`src/mcp.rs`):**
+   - Trong `initialize`, `agm mcp` khai báo thêm capability `"resources": {}` bên cạnh `"tools": {}`.
+   - **`resources/list` (Lightweight Catalog — ~30 tokens/skill):**
+     - Quét 1 cấp các thư mục trong `[skills].paths` (cộng với các built-in operational skills của `agm` như `skill://agm/branch-ready-protocol/SKILL.md`), chỉ trích xuất YAML frontmatter (`name`, `description`).
+     - Trả về danh sách resource URI chuẩn `skill://<name>/SKILL.md` (kèm `skill://index.json`). Không nạp nội dung thân `SKILL.md` ở bước này.
+   - **`resources/read` (On-Demand Loading & Prompt Cache):**
+     - Khi client gọi `resources/read` với `uri = "skill://<name>/SKILL.md"` hoặc tài liệu phụ trợ `skill://<name>/references/<file>`, `agm mcp` kiểm tra chống path-traversal (`..`), đọc trực tiếp tệp Markdown từ đĩa (< 1ms, 100% offline) và trả về nội dung để client lưu vào Prompt Cache prefix của phiên.
+   - **CLI Fallback cho Headless / Script (`agm skills`):**
+     - Bổ sung lệnh nhẹ `agm skills ls` và `agm skills resolve <csv>` (trả về danh sách đường dẫn tuyệt đối đã kiểm chứng để điền vào trường `skill_refs:` trong `.agents/tasks/<ID>.md` cho các phiên headless không mount MCP).
+
+3. **Phân quyền MCP theo Vai trò (`Role-Filtered MCP` — mở đường cho Worker đọc `skill://` an toàn):**
+   - Khi `agm mcp` khởi động (hoặc truyền cờ `agm mcp --role worker`), nó tra `role` của `HC_TERMINAL_ID` trong `agm.db`:
+     - **`manager` / `reviewer` / mặc định:** Mở đủ 7 tools điều phối + toàn bộ `resources/list` & `resources/read`.
+     - **`worker` / `explore` / `auditor`:** Trong `tools/list` và `tools/call`, **ẩn và chặn cứng `agm_spawn` cùng `agm_branch_update`**; chỉ cho phép các tool an toàn (`agm_send`, `agm_branch_get`, `agm_quota`) và toàn bộ `resources/list` & `resources/read` (`skill://...`).
+   - Nhờ cơ chế này, cả worker OpenCode lẫn remote/container agent đều có thể mount `agm mcp` để tự discovery và nạp `skill://` theo nhu cầu mà không bao giờ có quyền tự sinh terminal hay sửa `BRANCHES.md`.
 
 ---
 
@@ -159,8 +196,8 @@ Thêm module `src/branches.rs` và subcommand `Cmd::Branch`:
 | Đợt | Phạm vi | Tiêu chí nghiệm thu (`cargo test --offline` + test thật) |
 |---|---|---|
 | **Phase 1: `agm mcp` + `agm branch`** | `src/mcp.rs`, `src/branches.rs`, `Cmd::Mcp`, `Cmd::Branch` | Test JSON-RPC `initialize` / `tools/list` / `agm_send` / `agm_quota`; test khóa đồng thời nhiều thread ghi `BRANCHES.md` không mất dòng; `agm mcp` chặn mọi lệnh `kill` lên `claude-code`/`codex`; đăng ký chạy thử được trong Claude Code & OpenCode |
-| **Phase 2: `schema v4` + `agm workflow` + Deterministic Gate** | `src/store/schema_v4.sql`, `src/workflow.rs`, `src/config.rs`, tích hợp vào `daemon_loop` | Test chuyển trạng thái đầy đủ bằng mock `Hc` & mock git/command; test fail gate 2 lần tự nâng `tier`; test `eslint-disable` trong diff bị gate chặn 0 token LLM; test reboot giả lập (`daemon` khởi động lại không spawn trùng) |
-| **Phase 3: TUI Workflow + Provider Hard Block** | `src/dashboard.rs`, `src/tui.rs`, `src/policy.rs` | `agm tui` render sạch ở độ rộng 110 cột; test `agm budget set provider:... --action block`; cập nhật `README_vi.md` & `README.md` lên `0.3.0` |
+| **Phase 2: `schema v4` + `agm workflow` + `agm log --grep`** | `src/store/schema_v4.sql`, `src/workflow.rs`, `src/config.rs`, tích hợp vào `daemon_loop` | Test chuyển trạng thái đầy đủ bằng mock `Hc` & mock git/command; test fail gate 2 lần tự nâng `tier`; test `eslint-disable` trong diff bị gate chặn 0 token LLM; test `agm log --grep` (<2ms); test reboot giả lập (`daemon` khởi động lại không spawn trùng) |
+| **Phase 3: Skills over MCP (`skill://`) + TUI Workflow + Provider Hard Block** | `src/mcp.rs` (`resources/*` + role filter), `src/dashboard.rs`, `src/tui.rs`, `src/policy.rs` | Test `resources/list` & `resources/read` (`skill://<name>/SKILL.md`, chặn path traversal `..`); test `role=worker` bị ẩn/chặn `agm_spawn` & `agm_branch_update`; `agm tui` render sạch ở 110 cột; test `agm budget set provider:... --action block` |
 
 ---
 

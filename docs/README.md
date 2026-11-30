@@ -11,13 +11,15 @@ This directory specifies startup commands, permission boundaries, `agm`/`hc` usa
 | [CONTEXT-ROTATION.md](CONTEXT-ROTATION.md) | Claude CEO and Codex High | Proactive rotation at 50%, safe handoff through 55%, earlier targets for context-heavy tasks and the AGM shared-threshold boundary |
 | [CLAUDE-ARCHITECT-CEO.md](CLAUDE-ARCHITECT-CEO.md) | Claude Code (`claude-opus-5-5`, `claude-fable-5-2`) | Architect / BOT-CEO, lane budget allocation, high-risk escalations |
 | [CODEX-ENGINEERING.md](CODEX-ENGINEERING.md) | Codex CLI / `openai/gpt-6.1-sol` | Hard engineering, fixes after 2 failed attempts, complex cross-reviews, single-lane management |
-| [AGY-GEMINI-OPUS.md](AGY-GEMINI-OPUS.md) | Antigravity CLI `agy` (3.8 Flash, Hydrogen Low/Medium, Argon, Opus High) | Fast research (`3.8-flash-low`), lightweight docs/reports (`3.8-flash-medium` / `hydrogen-low`), technical advisor & harness optimization (`argon`), Co-Architect & Senior Reviewer (`Opus High`) |
-| [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) | DeepSeek Flash/Pro on OpenCode Go; scripts/CI and approved fallbacks | Flash for fast/mid/explore; Pro for qualified review/strong work |
+| [AGY-GEMINI-OPUS.md](AGY-GEMINI-OPUS.md) | Antigravity CLI `agy` (3.8 Flash, Hydrogen Low/Medium/High, Neon High, Argon, Opus High) | Fast research (`3.8-flash-low`), lightweight docs/reports (`3.8-flash-medium` / `hydrogen-low`), default reviewer (`hydrogen-high`), hard-case/high-risk reviewer (`neon-high`), technical advisor & harness optimization (`argon`), Co-Architect (`Opus High`) |
+| [GEMINI-API-CLI.md](GEMINI-API-CLI.md) | `gemini-api` (`google-gemini/gemini-api-cli` via `GEMINI_API_KEY`) | Separate-quota stateless CLI for PDF/screenshot/log analysis (`analyze`), crawl+extract summarization, media/transcription (`image`, `transcribe`), and background `deep-research` |
+| [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) | DeepSeek Flash/Pro on OpenCode Go; scripts/CI and approved fallbacks | Flash for fast/mid/explore; Pro for qualified strong work and fallback review |
 | [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) | NVIDIA Kimi, Mistral, Nemotron | Read-only background synthesis/proposals/logs; not a merge gate, not benchmarked |
 | [HARNESS-LINT.md](HARNESS-LINT.md) | Python 3.11+, standard library only | Links/anchors, Markdown structure, model IDs, bilingual routing and safety contracts |
 | [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 (`agm branch`, `agm mcp`) | Upgrade & usage guide (Vietnamese): locked `BRANCHES.md` writer (`agm branch get/set`) and 7-tool stdio MCP server (`agm mcp`) |
 | [COPILOT-GIT.md](COPILOT-GIT.md) | GitHub Copilot CLI (`copilot`) | Git version manager: reads `BRANCHES.md`, merges exact SHA, post-merge verification, reverts, cleans up worktrees/branches |
 | [ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md) | ESLint (`--max-warnings 0`) + Git Diff Check + GitHub Actions CI | **Mandatory guardrails for all models:** blocks `any`, `@ts-ignore`, `eslint-disable`, bloated functions, missing `await`; enforced at Audit/CI so lightweight models can be used safely |
+| [WINDOWS-AGENT-RUNTIME.md](WINDOWS-AGENT-RUNTIME.md) | `hc`, `opencode run`, `agy -p`, `copilot -p` on Windows | Verified runtime lessons: argv spawning, non-interactive permissions, default-deny read-only agents, headless reviews, Copilot permission rules, parallel-branch merges, worker-completion tracking, merge trials, quota-exhaustion fallback |
 
 ## Shared Context, Memory & Ponytail (v4.0)
 
@@ -38,10 +40,11 @@ agm cost --by model           # per model (OpenCode as provider/id) with USD at 
 | Situation | Load-balancing action |
 |---|---|
 | Go near its limit, exhausted or unverified | Near its limit: reserve capacity for review/rework and priorities. Exhausted/unverified: use a capable approved source or mark blocked; never enable Extra Usage autonomously |
-| `codex` 7d under 20–30% left | Reserve `openai/gpt-6.1-sol` for genuinely hard engineering; routine review still uses Go first or a preapproved `agy` fallback |
-| `claude` 5h/7d rising fast | Open an interactive `agy` Opus High session inside the repo (`--mode plan --sandbox`, keeping `conversation_id` for prompt cache) to offload design/task splitting and hard-case review; never open Claude for routine reviews |
+| `codex` 7d under 20–30% left | Reserve `openai/gpt-6.1-sol` for genuinely hard engineering; if a second OpenAI account is configured in OpenCode, switch sequentially via `opencode auth switch openai "<label>"` with `--standalone` and closed stdin (see [Codex Guide](CODEX-ENGINEERING.md#switching-openai-accounts-in-opencode-v242); `agm quota` still tracks only Codex CLI's own account); routine review uses `agy` `gemini-4-hydrogen-high` first, OpenCode Go as fallback |
+| `claude` 5h/7d rising fast | Open an interactive `agy` Opus High session inside the repo (`--mode plan --sandbox`, keeping `conversation_id` for prompt cache) to offload design/task splitting; hard-case review goes to `agy` `gemini-4-neon-high`, and Claude only after Neon fails; never open Claude for routine reviews |
 | `:free` endpoint hits `429` | Switch to a fallback `:free` slug or local Ollama (`num_ctx ≥ 64k`) |
 | NVIDIA `429`, timeout or late output | Do not rotate aliases to bypass quota or layer retries; the CEO checks the previous task/deadline and SHA/snapshot before use |
+| `agy` or `opencode-go` quota tight for research, docs/log summaries, or media | Offload PDF/screenshot/log analysis, crawl+extract summarization, transcription, and external `deep-research` to `gemini-api` (`GEMINI_API_KEY`, separate pool from `agy`; see [GEMINI-API-CLI.md](GEMINI-API-CLI.md)); keep `Reviewer` and `Audit` gates intact |
 
 Confirmed IDs: `opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`. Go still requires role qualification; DeepSeek is not free and Personal/API `opencode/deepseek-*` is not a silent substitute. NVIDIA does not replace Review/Audit/Docs/Argon.
 

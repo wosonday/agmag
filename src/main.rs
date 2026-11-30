@@ -342,7 +342,7 @@ enum BudgetCmd {
         /// Hard limit (tokens or quota percent, depending on scope)
         #[arg(long)]
         hard: f64,
-        /// Action to take when a limit is hit (for example `notify`)
+        /// Action when the hard limit is hit: notify, interrupt or kill (task scopes; never applied to Codex/Claude), or block (provider scopes: refuse spawns of templates mapped to that provider)
         #[arg(long, default_value = "notify")]
         action: String,
     },

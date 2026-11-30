@@ -207,6 +207,47 @@ fn cli_budget_set_ls_rm() {
 }
 
 #[test]
+fn cli_budget_block_provider_only() {
+    let tmp = sandbox(None);
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "budget",
+            "set",
+            "provider:codex:10080",
+            "--soft",
+            "80",
+            "--hard",
+            "95",
+            "--action",
+            "block",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json(&agm_env(tmp.path(), &["budget", "ls", "--json"], &[]));
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["scope"] == "provider:codex:10080" && r["action"] == "block"),
+        "{v}"
+    );
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "budget", "set", "task:a", "--soft", "1", "--hard", "2", "--action", "block",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn cli_policy_toggle() {
     let tmp = sandbox(None);
     assert!(

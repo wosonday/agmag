@@ -652,22 +652,7 @@ fn print_cleanup_candidates(items: &[CleanupCandidate]) {
 // ---------- ngân sách, policy, ghép tay ----------
 
 pub fn budget_set(store: &Store, scope: &str, soft: f64, hard: f64, action: &str) -> Result<()> {
-    let unit = match scope.split(':').collect::<Vec<_>>().as_slice() {
-        ["task", id] if !id.is_empty() => "tokens",
-        ["provider", p, w] if !p.is_empty() && w.parse::<u32>().is_ok() => "percent",
-        _ => bail!(
-            "phạm vi '{scope}' không hợp lệ: dùng task:<ID> hoặc provider:<tên>:<phút cửa sổ> (vd provider:codex:10080)"
-        ),
-    };
-    if !soft.is_finite() || !hard.is_finite() || soft < 0.0 || hard < 0.0 {
-        bail!("ngưỡng phải là số hữu hạn ≥ 0");
-    }
-    if soft > hard {
-        bail!("ngưỡng mềm ({soft}) phải ≤ ngưỡng cứng ({hard})");
-    }
-    if !matches!(action, "notify" | "interrupt" | "kill") {
-        bail!("hành động '{action}' không hợp lệ: notify | interrupt | kill");
-    }
+    let unit = policy::validate_budget(scope, soft, hard, action)?;
     store.set_budget(&BudgetRow {
         scope: scope.into(),
         unit: unit.into(),

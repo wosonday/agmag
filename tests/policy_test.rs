@@ -2,7 +2,7 @@ mod common;
 
 use agmag::config::Config;
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
-use agmag::policy::{self, spawn_blocked_by_budget, task_tokens};
+use agmag::policy::{self, spawn_blocked_by_budget, task_tokens, validate_budget};
 use agmag::store::{BudgetRow, Store, TerminalRow};
 use anyhow::Result;
 use common::FakeHc;
@@ -51,6 +51,31 @@ fn budget(store: &Store, scope: &str, unit: &str, soft: f64, hard: f64, action: 
             action: action.into(),
         })
         .unwrap();
+}
+
+#[test]
+fn validate_budget_units_and_actions() {
+    assert_eq!(
+        validate_budget("task:a", 1.0, 2.0, "notify").unwrap(),
+        "tokens"
+    );
+    assert_eq!(
+        validate_budget("provider:codex:10080", 80.0, 95.0, "notify").unwrap(),
+        "percent"
+    );
+    assert_eq!(
+        validate_budget("provider:codex:10080", 80.0, 95.0, "block").unwrap(),
+        "percent"
+    );
+    let err = validate_budget("task:a", 1.0, 2.0, "block")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("block"), "{err}");
+    assert!(validate_budget("bogus", 1.0, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", f64::NAN, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", -1.0, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", 3.0, 2.0, "notify").is_err());
+    assert!(validate_budget("task:a", 1.0, 2.0, "explode").is_err());
 }
 
 #[test]

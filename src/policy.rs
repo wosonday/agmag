@@ -2,7 +2,7 @@
 //! phiên nằm ở `rotation.rs` (§5.9).
 //! Mọi hành động tự động tắt được bằng `agm policy off` (setting `policy = off`).
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
 
 use crate::actions::{self, Caller};
@@ -12,6 +12,30 @@ use crate::model::Source;
 use crate::store::{BudgetRow, Store, TerminalRow};
 
 pub const POLICY_ACTOR: &str = "agm-policy";
+
+/// Kiểm tra phạm vi, ngưỡng và hành động của ngân sách; trả về đơn vị của phạm vi.
+pub fn validate_budget(scope: &str, soft: f64, hard: f64, action: &str) -> Result<&'static str> {
+    let unit = match scope.split(':').collect::<Vec<_>>().as_slice() {
+        ["task", id] if !id.is_empty() => "tokens",
+        ["provider", p, w] if !p.is_empty() && w.parse::<u32>().is_ok() => "percent",
+        _ => bail!(
+            "phạm vi '{scope}' không hợp lệ: dùng task:<ID> hoặc provider:<tên>:<phút cửa sổ> (vd provider:codex:10080)"
+        ),
+    };
+    if !soft.is_finite() || !hard.is_finite() || soft < 0.0 || hard < 0.0 {
+        bail!("ngưỡng phải là số hữu hạn ≥ 0");
+    }
+    if soft > hard {
+        bail!("ngưỡng mềm ({soft}) phải ≤ ngưỡng cứng ({hard})");
+    }
+    if !matches!(action, "notify" | "interrupt" | "kill" | "block") {
+        bail!("hành động '{action}' không hợp lệ: notify | interrupt | kill | block");
+    }
+    if action == "block" && unit != "percent" {
+        bail!("hành động block chỉ hợp lệ cho phạm vi provider:<tên>:<phút>");
+    }
+    Ok(unit)
+}
 
 pub fn enabled(store: &Store) -> Result<bool> {
     Ok(store.setting("policy")?.as_deref() != Some("off"))

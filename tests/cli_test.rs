@@ -61,7 +61,7 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.6.1");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.7.0");
 }
 
 #[test]

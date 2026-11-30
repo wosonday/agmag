@@ -160,7 +160,7 @@ TUI commands (type, then Enter):
 | `cleanup` · `cleanup 1,2` · `cleanup all` | List / select handed-off sessions to clean up (requires `y` confirmation) |
 | `interrupt t5` · `kill t5` | Interrupt / kill (both require an extra `y` confirmation) |
 | `policy off` | Disable all automatic actions |
-| `view` · `view terminals inbox` · `view default` | Show the current view / pick up to 3 sections (`quota`, `usage`, `terminals`, `budgets`, `inbox`, `system`); remembered across restarts. RECENT MESSAGES is always shown and does not count |
+| `view` · `view terminals inbox workflows` · `view default` | Show the current view / pick up to 3 sections (`quota`, `usage`, `terminals`, `budgets`, `workflows`, `inbox`, `system`); remembered across restarts. RECENT MESSAGES is always shown and does not count |
 | `cd` · `cd agmag` · `cd ..` | List projects / enter a project / return to the global view |
 | `show 1` | Print inbox item 1 in full |
 | `quit` | Quit |
@@ -170,6 +170,8 @@ Each command also accepts its first letter as a shortcut (`r`, `d`, `s`, `c`, `i
 TERMINALS columns: `●` is colored by state (green working, cyan idle/done, red blocked, yellow handed off, gray exited) followed by the terminal name, shortened to 12 characters (address when unnamed; commands accept either). `agent` is the CLI, `model`/`effort` come from the linked session log (Codex `effort`, Claude Code `effort`, OpenCode variant, agy model suffix such as `-high`), and `where` is herdr's location as `hc ls` shows it (`MATHY-AI / 1`, `agmag / agm-ceo`), falling back to the working folder name. `last msg` is the latest message involving the terminal, in English: `→ REPORT` means it sent a report, `← ASSIGN` means it received an assignment. Colors match RECENT MESSAGES (cyan ASSIGN, green REPORT/PASS, yellow QUESTION, red ERROR/FAIL, bold red BLOCKED).
 
 The dashboard prints every row (nothing is cut to the pane height); scroll up with the mouse to see the top. Each repaint clears the screen and the scrollback first, so older frames never pile up, and it only repaints when something changed or after you type a command, so scrolling up to read is not interrupted on every refresh. It shows at most 3 chosen sections (default `quota terminals inbox`) plus RECENT MESSAGES, always pinned just above the command bar. The pane width is detected automatically; `COLUMNS` overrides it (clamped to 60–200). Long names, paths and messages are shortened to that width. Unicode text is measured in terminal cells without splitting graphemes; embedded terminal control sequences are stripped. Truncation affects display only, not stored messages or action targets.
+
+`view workflows` adds a WORKFLOWS section with active workflow runs: task, tier, attempt, state, terminal and age, with the first line of `needs_attention`/`paused` errors under each row. It is bounded at 60 and 110 columns and shows a hint when there are no runs.
 
 ### Per-project view (`cd`)
 
@@ -258,7 +260,11 @@ claude mcp add -s user agm -- agm mcp
 | `agm_workflow_submit` | Submit a workflow run (`task_id`, absolute `repo_cwd`; optional `task_file`, `gate_cmd`, `tier`, `manager`); terminals with role `worker` are refused |
 | `agm_workflow_status` | List active runs, or one run by `task_id`; returns `{"runs":[…]}` |
 
-The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknown tool arguments are rejected. Enable the `agm` MCP server only in manager/review profiles (BOT-CEO, Copilot, reviewers), not in ordinary worker profiles: `agm_spawn` can start terminals the same way `agm spawn` can. `agm mcp` has no kill/interrupt/manage/cleanup tools (nor reply/done); those stay with the user. It also has no tool to add or revoke approval grants: only a TTY user can do that.
+Besides tools, `agm mcp` advertises the `resources` capability: `resources/list` returns `skill://index.json` plus one short entry per configured skill, and `resources/read` serves `skill://<name>/SKILL.md`, `skill://<name>/references/<file>` and the index. `resources/templates/list` is static. Skills come from `[skills] paths` in `providers.toml`; path traversal (`..`, `\`, `:` in a segment, encoded or odd characters) is rejected. No tool call is needed to discover or read skills.
+
+The tool set can be restricted with `agm mcp --role R`. The flag and the role stored in `agm.db` for the calling terminal are combined and the most restrictive one wins: `--role` can restrict but never widen a DB restriction. Roles `worker`, `explore`, `auditor` and `audit` only see `agm_send`, `agm_quota`, `agm_branch_get` and all `resources/*` — `agm_spawn`, `agm_branch_update` and `agm_workflow_submit` are hidden and refused before any side effect, with a `mcp_denied` action logged. Ordinary workers can therefore mount `agm mcp --role worker` safely; manager/review profiles (BOT-CEO, Copilot, reviewers) may mount `agm mcp` for the full tool set.
+
+The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknown tool arguments are rejected. `agm mcp` has no kill/interrupt/manage/cleanup tools (nor reply/done); those stay with the user. It also has no tool to add or revoke approval grants: only a TTY user can do that.
 
 ### BRANCHES.md
 
@@ -283,12 +289,14 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun` |
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
-| `agm mcp` | MCP server over stdio exposing 10 tools (see [MCP server](#mcp-server)) |
+| `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; shadowed skills and warnings are reported |
+| `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); unknown names fail |
+| `agm mcp [--role R]` | MCP server over stdio: 10 tools for unrestricted callers, or 3 tools (`agm_send`, `agm_quota`, `agm_branch_get`) plus `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
 | `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Kill / interrupt — Codex, Claude, unknown apps: **you only**, always requires typing `y` (`--yes` doesn't apply) |
 | `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Enable/disable rotation management for a hand-opened Claude Code or Codex session |
 | `agm rotate <t> [--yes]` | Rotate now: OpenCode worker (hand-off + kill + respawn) or a managed Claude/Codex session (hand-off + new session, old one is **not** killed) |
 | `agm cleanup [targets…] [--all] [--yes]` | Manually clean up old handed-off sessions (one typed `y/N` confirmation; `--yes` is accepted for compatibility but does not skip it) |
-| `agm budget set <scope> --soft X --hard Y [--action notify\|interrupt\|kill]` · `ls` · `rm <scope>` | Budgets: `task:<ID>` (tokens) or `provider:<name>:<minutes>` (% quota) |
+| `agm budget set <scope> --soft X --hard Y [--action notify\|interrupt\|kill\|block]` · `ls` · `rm <scope>` | Budgets: `task:<ID>` (tokens) or `provider:<name>:<minutes>` (% quota); `block` is valid only for provider scopes (refuses spawns of templates mapped to that provider) |
 | `agm policy on\|off\|status` | Enable/disable all automatic actions (emergency stop) |
 | `agm approval add <lane> <task> <action> [--expires-ms MS] [--reason TEXT]` · `ls [--all]` · `revoke <lane> <task> <action>` · `check <action> [--lane L] [--task T]` | Delegated approvals. `add`/`revoke` require a human at an interactive terminal (identified by caller detection, so an agent inside an hc PTY is refused); add refuses empty fields and hard-prohibited actions. Actions are matched/stored case-insensitively (trimmed + lowercased); lane/task are trimmed. `--expires-ms` is an absolute epoch-ms deadline and must be in the future. A new grant supersedes older active grants for the same lane/task/action. `check` is read-only (writes no log row) and prints `{"decision","action","lane","task","source"}` (or one line on a TTY). Exit codes: **0** allowed, **5** requires human, **6** hard-prohibited. A global `[policy].delegated_actions` entry or an active lane/task grant allows an action; merge/push/deploy, billing/quota changes, killing Claude/Codex, harness changes and grant self-extension always require a human |
 | `agm link <t> <session>` | Manually pair terminal ↔ session when agm isn't sure |
@@ -328,10 +336,12 @@ price = { input = 2.0, output = 10.0, cache_read = 0.1, cache_write = 2.5 }   # 
 agm budget set task:login-7 --soft 2000000 --hard 5000000              # tokens for one task
 agm budget set provider:codex:10080 --soft 80 --hard 95                 # % of weekly quota USED (10080 min); TUI/quota show what is left
 agm budget set task:login-7 --soft 2000000 --hard 5000000 --action kill # hard limit → kill that task's OpenCode workers
+agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # hard limit → refuse spawns of templates mapped to codex
 ```
 
 - **Soft** limit exceeded → an inbox item (and a message to the manager terminal if `manager` is configured).
 - **Hard** limit exceeded → inbox + action (`notify` by default); `agm spawn` for that task is refused.
+- `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). Map a template with `[templates."worker-mid"].provider = "codex"`; stale or missing quota data does not block. Inbox text says spawns are blocked. No Codex/Claude session is killed.
 - Each level fires **once**; dismissing the inbox item doesn't re-trigger it. Codex/Claude are never stopped automatically — only a suggestion in the inbox.
 
 **OpenCode worker rotation** (worker = spawned with `agm spawn` using `--role worker`):
@@ -404,7 +414,15 @@ max_review_rounds = 3              # CHƯA ĐẠT verdicts before needs_attentio
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # one gate run (>= 1)
 worktree_root = ""                 # "" = <parent of repo>/<repo dir name>.wt
+
+[skills]
+paths = []                         # skill roots; each direct child dir with SKILL.md becomes a skill
+
+[templates."worker-mid"]
+provider = "codex"                 # quota provider name (as in `agm quota`); enables provider `block` budgets
 ```
+
+Skills from `[skills] paths` are served over MCP as `skill://` resources and can also be listed with `agm skills ls|resolve`. Relative or missing paths are skipped with a warning; a skill name is taken from front matter `name` or the directory name. `[templates."<name>"] provider` is only an explicit mapping — nothing is inferred from a template's `command:`.
 
 MCP and agent CLI submissions require the full gate command to match `default_gate` or a
 `gate_allow` entry after whitespace normalization. The workflow runs the configured spelling.

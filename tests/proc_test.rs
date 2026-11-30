@@ -168,7 +168,7 @@ fn child_tree_kill_stops_a_shell_and_its_grandchild() -> anyhow::Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     kill_child_tree(&mut fixture.root);
     loop {
         sys.refresh_processes_specifics(

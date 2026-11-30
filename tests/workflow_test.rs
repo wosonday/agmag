@@ -21,6 +21,7 @@ struct WfHc {
     apps: HashMap<String, String>,
     fail_ls: bool,
     fail_run: bool,
+    fail_send: bool,
 }
 
 impl Hc for WfHc {
@@ -63,6 +64,9 @@ impl Hc for WfHc {
         self.calls
             .borrow_mut()
             .push(format!("send {address} {text}"));
+        if self.fail_send {
+            bail!("send failed");
+        }
         Ok(json!({}))
     }
 
@@ -103,6 +107,7 @@ struct WfGit {
     clean: Cell<bool>,
     diff: RefCell<String>,
     head: RefCell<String>,
+    head_on_clean_check: RefCell<Option<String>>,
     branch: RefCell<String>,
     worktree_adds: RefCell<Vec<(String, String, String, String)>>,
 }
@@ -113,6 +118,7 @@ impl Default for WfGit {
             clean: Cell::new(true),
             diff: RefCell::new(String::new()),
             head: RefCell::new("0123456789abcdef0123456789abcdef01234567".into()),
+            head_on_clean_check: RefCell::new(None),
             branch: RefCell::new("feat/abc".into()),
             worktree_adds: RefCell::new(Vec::new()),
         }
@@ -124,6 +130,9 @@ impl Git for WfGit {
         Ok(self.head.borrow().clone())
     }
     fn is_clean(&self, _cwd: &str) -> Result<bool> {
+        if let Some(head) = self.head_on_clean_check.take() {
+            self.head.replace(head);
+        }
         Ok(self.clean.get())
     }
     fn touched_since(&self, _cwd: &str, _since: &str, _path: &str) -> Result<Option<String>> {
@@ -950,6 +959,12 @@ impl GateFixture {
         Ok(())
     }
 
+    fn pass_gate(&mut self) -> Result<()> {
+        self.enter_gate()?;
+        self.gate.queue(true, "ok");
+        self.tick()
+    }
+
     fn fail_twice(&mut self) -> Result<()> {
         for error in ["first failure", "second failure"] {
             self.enter_gate()?;
@@ -961,11 +976,16 @@ impl GateFixture {
 }
 
 fn report(store: &Store, from: &str, kind: &str) -> Result<i64> {
+    stage_message(store, from, kind, "")
+}
+
+fn stage_message(store: &Store, from: &str, kind: &str, text: &str) -> Result<i64> {
     store.add_message(&MessageRow {
         from: from.into(),
         to: "user".into(),
         kind: kind.into(),
         task: Some("abc".into()),
+        text: text.into(),
         status: "inbox".into(),
         ..Default::default()
     })
@@ -1197,6 +1217,309 @@ fn gate_restarted_after_engine_restart() -> Result<()> {
     assert_eq!(f.row()?.attempt, 1);
     assert_eq!(f.row()?.state, "reviewing");
     assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn review_pass_without_docs_goes_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let mut row = f.row()?;
+    row.manager = Some("ceo".into());
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.pass_gate()?;
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    assert!(f.store.inbox(true)?.iter().any(|i| {
+        i.source == "workflow"
+            && i.kind.as_deref() == Some("ready")
+            && i.text.contains("abc")
+            && i.text.contains("0123456789ab ")
+    }));
+    assert!(action_kinds(&f.store).contains(&"workflow_ready".into()));
+    let calls = f.hc.calls.borrow();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("send ceo ") && c.contains("[ĐẠT] [ID abc]"))
+    );
+    assert!(calls.iter().any(|c| c == "kill t2"));
+    assert!(calls.iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+#[test]
+fn review_pass_with_moved_head_regates() -> Result<()> {
+    for moves_during_finalization in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.pass_gate()?;
+        let gated_head = f.row()?.head_sha;
+        let head = "abcdef0123456789abcdef0123456789abcdef01".into();
+        if moves_during_finalization {
+            f.git.head_on_clean_check.replace(Some(head));
+        } else {
+            f.git.head.replace(head);
+        }
+        report(&f.store, "wf-abc-r2", "ĐẠT")?;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "gate_checking");
+        assert_eq!(row.head_sha, gated_head);
+        assert!(!action_kinds(&f.store).contains(&"workflow_ready".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let mut row = f.row()?;
+    row.docs_tpl = Some("docs".into());
+    assert!(f.store.cas_task_run(&row, "working")?);
+    f.pass_gate()?;
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "docs_updating");
+    {
+        let runs = f.hc.runs.borrow();
+        assert_eq!(runs[2].name.as_deref(), Some("wf-abc-d3"));
+        assert_eq!(runs[2].argv[0], "docs");
+        assert_eq!(runs[2].labels["agm.role"], "docs");
+    }
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    report(&f.store, "t3", "BÁO CÁO")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    Ok(())
+}
+
+#[test]
+fn review_fail_feeds_back_and_caps_rounds() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.max_review_rounds = 2;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix first")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "working");
+    assert_eq!(row.review_rounds, 1);
+    assert!(f.hc.calls.borrow().iter().any(|c| {
+        c.starts_with("send t1 ") && c.contains("[CHƯA ĐẠT] [ID abc]") && c.contains("fix first")
+    }));
+    f.pass_gate()?;
+    stage_message(&f.store, "t3", "CHƯA ĐẠT", "fix again")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.review_rounds, 2);
+    assert_eq!(row.paused_from.as_deref(), Some("queued"));
+    assert_eq!(row.brief_extra.as_deref(), Some("fix again"));
+    Ok(())
+}
+
+#[test]
+fn reviewer_exit_without_verdict_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.store.finish_terminal("t2", None, f.now)?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert_eq!(row.spawn_role.as_deref(), Some("reviewer"));
+    assert_eq!(f.hc.runs.borrow().len(), 2);
+    resume(&f.store, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "reviewing");
+    assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
+    assert_eq!(f.hc.runs.borrow()[2].name.as_deref(), Some("wf-abc-r3"));
+    Ok(())
+}
+
+#[test]
+fn question_pauses_and_resume_continues() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let question = stage_message(&f.store, "t1", "HỎI", "which API?")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "paused");
+    assert_eq!(row.paused_from.as_deref(), Some("working"));
+    assert_eq!(row.msg_seen_id, question);
+    assert!(action_kinds(&f.store).contains(&"workflow_pause".into()));
+    assert!(f.store.inbox(true)?.iter().all(|i| i.source != "workflow"));
+    report(&f.store, "t1", "BÁO CÁO")?;
+    f.tick()?;
+    assert_eq!(f.row()?, row);
+    resume(&f.store, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    Ok(())
+}
+
+#[test]
+fn blocked_status_pauses() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.store
+        .set_terminal_status("t1", Some("blocked"), None, None, 0, f.now)?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "paused");
+    assert_eq!(row.paused_from.as_deref(), Some("working"));
+    Ok(())
+}
+
+#[test]
+fn stage_timeout_needs_attention() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.stage_timeout_min = 1;
+    f.now = f.row()?.stage_ms + 60_000 - 1;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    f.now += 999;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("working"));
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill ")));
+    Ok(())
+}
+
+#[test]
+fn ready_requires_clean_worktree() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.git.clean.set(false);
+    report(&f.store, "t2", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert!(
+        f.store
+            .inbox(true)?
+            .iter()
+            .all(|i| i.kind.as_deref() != Some("ready"))
+    );
+    assert!(!f.hc.calls.borrow().iter().any(|c| c == "kill t1"));
+    Ok(())
+}
+
+#[test]
+fn cancel_during_gate_drops_pending_job() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    let tx = f.gate.0.sender.borrow_mut().take().unwrap();
+    cancel(&f.store, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert!(
+        tx.send(GateOutcome {
+            ok: true,
+            output: "ok".into()
+        })
+        .is_err()
+    );
+    assert_eq!(f.row()?.state, "cancelled");
+    assert_eq!(f.row()?.attempt, 0);
+    assert_eq!(f.hc.runs.borrow().len(), 1);
+    assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill ")));
+    Ok(())
+}
+
+#[test]
+fn review_fail_with_finished_worker_queues_verdict() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.store.finish_terminal("t1", None, f.now)?;
+    stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.brief_extra.as_deref(), Some("fix review issue"));
+    assert!(
+        !f.hc
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("send t1 "))
+    );
+    Ok(())
+}
+
+#[test]
+fn review_fail_with_undelivered_feedback_queues_verdict() -> Result<()> {
+    for fail_message_insert in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.pass_gate()?;
+        stage_message(&f.store, "t2", "CHƯA ĐẠT", "fix review issue")?;
+        if fail_message_insert {
+            f.store.conn().execute_batch(
+                "CREATE TRIGGER fail_feedback BEFORE INSERT ON messages
+                 WHEN NEW.to_t = 't1'
+                 BEGIN SELECT RAISE(ABORT, 'test feedback error'); END;",
+            )?;
+        } else {
+            f.hc.fail_send = true;
+        }
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "queued");
+        assert_eq!(row.brief_extra.as_deref(), Some("fix review issue"));
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_without_reviewer_goes_to_docs_or_ready() -> Result<()> {
+    for with_docs in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        let mut row = f.row()?;
+        row.review_tpl = None;
+        row.docs_tpl = with_docs.then(|| "docs".into());
+        assert!(f.store.cas_task_run(&row, "working")?);
+        f.pass_gate()?;
+        if with_docs {
+            assert_eq!(f.row()?.state, "docs_updating");
+            f.store.finish_terminal("t2", None, f.now)?;
+            f.tick()?;
+        }
+        assert_eq!(f.row()?.state, "ready");
+    }
+    Ok(())
+}
+
+#[test]
+fn reviewer_and_docs_can_pause_and_time_out() -> Result<()> {
+    for stage in ["reviewing", "docs_updating"] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.stage_timeout_min = 1;
+        if stage == "docs_updating" {
+            let mut row = f.row()?;
+            row.review_tpl = None;
+            row.docs_tpl = Some("docs".into());
+            assert!(f.store.cas_task_run(&row, "working")?);
+        }
+        f.pass_gate()?;
+        assert_eq!(f.row()?.state, stage);
+        report(&f.store, "t2", "CHẶN")?;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "paused");
+        assert_eq!(row.paused_from.as_deref(), Some(stage));
+        resume(&f.store, "abc", "ceo", f.now)?;
+        f.now += 61_000;
+        f.tick()?;
+        let row = f.row()?;
+        assert_eq!(row.state, "needs_attention");
+        assert_eq!(row.paused_from.as_deref(), Some(stage));
+        assert!(!f.hc.calls.borrow().iter().any(|c| c.starts_with("kill ")));
+    }
     Ok(())
 }
 

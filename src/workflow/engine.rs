@@ -175,37 +175,262 @@ fn advance(
             begin_spawn(store, cfg, hc, run, "worker", now)
         }
         "spawning" => attempt_spawn(store, cfg, hc, run, now),
-        "working" => advance_worker(store, run, now),
+        "working" | "reviewing" | "docs_updating" => advance_stage(store, cfg, hc, git, run, now),
         _ => Ok(()),
     }
 }
 
-fn advance_worker(store: &Store, run: &mut TaskRun, now: i64) -> Result<()> {
+fn advance_stage(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    let stage = run.state.clone();
+    let (role, address) = match stage.as_str() {
+        "working" => ("worker", &run.terminal),
+        "reviewing" => ("reviewer", &run.stage_terminal),
+        _ => ("docs", &run.stage_terminal),
+    };
     let mut senders = Vec::new();
-    let mut live = false;
-    if let Some(address) = &run.terminal {
+    let mut terminal = None;
+    if let Some(address) = address {
         senders.push(address.clone());
-        if let Some(terminal) = store.terminal(address)? {
-            senders.extend(terminal.name);
-            live = terminal.state == "live";
+        terminal = store.terminal(address)?;
+        if let Some(name) = terminal.as_ref().and_then(|t| t.name.as_ref()) {
+            senders.push(name.clone());
         }
     }
-    let mut to_gate = !live;
     let seen = run.msg_seen_id;
     for message in store.messages_from_since(&senders, seen)? {
         run.msg_seen_id = message.id;
-        if matches!(message.kind.as_str(), "BÁO CÁO" | "ĐẠT" | "LỖI") {
-            to_gate = true;
-            break;
+        match (stage.as_str(), message.kind.as_str()) {
+            (_, "HỎI" | "CHẶN") => {
+                return pause(store, run, &format!("{role} asked: {}", message.text), now);
+            }
+            ("working", "BÁO CÁO" | "ĐẠT" | "LỖI") => {
+                return worker_to_gate(store, run, now);
+            }
+            ("reviewing", "ĐẠT") => return review_pass(store, cfg, hc, git, run, now),
+            ("reviewing", "CHƯA ĐẠT") => {
+                return review_fail(store, cfg, hc, run, &message.text, now);
+            }
+            ("docs_updating", "BÁO CÁO" | "ĐẠT") => {
+                return finalize_ready(store, cfg, hc, git, run, now);
+            }
+            _ => {}
         }
     }
-    if to_gate {
-        run.state = "gate_checking".into();
-        run.stage_ms = now;
+    if !terminal.as_ref().is_some_and(|t| t.state == "live") {
+        return match stage.as_str() {
+            "working" => worker_to_gate(store, run, now),
+            "reviewing" if run.spawn_seq >= 99 => {
+                needs_attention(store, hc, run, &stage, "too many spawns", now)
+            }
+            "reviewing" => {
+                prepare_spawn(store, run, "reviewer")?;
+                needs_attention(
+                    store,
+                    hc,
+                    run,
+                    "spawning",
+                    "reviewer exited without verdict",
+                    now,
+                )
+            }
+            _ => finalize_ready(store, cfg, hc, git, run, now),
+        };
     }
-    if to_gate || run.msg_seen_id != seen {
+    if terminal.as_ref().and_then(|t| t.status.as_deref()) == Some("blocked") {
+        return pause(store, run, &format!("{role} is blocked"), now);
+    }
+    let elapsed_ms = u64::try_from(now.saturating_sub(run.stage_ms)).unwrap_or_default();
+    let timeout_min = cfg.workflow.stage_timeout_min;
+    if elapsed_ms > timeout_min.saturating_mul(60_000) {
+        return needs_attention(
+            store,
+            hc,
+            run,
+            &stage,
+            &format!("no report within {timeout_min} min"),
+            now,
+        );
+    }
+    if run.msg_seen_id != seen {
         run.updated_ms = now;
-        store.cas_task_run(run, "working")?;
+        store.cas_task_run(run, &stage)?;
+    }
+    Ok(())
+}
+
+fn worker_to_gate(store: &Store, run: &mut TaskRun, now: i64) -> Result<()> {
+    run.state = "gate_checking".into();
+    save_stage(store, run, "working", now)?;
+    Ok(())
+}
+
+fn pause(store: &Store, run: &mut TaskRun, reason: &str, now: i64) -> Result<()> {
+    let stage = std::mem::replace(&mut run.state, "paused".into());
+    run.paused_from = Some(stage.clone());
+    run.last_error = Some(tail_chars(reason, 2000));
+    if save_stage(store, run, &stage, now)? {
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_pause",
+            &run.task_id,
+            reason,
+            true,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn save_stage(store: &Store, run: &mut TaskRun, expected: &str, now: i64) -> Result<bool> {
+    run.stage_ms = now;
+    run.updated_ms = now;
+    store.cas_task_run(run, expected)
+}
+
+fn review_pass(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    if run.docs_tpl.is_none() {
+        return finalize_ready(store, cfg, hc, git, run, now);
+    }
+    let head = git.head(&run.worktree_path)?;
+    if run.head_sha.as_deref() != Some(head.as_str()) {
+        return regate_review(store, cfg, hc, run, now);
+    }
+    if run.spawn_seq >= 99 {
+        mark_attention(run, "reviewing", "too many spawns");
+    } else {
+        prepare_spawn(store, run, "docs")?;
+        run.state = "spawning".into();
+    }
+    if save_stage(store, run, "reviewing", now)? {
+        retire_stage(store, cfg, hc, run, now)?;
+        if run.state == "spawning" {
+            attempt_spawn(store, cfg, hc, run, now)?;
+        } else {
+            publish_attention(store, hc, run, "too many spawns", now)?;
+        }
+    }
+    Ok(())
+}
+
+fn regate_review(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    run.state = "gate_checking".into();
+    if save_stage(store, run, "reviewing", now)? {
+        retire_stage(store, cfg, hc, run, now)?;
+        store.log_action(
+            WORKFLOW_ACTOR,
+            "workflow_review",
+            &run.task_id,
+            "HEAD moved after gate",
+            true,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn review_fail(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    run: &mut TaskRun,
+    verdict: &str,
+    now: i64,
+) -> Result<()> {
+    run.review_rounds += 1;
+    let capped = run.review_rounds >= i64::from(cfg.workflow.max_review_rounds);
+    let limit_reason = "review round limit reached";
+    run.brief_extra = Some(verdict.into());
+    if capped {
+        mark_attention(run, "queued", limit_reason);
+    } else {
+        run.state = "queued".into();
+    }
+    if !save_stage(store, run, "reviewing", now)? {
+        return Ok(());
+    }
+    retire_stage(store, cfg, hc, run, now)?;
+    if capped {
+        return publish_attention(store, hc, run, limit_reason, now);
+    }
+    // Keep the verdict durable if sending fails, and retain replies arriving during the send.
+    let seen = store.max_message_id()?;
+    if !send_worker_feedback(store, hc, run, verdict, now)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
+        return Ok(());
+    }
+    run.state = "working".into();
+    run.brief_extra = None;
+    run.msg_seen_id = seen;
+    save_stage(store, run, "queued", now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn finalize_ready(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    git: &dyn Git,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    let stage = run.state.clone();
+    let dirty = !git.is_clean(&run.worktree_path)?;
+    let head = if !dirty || stage == "reviewing" {
+        Some(git.head(&run.worktree_path)?)
+    } else {
+        None
+    };
+    if stage == "reviewing" && head != run.head_sha {
+        return regate_review(store, cfg, hc, run, now);
+    }
+    let reason = format!("uncommitted changes after {stage}");
+    if dirty {
+        mark_attention(run, "gate_checking", &reason);
+    } else {
+        run.head_sha = head;
+        run.state = "ready".into();
+    }
+    if save_stage(store, run, &stage, now)? {
+        retire_stage(store, cfg, hc, run, now)?;
+        if dirty {
+            publish_attention(store, hc, run, &reason, now)?;
+        } else {
+            publish_ready(store, cfg, hc, run, now)?;
+        }
+    }
+    Ok(())
+}
+
+fn retire_stage(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i64) -> Result<()> {
+    if let Some(address) = &run.stage_terminal {
+        retire(store, cfg, hc, address, now)?;
     }
     Ok(())
 }
@@ -234,6 +459,7 @@ fn apply_gate_outcome(
         if let Some(role) = role {
             if run.spawn_seq < 99 {
                 prepare_spawn(store, run, role)?;
+                run.state = "spawning".into();
             } else {
                 attention = Some(("gate_checking", "too many spawns"));
             }
@@ -257,7 +483,13 @@ fn apply_gate_outcome(
             } else {
                 attention = Some(("queued", "gate failed twice at strong"));
             }
-        } else if send_gate_feedback(store, hc, run, &error, now)? {
+        } else if send_worker_feedback(
+            store,
+            hc,
+            run,
+            &gate_feedback(run.attempt, &run.tier, &run.gate_cmd, &error),
+            now,
+        )? {
             run.state = "working".into();
             run.msg_seen_id = store.max_message_id()?;
         } else {
@@ -274,10 +506,8 @@ fn apply_gate_outcome(
     if let Some((paused_from, reason)) = attention {
         mark_attention(run, paused_from, reason);
     }
-    run.stage_ms = now;
-    run.updated_ms = now;
     let tx = store.conn().unchecked_transaction()?;
-    if !store.cas_task_run(run, "gate_checking")? {
+    if !save_stage(store, run, "gate_checking", now)? {
         return Ok(());
     }
     store.log_action(
@@ -306,48 +536,58 @@ fn apply_gate_outcome(
     } else if run.state == "spawning" {
         attempt_spawn(store, cfg, hc, run, now)?;
     } else if run.state == "ready" {
-        if let Some(address) = &run.terminal {
-            retire(store, cfg, hc, address, now)?;
-        }
-        let head: String = run
-            .head_sha
-            .as_deref()
-            .unwrap_or_default()
-            .chars()
-            .take(12)
-            .collect();
-        let text = format!(
-            "workflow {} ready: branch {} head {head} worktree {}",
-            run.task_id, run.branch, run.worktree_path
-        );
-        store.open_inbox(None, "workflow", Some("ready"), &text, now)?;
-        store.log_action(
-            WORKFLOW_ACTOR,
-            "workflow_ready",
-            &run.task_id,
-            &text,
-            true,
-            now,
-        )?;
-        notify_manager(store, hc, run, "ĐẠT", &text, now)?;
+        publish_ready(store, cfg, hc, run, now)?;
     }
     Ok(())
 }
 
-fn send_gate_feedback(
+fn publish_ready(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i64) -> Result<()> {
+    if let Some(address) = &run.terminal {
+        retire(store, cfg, hc, address, now)?;
+    }
+    let head: String = run
+        .head_sha
+        .as_deref()
+        .context("ready workflow has no head")?
+        .chars()
+        .take(12)
+        .collect();
+    let text = format!(
+        "workflow {} ready: branch {} head {head} worktree {}",
+        run.task_id, run.branch, run.worktree_path
+    );
+    store.open_inbox(None, "workflow", Some("ready"), &text, now)?;
+    store.log_action(
+        WORKFLOW_ACTOR,
+        "workflow_ready",
+        &run.task_id,
+        &text,
+        true,
+        now,
+    )?;
+    notify_manager(store, hc, run, "ĐẠT", &text, now)
+}
+
+fn live_worker<'a>(store: &Store, run: &'a TaskRun) -> Result<Option<&'a str>> {
+    let Some(address) = run.terminal.as_deref() else {
+        return Ok(None);
+    };
+    Ok(store
+        .terminal(address)?
+        .is_some_and(|t| t.state == "live")
+        .then_some(address))
+}
+
+fn send_worker_feedback(
     store: &Store,
     hc: &dyn Hc,
     run: &TaskRun,
-    error: &str,
+    feedback: &str,
     now: i64,
 ) -> Result<bool> {
-    let Some(address) = &run.terminal else {
+    let Some(address) = live_worker(store, run)? else {
         return Ok(false);
     };
-    if !store.terminal(address)?.is_some_and(|t| t.state == "live") {
-        return Ok(false);
-    }
-    let feedback = gate_feedback(run.attempt, &run.tier, &run.gate_cmd, error);
     let message = actions::send(
         store,
         hc,
@@ -355,7 +595,7 @@ fn send_gate_feedback(
         address,
         "CHƯA ĐẠT",
         Some(&run.task_id),
-        &feedback,
+        feedback,
         now,
     )?;
     Ok(message.status == "sent")
@@ -375,9 +615,8 @@ fn begin_spawn(
     }
     let expected = run.state.clone();
     prepare_spawn(store, run, role)?;
-    run.stage_ms = now;
-    run.updated_ms = now;
-    if store.cas_task_run(run, &expected)? {
+    run.state = "spawning".into();
+    if save_stage(store, run, &expected, now)? {
         attempt_spawn(store, cfg, hc, run, now)?;
     }
     Ok(())
@@ -394,7 +633,6 @@ fn prepare_spawn(store: &Store, run: &mut TaskRun, role: &str) -> Result<()> {
     run.spawn_role = Some(role.into());
     run.spawn_name = Some(stage_name(&run.task_id, letter, run.spawn_seq));
     run.msg_seen_id = store.max_message_id()?;
-    run.state = "spawning".into();
     Ok(())
 }
 
@@ -582,9 +820,7 @@ fn needs_attention(
 ) -> Result<()> {
     let expected = run.state.clone();
     mark_attention(run, paused_from, reason);
-    run.stage_ms = now;
-    run.updated_ms = now;
-    if !store.cas_task_run(run, &expected)? {
+    if !save_stage(store, run, &expected, now)? {
         return Ok(());
     }
     publish_attention(store, hc, run, reason, now)

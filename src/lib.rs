@@ -27,6 +27,7 @@ pub mod project;
 pub mod project_render;
 pub mod report;
 pub mod rotation;
+pub mod runs;
 pub mod skills;
 pub mod store;
 pub mod sysmon;

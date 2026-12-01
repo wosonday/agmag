@@ -7,15 +7,18 @@ use agmag::board::global::{
 };
 use agmag::board::global_view::draw_global;
 use agmag::board::theme::{ThemeName, theme};
+use agmag::board::topbar::ViewTab;
 use agmag::config::Config;
 use agmag::dashboard::{Section, Snapshot, TermView, WorkflowView, snapshot};
 use agmag::report::QuotaRow;
 use agmag::store::{InboxRow, MessageRow, Store};
+use agmag::sysmon::{CpuStats, DiskStats, MemStats, SysStats};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::style::Color;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
 
 const NOW: i64 = 1_000_000;
 
@@ -62,12 +65,17 @@ fn text(buf: &Buffer) -> String {
         .join("\n")
 }
 
+fn content_rows(buf: &Buffer) -> std::ops::Range<u16> {
+    let first = u16::from(buf.area.height >= 12 && buf.area.width >= 20);
+    first..buf.area.height
+}
+
 fn has(buf: &Buffer, needle: &str) -> bool {
-    (0..buf.area.height).any(|y| row_text(buf, y).contains(needle))
+    content_rows(buf).any(|y| row_text(buf, y).contains(needle))
 }
 
 fn find(buf: &Buffer, needle: &str) -> (u16, u16) {
-    for y in 0..buf.area.height {
+    for y in content_rows(buf) {
         let line = row_text(buf, y);
         if let Some(byte) = line.find(needle) {
             let x = line[..byte].chars().count() as u16;
@@ -682,7 +690,7 @@ fn quota_panel_fits_content_not_half() {
     snap.terminals.push(terminal("t1", "worker-1"));
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((150, 40), &state, &d, false);
-    let top = row_text(&buf, 0);
+    let top = row_text(&buf, find(&buf, "Quota").1);
     let (term_x, _) = find(&buf, "Terminals");
     assert!(
         term_x < 75,
@@ -704,7 +712,7 @@ fn terminals_gets_remaining_width() {
     let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
     state.sel_terminal = Some("t1".into());
     let buf = render((150, 40), &state, &d, false);
-    let top = row_text(&buf, 0);
+    let top = row_text(&buf, find(&buf, "Quota").1);
     let quota_end = top.find("╮").map(|b| top[..b].chars().count()).unwrap();
     let term_start = top
         .match_indices("╭")
@@ -1174,7 +1182,7 @@ fn scrolled_table_row_rects_match_drawn_rows() {
     }
     let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
     state.sel_terminal = Some("t44".into());
-    let buf = render((140, 14), &state, &d, false);
+    let buf = render((140, 15), &state, &d, false);
     let map = state.hit_map();
     let (x, y) = find(&buf, "worker-44");
     let rect = map
@@ -1993,7 +2001,7 @@ fn terminals_dir_is_shortened_not_wrapped() {
         .unwrap_or_else(|| panic!("no shortened dir cell:\n{row}\n{}", text(&buf)));
     assert!(cell.starts_with("…/"), "cell: {cell:?}");
     assert_eq!(
-        (0..buf.area.height)
+        content_rows(&buf)
             .filter(|&row_y| row_text(&buf, row_y).contains('…'))
             .count(),
         1,
@@ -2017,4 +2025,165 @@ fn dir_column_ascii_mode() {
         .unwrap_or_else(|| panic!("no ascii dir cell:\n{row}\n{}", text(&buf)));
     assert!(cell.starts_with(".../"), "cell: {cell:?}");
     assert!(!text(&buf).contains('…'), "unicode ellipsis in ascii mode");
+}
+
+fn sample_system() -> SysStats {
+    SysStats {
+        cpu: Some(CpuStats {
+            usage_percent: 23.0,
+            logical_cores: 4,
+            per_core_percent: vec![23.0; 4],
+        }),
+        memory: Some(MemStats::new(100, 61, 0, 0)),
+        disks: vec![DiskStats::new("C:\\", "NTFS", 100, 22, false)],
+        agents: Vec::new(),
+    }
+}
+
+fn data_with_system() -> GlobalData {
+    let mut d = data(&Section::DEFAULT);
+    d.snap.as_mut().unwrap().system = Some(sample_system());
+    d
+}
+
+#[test]
+fn top_bar_at_110_shows_full_tabs_and_sys() {
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &data_with_system(), false);
+    assert_eq!(
+        row_text(&buf, 0),
+        "  Overview  Quota Usage Terminals Budgets Inbox System Workflows Messages    ● BUSY  cpu 23%  ram 61%  C: 78% "
+    );
+    let palette = theme(state.theme);
+    for x in 1..11 {
+        let cell = &buf[(x, 0)];
+        assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
+        assert_eq!(cell.fg, palette.accent);
+    }
+    assert_eq!(buf[(12, 0)].fg, palette.muted);
+    assert_eq!(buf[(77, 0)].fg, palette.warn);
+    assert!(buf[(77, 0)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buf[(89, 0)].fg, palette.ok);
+    assert_eq!(buf[(0, 1)].symbol(), "╭");
+}
+
+#[test]
+fn top_bar_at_80_is_compact() {
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((80, 24), &state, &data_with_system(), false);
+    assert_eq!(
+        row_text(&buf, 0),
+        "  Over  Quota Usage Terms Budg Inbox Sys Flows Msgs    ● BUSY  cpu 23%  ram 61% "
+    );
+}
+
+#[test]
+fn top_bar_ascii_brackets() {
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &data_with_system(), true);
+    let top = row_text(&buf, 0);
+    assert!(top.contains("[Overview]"), "{top}");
+    assert!(top.contains("[BUSY]"), "{top}");
+    assert!(
+        !text(&buf)
+            .chars()
+            .any(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+    );
+}
+
+#[test]
+fn no_top_bar_below_twelve_rows() {
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let d = data(&Section::DEFAULT);
+    let short = render((140, 11), &state, &d, false);
+    assert!(row_text(&short, 0).contains('╭'));
+    assert!(!row_text(&short, 0).contains("Overview"));
+    let tall = render((140, 12), &state, &d, false);
+    assert!(row_text(&tall, 0).contains("Overview"));
+}
+
+#[test]
+fn tab_slots_and_sys_are_hit_targets() {
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    render((110, 30), &state, &data_with_system(), false);
+    let map = state.hit_map();
+    for (x, tab) in [4, 14, 20, 27, 37, 45, 51, 59, 68]
+        .into_iter()
+        .zip(ViewTab::ALL)
+    {
+        assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::Tab(tab))));
+    }
+    for x in [77, 89, 108] {
+        assert_eq!(
+            hit(&map, x, 0),
+            Some(Hit::Panel(HitPanel::Tab(ViewTab::Section(Section::System))))
+        );
+    }
+    for x in [0, 11, 76, 109] {
+        assert_eq!(hit(&map, x, 0), None, "padding at {x} is not clickable");
+    }
+}
+
+#[test]
+fn single_tab_fills_the_main_area() {
+    let d = data(&Section::DEFAULT);
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    state.set_tab(ViewTab::Section(Section::Workflows), &d);
+    let buf = render((110, 30), &state, &d, false);
+    let map = state.hit_map();
+    let sections: Vec<_> = map
+        .panels
+        .iter()
+        .filter(|(_, panel)| matches!(panel, HitPanel::Section(_)))
+        .copied()
+        .collect();
+    assert_eq!(
+        sections,
+        [(
+            Rect::new(0, 1, 110, 27),
+            HitPanel::Section(Section::Workflows)
+        )]
+    );
+    assert!(map.borders.is_empty());
+    assert!(row_text(&buf, 1).contains("Workflows"));
+    assert!(!(1..28).any(|y| row_text(&buf, y).contains("Messages")));
+}
+
+#[test]
+fn terminals_tab_shows_longer_dirs() {
+    const CWD: &str = "D:/Project/agmag.wt/a-very-long-worktree-name";
+    let mut d = data(&[Section::Terminals]);
+    d.snap.as_mut().unwrap().terminals.push(TermView {
+        cwd: CWD.into(),
+        ..empty_terminal("t1", "worker-one")
+    });
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    state.set_tab(ViewTab::Section(Section::Terminals), &d);
+    let buf = render((110, 30), &state, &d, false);
+    assert!(has(&buf, CWD), "{}", text(&buf));
+    state.set_tab(ViewTab::Overview, &d);
+    let overview = render((110, 30), &state, &d, false);
+    let row = row_text(&overview, find(&overview, "worker-one").1);
+    assert!(row.contains("…/") && !row.contains(CWD), "{row}");
+}
+
+#[test]
+fn output_overlay_on_a_single_tab() {
+    let mut d = data(&Section::DEFAULT);
+    d.output = Some("single-tab output".into());
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    state.set_tab(ViewTab::Section(Section::Usage), &d);
+    let buf = render((110, 30), &state, &d, false);
+    let map = state.hit_map();
+    assert_eq!(panel_rect(&buf, "Output"), (0, 15, 110, 13));
+    assert!(row_text(&buf, 16).contains("single-tab output"));
+    assert!(
+        map.panels
+            .contains(&(Rect::new(0, 1, 110, 14), HitPanel::Section(Section::Usage)))
+    );
+    assert_eq!(
+        map.borders,
+        [(Rect::new(0, 15, 110, 1), BorderId::OutputTop)]
+    );
+    assert_eq!(hit(&map, 5, 16), Some(Hit::Panel(HitPanel::Output)));
 }

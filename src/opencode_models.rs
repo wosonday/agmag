@@ -100,6 +100,7 @@ pub fn load_with(bin: &str) -> Result<ModelCatalog> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
     let mut child = Command::new(bin)
         .args(["api", "GET", "/api/model"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;

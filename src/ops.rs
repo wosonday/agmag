@@ -220,6 +220,7 @@ pub fn daemon_loop(
         loop {
             match Command::new(&hc_bin)
                 .args(["events", "--json"])
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()

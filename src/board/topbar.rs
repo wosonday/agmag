@@ -130,9 +130,7 @@ pub enum LabelSet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabForm {
-    FullHints,
     Full,
-    CompactHints,
     Compact,
     Icons,
     Numbered,
@@ -141,8 +139,10 @@ pub enum TabForm {
 impl TabForm {
     fn gap(self) -> u16 {
         match self {
-            Self::FullHints | Self::Full | Self::CompactHints => 2,
-            Self::Compact | Self::Icons | Self::Numbered => 1,
+            // Padded slots touch: their own 1-cell padding already leaves 2 blank cells between
+            // labels (user feedback: the 2-cell gap looked too far apart).
+            Self::Full | Self::Compact | Self::Icons => 0,
+            Self::Numbered => 1,
         }
     }
 }
@@ -286,16 +286,10 @@ pub fn slot_parts(
     }
 
     const ICONS: [&str; 9] = ["⌂", "◔", "∑", "▣", "$", "✉", "⚙", "⇄", "≡"];
-    const HINTS: [&str; 9] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
-    const ASCII_HINTS: [&str; 9] = ["1:", "2:", "3:", "4:", "5:", "6:", "7:", "8:", "9:"];
+    // No key-hint digits on the bar (user feedback 2026-12-01); keys 1-9 still switch tabs.
     let index = tab.index();
-    let hint = match (form, ascii) {
-        (TabForm::FullHints | TabForm::CompactHints, true) => ASCII_HINTS[index],
-        (TabForm::FullHints | TabForm::CompactHints, false) => HINTS[index],
-        _ => "",
-    };
     let label = match form {
-        TabForm::FullHints | TabForm::Full => tab.label(LabelSet::Full),
+        TabForm::Full => tab.label(LabelSet::Full),
         TabForm::Icons if !active && !ascii => "",
         _ => tab.label(LabelSet::Compact),
     };
@@ -307,7 +301,7 @@ pub fn slot_parts(
         _ => 0,
     };
     SlotParts {
-        hint,
+        hint: "",
         icon: if ascii { "" } else { ICONS[index] },
         label,
         count: if count > 0 {
@@ -329,10 +323,9 @@ pub fn plan_top_bar(
     counts: TabCounts,
 ) -> TopBar {
     let ladder = [
-        (TabForm::FullHints, Some((SysForm::Full, sys.full))),
-        (TabForm::FullHints, Some((SysForm::NoDisk, sys.no_disk))),
+        (TabForm::Full, Some((SysForm::Full, sys.full))),
         (TabForm::Full, Some((SysForm::NoDisk, sys.no_disk))),
-        (TabForm::CompactHints, Some((SysForm::NoDisk, sys.no_disk))),
+        (TabForm::Compact, Some((SysForm::Full, sys.full))),
         (TabForm::Compact, Some((SysForm::NoDisk, sys.no_disk))),
         (TabForm::Compact, Some((SysForm::Badge, sys.badge))),
         (TabForm::Icons, Some((SysForm::Badge, sys.badge))),
@@ -484,23 +477,25 @@ mod tests {
     };
 
     #[test]
-    fn each_tab_has_a_single_cell_icon_and_key_hint() {
+    fn each_tab_has_a_single_cell_icon_and_no_key_hint() {
         let expected = [
-            ("¹", "⌂", "Overview"),
-            ("²", "◔", "Quota"),
-            ("³", "∑", "Usage"),
-            ("⁴", "▣", "Terminals"),
-            ("⁵", "$", "Budgets"),
-            ("⁶", "✉", "Inbox"),
-            ("⁷", "⚙", "System"),
-            ("⁸", "⇄", "Workflows"),
-            ("⁹", "≡", "Messages"),
+            ("⌂", "Overview"),
+            ("◔", "Quota"),
+            ("∑", "Usage"),
+            ("▣", "Terminals"),
+            ("$", "Budgets"),
+            ("✉", "Inbox"),
+            ("⚙", "System"),
+            ("⇄", "Workflows"),
+            ("≡", "Messages"),
         ];
-        for (tab, (hint, icon, label)) in ViewTab::ALL.into_iter().zip(expected) {
-            let parts = slot_parts(tab, TabForm::FullHints, false, false, COUNTS);
-            assert_eq!((parts.hint, parts.icon, parts.label), (hint, icon, label));
+        for (tab, (icon, label)) in ViewTab::ALL.into_iter().zip(expected) {
+            for form in [TabForm::Full, TabForm::Compact, TabForm::Icons] {
+                assert_eq!(slot_parts(tab, form, false, false, COUNTS).hint, "");
+            }
+            let parts = slot_parts(tab, TabForm::Full, false, false, COUNTS);
+            assert_eq!((parts.icon, parts.label), (icon, label));
             assert_eq!(parts.icon.width(), 1);
-            assert_eq!(parts.hint.width(), 1);
         }
     }
 
@@ -526,13 +521,10 @@ mod tests {
     }
 
     #[test]
-    fn ascii_forms_use_digit_hints_and_the_numbered_fallback_keeps_brackets() {
-        for (tab, hint) in ViewTab::ALL
-            .into_iter()
-            .zip(["1:", "2:", "3:", "4:", "5:", "6:", "7:", "8:", "9:"])
-        {
-            let parts = slot_parts(tab, TabForm::FullHints, false, true, COUNTS);
-            assert_eq!(parts.hint, hint);
+    fn ascii_forms_have_no_icons_or_hints_and_the_numbered_fallback_keeps_brackets() {
+        for tab in ViewTab::ALL {
+            let parts = slot_parts(tab, TabForm::Full, false, true, COUNTS);
+            assert_eq!(parts.hint, "");
             assert!(parts.icon.is_empty());
             assert!(parts.segments().concat().is_ascii());
         }
@@ -545,22 +537,26 @@ mod tests {
 
     #[test]
     fn slot_width_is_measured_in_display_cells() {
-        let parts = slot_parts(ViewTab::Overview, TabForm::FullHints, true, false, COUNTS);
-        assert_eq!(parts.segments().concat(), " ¹⌂ Overview ");
-        assert_eq!(parts.width(), 13);
+        let parts = slot_parts(ViewTab::Overview, TabForm::Full, true, false, COUNTS);
+        assert_eq!(parts.segments().concat(), " ⌂ Overview ");
+        assert_eq!(parts.width(), 12);
     }
 
     #[test]
     fn plan_chooses_the_first_fitting_rung() {
         let cases = [
-            (156, TabForm::FullHints, Some(SysForm::Full)),
-            (155, TabForm::FullHints, Some(SysForm::NoDisk)),
-            (147, TabForm::Full, Some(SysForm::NoDisk)),
-            (138, TabForm::CompactHints, Some(SysForm::NoDisk)),
-            (125, TabForm::Compact, Some(SysForm::NoDisk)),
-            (108, TabForm::Compact, Some(SysForm::Badge)),
-            (90, TabForm::Icons, Some(SysForm::Badge)),
-            (46, TabForm::Numbered, Some(SysForm::Badge)),
+            (131, TabForm::Full, Some(SysForm::Full)),
+            (130, TabForm::Full, Some(SysForm::NoDisk)),
+            (123, TabForm::Full, Some(SysForm::NoDisk)),
+            (122, TabForm::Compact, Some(SysForm::Full)),
+            (109, TabForm::Compact, Some(SysForm::Full)),
+            (108, TabForm::Compact, Some(SysForm::NoDisk)),
+            (101, TabForm::Compact, Some(SysForm::NoDisk)),
+            (100, TabForm::Compact, Some(SysForm::Badge)),
+            (83, TabForm::Compact, Some(SysForm::Badge)),
+            (82, TabForm::Icons, Some(SysForm::Badge)),
+            (39, TabForm::Icons, Some(SysForm::Badge)),
+            (38, TabForm::Numbered, Some(SysForm::Badge)),
             (31, TabForm::Numbered, None),
         ];
         for (width, form, sys) in cases {
@@ -625,19 +621,19 @@ mod tests {
             (
                 200,
                 ViewTab::Overview,
-                " ¹⌂ Overview    ²◔ Quota    ³∑ Usage    ⁴▣ Terminals 5    ⁵$ Budgets    ⁶✉ Inbox 3    ⁷⚙ System    ⁸⇄ Workflows 1    ⁹≡ Messages ",
+                " ⌂ Overview  ◔ Quota  ∑ Usage  ▣ Terminals 5  $ Budgets  ✉ Inbox 3  ⚙ System  ⇄ Workflows 1  ≡ Messages ",
                 Some((SysForm::Full, 169)),
             ),
             (
                 110,
                 ViewTab::Overview,
-                " ⌂ Over   ◔ Quota   ∑ Usage   ▣ Terms 5   $ Budg   ✉ Inbox 3   ⚙ Sys   ⇄ Flows 1   ≡ Msgs ",
-                Some((SysForm::Badge, 105)),
+                " ⌂ Over  ◔ Quota  ∑ Usage  ▣ Terms 5  $ Budg  ✉ Inbox 3  ⚙ Sys  ⇄ Flows 1  ≡ Msgs ",
+                Some((SysForm::NoDisk, 87)),
             ),
             (
                 80,
                 ViewTab::Overview,
-                " ⌂ Over   ◔   ∑   ▣ 5   $   ✉ 3   ⚙   ⇄ 1   ≡ ",
+                " ⌂ Over  ◔  ∑  ▣ 5  $  ✉ 3  ⚙  ⇄ 1  ≡ ",
                 Some((SysForm::Badge, 75)),
             ),
             (

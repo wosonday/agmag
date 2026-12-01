@@ -139,6 +139,21 @@ fn validate_templates(templates: &BTreeMap<String, TemplateCfg>) -> Result<()> {
     Ok(())
 }
 
+/// TUI message window: rows older than `messages_max_age_h` hours are hidden (`0` = never hide).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiCfg {
+    pub messages_max_age_h: u64,
+}
+
+impl Default for TuiCfg {
+    fn default() -> Self {
+        TuiCfg {
+            messages_max_age_h: 72,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -152,6 +167,8 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub workflow: WorkflowCfg,
+    #[serde(default)]
+    pub tui: TuiCfg,
     #[serde(default)]
     pub skills: SkillsCfg,
     #[serde(default)]

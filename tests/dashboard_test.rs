@@ -1,6 +1,7 @@
 use agmag::config::Config;
 use agmag::dashboard::{
-    Section, TuiCmd, parse_command, parse_view, render, render_scoped, render_view, snapshot,
+    MessagesWindow, Section, TuiCmd, messages_notice, messages_window, parse_command, parse_view,
+    render, render_scoped, render_view, snapshot, visible_messages,
 };
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
 use agmag::report::QuotaRow;
@@ -1312,4 +1313,123 @@ fn view_accepts_workflows() {
         Ok(vec![Section::Quota, Section::Workflows])
     );
     assert_eq!(Section::from_name("WORKFLOWS"), Some(Section::Workflows));
+}
+
+const MSG_NOW: i64 = 1_800_000_000_000;
+const MSG_HOUR: i64 = 3_600_000;
+
+fn add_test_message(store: &Store, ts_ms: i64, text: &str) -> anyhow::Result<()> {
+    store.add_message(&agmag::store::MessageRow {
+        ts_ms,
+        from: "ceo".into(),
+        to: "t1".into(),
+        kind: "REPORT".into(),
+        text: text.into(),
+        status: "recorded".into(),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+#[test]
+fn messages_window_counts_older_rows() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    for ts in [
+        MSG_NOW - MSG_HOUR,
+        MSG_NOW - 5 * 24 * MSG_HOUR,
+        MSG_NOW - 6 * 24 * MSG_HOUR,
+    ] {
+        add_test_message(&store, ts, "x")?;
+    }
+    let cfg = Config::builtin();
+    let w = messages_window(&store, &cfg, MSG_NOW)?;
+    assert_eq!(w.max_age_h, 72);
+    assert_eq!(w.cutoff_ms, Some(MSG_NOW - 72 * MSG_HOUR));
+    assert_eq!(w.older, 2);
+    assert_eq!(w.newest_ms, Some(MSG_NOW - MSG_HOUR));
+
+    let mut no_hide = Config::builtin();
+    no_hide.tui.messages_max_age_h = 0;
+    let w0 = messages_window(&store, &no_hide, MSG_NOW)?;
+    assert_eq!(w0.cutoff_ms, None);
+    assert_eq!(w0.older, 0);
+
+    let rows = [
+        agmag::store::MessageRow {
+            ts_ms: MSG_NOW - MSG_HOUR,
+            text: "fresh".into(),
+            ..Default::default()
+        },
+        agmag::store::MessageRow {
+            ts_ms: MSG_NOW - 5 * 24 * MSG_HOUR,
+            text: "old".into(),
+            ..Default::default()
+        },
+    ];
+    let recent = visible_messages(&rows, &w, false);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].text, "fresh");
+    assert_eq!(visible_messages(&rows, &w, true).len(), 2);
+    assert_eq!(visible_messages(&rows, &w0, false).len(), 2);
+    Ok(())
+}
+
+#[test]
+fn messages_notice_texts() {
+    let w = MessagesWindow {
+        max_age_h: 72,
+        cutoff_ms: Some(MSG_NOW - 72 * MSG_HOUR),
+        older: 2,
+        newest_ms: Some(MSG_NOW - 5 * 24 * MSG_HOUR),
+    };
+    assert_eq!(
+        messages_notice(&w, 0, false, false, MSG_NOW).as_deref(),
+        Some("no messages in 72h (last 5d ago) · 2 hidden · a: show all")
+    );
+    assert_eq!(
+        messages_notice(&w, 1, false, false, MSG_NOW).as_deref(),
+        Some("2 older than 72h hidden · a: show all")
+    );
+    assert_eq!(
+        messages_notice(&w, 2, true, false, MSG_NOW).as_deref(),
+        Some("showing all messages · a: last 72h only")
+    );
+    assert_eq!(
+        messages_notice(
+            &MessagesWindow {
+                older: 0,
+                ..w.clone()
+            },
+            2,
+            false,
+            false,
+            MSG_NOW
+        ),
+        None
+    );
+    assert_eq!(
+        messages_notice(&w, 0, false, true, MSG_NOW).as_deref(),
+        Some("no messages in 72h (last 5d ago) - 2 hidden - a: show all")
+    );
+}
+
+#[test]
+fn plain_hides_old_messages() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    add_test_message(&store, MSG_NOW - 5 * 24 * MSG_HOUR, "old-secret-a")?;
+    add_test_message(&store, MSG_NOW - 6 * 24 * MSG_HOUR, "old-secret-b")?;
+    let snap = snapshot(&store, &Config::builtin(), MSG_NOW)?;
+    let plain = strip_ansi(&render(&snap, 120));
+    assert!(
+        plain.contains("(no messages in 72h · last 5d ago · 2 hidden)"),
+        "{plain}"
+    );
+    assert!(!plain.contains("old-secret-a"), "{plain}");
+    assert!(!plain.contains("old-secret-b"), "{plain}");
+
+    add_test_message(&store, MSG_NOW - MSG_HOUR, "fresh-visible")?;
+    let snap = snapshot(&store, &Config::builtin(), MSG_NOW)?;
+    let plain = strip_ansi(&render(&snap, 120));
+    assert!(plain.contains("fresh-visible"), "{plain}");
+    Ok(())
 }

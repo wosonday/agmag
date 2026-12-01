@@ -92,6 +92,8 @@ pub struct Snapshot {
     pub workflows: Vec<WorkflowView>,
     pub inbox: Vec<InboxRow>,
     pub messages: Vec<MessageRow>,
+    /// Age window of the Messages panel; the loaded rows are filtered at render time.
+    pub messages_window: MessagesWindow,
     /// Live RAM/CPU/disk readings; `agm tui` fills this in (the database has none). `None` = not measured.
     pub system: Option<SysStats>,
 }
@@ -110,6 +112,118 @@ pub fn format_status(status: Option<&str>, kind: Option<&str>) -> String {
 /// Messages a snapshot loads (enough to fill a tall Messages panel) and how many `--plain` prints.
 pub const SNAPSHOT_MESSAGES: usize = 50;
 pub const PLAIN_MESSAGES: usize = 5;
+
+/// Age window for the Messages panel: rows before `cutoff_ms` are hidden unless the user toggles it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MessagesWindow {
+    pub max_age_h: u64,
+    pub cutoff_ms: Option<i64>,
+    /// All stored rows before the cutoff, not just the ones in the snapshot.
+    pub older: u64,
+    pub newest_ms: Option<i64>,
+}
+
+/// Counts the rows the window hides; `max_age_h = 0` disables hiding. Two cheap queries, no row loads.
+pub fn messages_window(store: &Store, cfg: &Config, now_ms: i64) -> Result<MessagesWindow> {
+    let max_age_h = cfg.tui.messages_max_age_h;
+    let cutoff_ms = (max_age_h > 0).then(|| {
+        now_ms.saturating_sub(
+            i64::try_from(max_age_h)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(3_600_000),
+        )
+    });
+    let older = match cutoff_ms {
+        Some(cutoff) => store.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE ts_ms < ?1",
+            [cutoff],
+            |r| r.get::<_, i64>(0),
+        )? as u64,
+        None => 0,
+    };
+    let newest_ms = store
+        .conn()
+        .query_row("SELECT MAX(ts_ms) FROM messages", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?;
+    Ok(MessagesWindow {
+        max_age_h,
+        cutoff_ms,
+        older,
+        newest_ms,
+    })
+}
+
+/// The loaded messages inside the window; `show_old` (or a disabled window) keeps them all.
+pub fn visible_messages<'a>(
+    msgs: &'a [MessageRow],
+    w: &MessagesWindow,
+    show_old: bool,
+) -> Vec<&'a MessageRow> {
+    match w.cutoff_ms {
+        Some(cutoff) if !show_old => msgs.iter().filter(|m| m.ts_ms >= cutoff).collect(),
+        _ => msgs.iter().collect(),
+    }
+}
+
+/// Notice ages stay compact (`5d`, not `5d00h`).
+fn notice_age_s(age_s: i64) -> String {
+    let age_s = age_s.max(0);
+    if age_s >= 86_400 {
+        format!("{}d", age_s / 86_400)
+    } else {
+        format_age_s(age_s)
+    }
+}
+
+fn last_age(w: &MessagesWindow, now_ms: i64) -> Option<String> {
+    w.newest_ms
+        .map(|ms| notice_age_s(now_ms.saturating_sub(ms) / 1000))
+}
+
+/// Full-screen Messages notice; `shown` is how many messages the panel displays. `None` when nothing is hidden.
+pub fn messages_notice(
+    w: &MessagesWindow,
+    shown: usize,
+    show_old: bool,
+    ascii: bool,
+    now_ms: i64,
+) -> Option<String> {
+    if w.max_age_h == 0 || w.older == 0 {
+        return None;
+    }
+    let sep = if ascii { " - " } else { " · " };
+    if show_old {
+        return Some(format!(
+            "showing all messages{sep}a: last {}h only",
+            w.max_age_h
+        ));
+    }
+    if shown == 0 {
+        let age = last_age(w, now_ms)?;
+        Some(format!(
+            "no messages in {}h (last {age} ago){sep}{} hidden{sep}a: show all",
+            w.max_age_h, w.older
+        ))
+    } else {
+        Some(format!(
+            "{} older than {}h hidden{sep}a: show all",
+            w.older, w.max_age_h
+        ))
+    }
+}
+
+/// `--plain` has no toggle: when the whole window is empty, explain why in parentheses.
+fn plain_messages_notice(w: &MessagesWindow, now_ms: i64) -> Option<String> {
+    if w.max_age_h == 0 || w.older == 0 {
+        return None;
+    }
+    let age = last_age(w, now_ms)?;
+    Some(format!(
+        "(no messages in {}h · last {age} ago · {} hidden)",
+        w.max_age_h, w.older
+    ))
+}
 
 /// Non-final runs plus final ones from the last 24 h: attention first, then paused, then active, then final.
 fn workflow_views(store: &Store, now_ms: i64) -> Result<Vec<WorkflowView>> {
@@ -267,6 +381,7 @@ pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
         inbox: store.inbox(true)?,
         // The full-screen app's Messages panel grows with free space; `--plain` still shows the newest 5.
         messages: store.messages(SNAPSHOT_MESSAGES)?,
+        messages_window: messages_window(store, cfg, now_ms)?,
         system: None,
     })
 }
@@ -1714,10 +1829,13 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
         }
         Section::Messages => {
             out += &section("»", "RECENT MESSAGES", width);
-            if s.messages.is_empty() {
-                out += &format!("  {}\n", paint(GRAY, "(no messages)"));
+            let visible = visible_messages(&s.messages, &s.messages_window, false);
+            if visible.is_empty() {
+                let hint = plain_messages_notice(&s.messages_window, s.now_s * 1000)
+                    .unwrap_or_else(|| "(no messages)".to_string());
+                out += &format!("  {}\n", paint(GRAY, &hint));
             }
-            for m in s.messages.iter().take(PLAIN_MESSAGES) {
+            for m in visible.into_iter().take(PLAIN_MESSAGES) {
                 let from = one_line(&m.from, max_w / 6);
                 let to = one_line(&m.to, max_w / 6);
                 let kind = one_line(&m.kind, max_w / 6);

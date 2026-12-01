@@ -1430,6 +1430,7 @@ mod tests {
             workflows: Vec::new(),
             inbox: inbox_items,
             messages: Vec::<MessageRow>::new(),
+            messages_window: Default::default(),
             system: None,
         }
     }

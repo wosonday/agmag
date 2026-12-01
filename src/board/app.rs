@@ -2112,6 +2112,7 @@ mod tests {
                 text: "hello".into(),
                 ..MessageRow::default()
             }],
+            messages_window: Default::default(),
             system: None,
         };
         GlobalData {

@@ -2,6 +2,19 @@ use agmag::config::{Billing, Config, Price, WorkflowCfg, context_pct, cost_usd};
 use agmag::model::{Source, Usage};
 
 #[test]
+fn tui_messages_max_age_defaults_to_72() {
+    assert_eq!(Config::builtin().tui.messages_max_age_h, 72);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[tui]\nmessages_max_age_h = 0\n").unwrap();
+    assert_eq!(Config::load(&path).unwrap().tui.messages_max_age_h, 0);
+
+    std::fs::write(&path, "[tui]\nbogus = 1\n").unwrap();
+    assert!(Config::load(&path).is_err());
+}
+
+#[test]
 fn default_has_subscriptions() {
     let cfg = Config::builtin();
     assert_eq!(

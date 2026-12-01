@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Thêm mới
+
+- `agm tui`: thanh tab được trang trí: mỗi tab có biểu tượng (`⌂ ◔ ∑ ▣ $ ✉ ⚙ ⇄ ≡`), số phím tắt mờ `¹`–`⁹`, đệm 1 ô hai bên và cách nhau 2 ô; số đếm trên tab Terminals (agent đang chạy), Inbox (mục đang mở, đỏ đậm khi có mục chờ người dùng trả lời) và Workflows (lượt chưa kết thúc); tab sáng lên và gạch chân khi rê chuột. Cửa sổ hẹp thì bỏ dần số phím tắt, rút gọn tên, rồi chỉ còn biểu tượng. `AGM_ASCII=1` không có biểu tượng.
+
 ## [0.8.2] - 2026-12-01
 
 ### Thêm mới

@@ -13,6 +13,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 
+use super::appcmd::{AppCmd, MouseArg, parse_app_command};
 use super::cmd::{Dispatched, NoteKind, Outcome};
 use super::global::{
     CmdKey, Focus, GEffect, GlobalData, GlobalState, LAYOUT_SETTING_KEY, LayoutOverride, Popup,
@@ -77,6 +78,7 @@ enum AppAction {
     Stay,
     /// Refresh the global data (and with it the selections) before drawing again.
     Refresh,
+    Mouse(MouseArg),
     OpenBoard(ProjectKey),
     Quit,
 }
@@ -99,6 +101,7 @@ const OVERVIEW_HELP: &str = "overview help
 click focus/select · wheel scroll · double-click open board / prefill reply
 drag a border to resize · double-click a border resets it · `layout reset` clears all
 Shift+drag selects text · AGM_MOUSE=0 disables mouse capture
+mouse: `mouse` re-arms capture and shows its state · `mouse off` / `mouse on`
 tab panels · ↑↓ select · ⏎ open · r reply · d done · s send · t theme · ? help · q quit";
 
 /// Runs the app until the user quits. `dispatch` runs one command line (shared with `--plain`).
@@ -181,6 +184,10 @@ pub fn run_app(
                         } else {
                             match handle_global_key(key, store, &mut state, &mut data, dispatch) {
                                 AppAction::Stay => Next::Redraw,
+                                AppAction::Mouse(arg) => {
+                                    state.note = Some(run_mouse_command(arg));
+                                    Next::Redraw
+                                }
                                 AppAction::Refresh => {
                                     // Commands change what the snapshot holds (done, kill, reply):
                                     // reload before the next key can act on a stale row, keeping
@@ -408,6 +415,18 @@ fn save_layout(store: &Store, state: &mut GlobalState, text: &str) {
     });
 }
 
+fn run_mouse_command(arg: MouseArg) -> (NoteKind, String) {
+    let result = match arg {
+        MouseArg::Rearm => mouse::rearm(),
+        MouseArg::On => mouse::set_mouse(true),
+        MouseArg::Off => mouse::set_mouse(false),
+    };
+    match result {
+        Ok(()) => (NoteKind::Ok, mouse::status().describe()),
+        Err(err) => (NoteKind::Err, format!("mouse: {err}")),
+    }
+}
+
 /// One key on the global screen: `GlobalState::on_key` plus what only the loop can do (dispatch,
 /// persisting the theme, closing the Output panel, quitting).
 fn handle_global_key(
@@ -426,6 +445,19 @@ fn handle_global_key(
     match state.on_key(key, data) {
         GEffect::None => AppAction::Stay,
         GEffect::Run(line) => {
+            match parse_app_command(&line) {
+                Some(Ok(AppCmd::Mouse(arg))) => {
+                    data.output = None;
+                    state.output_scroll = 0;
+                    state.note = None;
+                    return AppAction::Mouse(arg);
+                }
+                Some(Err(text)) => {
+                    state.note = Some((NoteKind::Err, text));
+                    return AppAction::Stay;
+                }
+                None => {}
+            }
             // `layout reset` belongs to the overview itself (T3): it clears the drag overrides
             // and saves the empty layout, without reaching the shared command dispatcher.
             if line.split_whitespace().eq(["layout", "reset"]) {
@@ -687,6 +719,13 @@ fn run_board_dispatch(
     board_cmd_focus: &mut bool,
     dispatch: &mut dyn FnMut(&str) -> Dispatched,
 ) -> Next {
+    if let Some(command) = parse_app_command(line) {
+        state.note = Some(match command {
+            Ok(AppCmd::Mouse(arg)) => run_mouse_command(arg),
+            Err(text) => (NoteKind::Err, text),
+        });
+        return Next::Redraw;
+    }
     let dispatched = dispatch(line);
     let quit = dispatched.outcome == Outcome::Quit;
     let refresh = effect_requests_refresh(&dispatched.outcome);
@@ -900,6 +939,94 @@ mod tests {
 
     fn dispatched(outcome: Outcome, view: Vec<Section>) -> Dispatched {
         Dispatched { outcome, view }
+    }
+
+    #[test]
+    fn mouse_line_returns_a_mouse_action_and_never_dispatches() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        state.note = Some((NoteKind::Ok, "previous note".into()));
+        state.output_scroll = 9;
+        let mut data = GlobalData {
+            output: Some("previous output".into()),
+            ..GlobalData::default()
+        };
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        for c in "mouse off".chars() {
+            handle_global_key(
+                key_ev(KeyCode::Char(c)),
+                &store,
+                &mut state,
+                &mut data,
+                &mut dispatch,
+            );
+        }
+        let action = handle_global_key(
+            key_ev(KeyCode::Enter),
+            &store,
+            &mut state,
+            &mut data,
+            &mut dispatch,
+        );
+
+        assert!(matches!(action, AppAction::Mouse(MouseArg::Off)));
+        assert!(data.output.is_none());
+        assert_eq!(state.output_scroll, 0);
+        assert!(state.note.is_none());
+    }
+
+    #[test]
+    fn mouse_usage_error_is_a_note() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        for c in "mouse x".chars() {
+            handle_global_key(
+                key_ev(KeyCode::Char(c)),
+                &store,
+                &mut state,
+                &mut data,
+                &mut dispatch,
+            );
+        }
+        let action = handle_global_key(
+            key_ev(KeyCode::Enter),
+            &store,
+            &mut state,
+            &mut data,
+            &mut dispatch,
+        );
+
+        assert!(matches!(action, AppAction::Stay));
+        assert_eq!(
+            state.note,
+            Some((NoteKind::Err, "usage: mouse [on|off]".into()))
+        );
+    }
+
+    #[test]
+    fn board_bar_mouse_never_dispatches() {
+        let theme = theme::ThemeName::CatppuccinMocha;
+        let mut board = Box::new(BoardScreen::new(Some(pk("project")), theme));
+        let mut state = GlobalState::new(theme);
+        let mut data = GlobalData::default();
+        let mut board_cmd_focus = true;
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        let next = run_board_dispatch(
+            "mouse",
+            &mut board,
+            &mut state,
+            &mut data,
+            &mut board_cmd_focus,
+            &mut dispatch,
+        );
+
+        assert!(matches!(next, Next::Redraw));
+        assert!(state.note.is_some());
     }
 
     #[test]
@@ -1814,6 +1941,27 @@ mod tests {
             help.lines().all(|line| line.chars().count() <= 100),
             "the help must stay readable (and the footer line is not touched):\n{help}"
         );
+    }
+
+    #[test]
+    fn overview_help_mentions_the_mouse_command() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        state.focus = Focus::Panel(Section::Terminals);
+        let mut data = GlobalData::default();
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        handle_global_key(
+            key_ev(KeyCode::Char('?')),
+            &store,
+            &mut state,
+            &mut data,
+            &mut dispatch,
+        );
+
+        let help = data.output.as_deref().expect("overview help");
+        assert!(help.contains("`mouse`"), "{help}");
+        assert!(help.lines().all(|line| line.chars().count() <= 100));
     }
 
     #[test]

@@ -1682,7 +1682,7 @@ fn draw_popup(
                     ctx,
                 ),
                 muted_line(
-                    "Shift+drag selects text · set AGM_MOUSE=0 to disable mouse capture",
+                    "Shift+drag selects text · AGM_MOUSE=0 or `mouse off` disables capture",
                     ctx,
                 ),
                 Line::from(""),
@@ -1691,7 +1691,7 @@ fn draw_popup(
                     ctx,
                 ),
             ],
-            // Wide enough that the two mouse lines (74 and 66 cells) never wrap.
+            // Wide enough for both mouse help lines to fit without wrapping.
             80,
             15,
         ),

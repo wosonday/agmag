@@ -2060,18 +2060,18 @@ fn top_bar_styles_active_padding_inactive_parts_and_hovered_label() {
     let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
     let palette = theme(state.theme);
     let buf = render((160, 30), &state, &d, false);
-    let active = top_bar_x(&buf, " ¹⌂ Overview ");
-    for x in active..active + 13 {
+    let active = top_bar_x(&buf, " ⌂ Overview ");
+    for x in active..active + 12 {
         let cell = &buf[(x, 0)];
         assert_eq!(cell.fg, palette.accent);
         assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
     }
 
-    let hint = top_bar_x(&buf, "²◔ Quota");
-    let label = hint + 3;
+    let icon = top_bar_x(&buf, "◔ Quota");
+    let label = icon + 2;
     let ev = MouseEvent {
         kind: MouseEventKind::Moved,
-        column: hint - 1,
+        column: icon - 1,
         row: 0,
         modifiers: KeyModifiers::NONE,
     };
@@ -2082,10 +2082,8 @@ fn top_bar_styles_active_padding_inactive_parts_and_hovered_label() {
         assert_eq!(hovered[(x, 0)].fg, palette.selected);
     }
     assert_eq!(buf[(label, 0)].fg, palette.muted);
-    assert_eq!(hovered[(hint, 0)].fg, palette.muted);
-    assert!(hovered[(hint, 0)].modifier.contains(Modifier::DIM));
-    assert_eq!(hovered[(hint + 1, 0)].fg, palette.accent);
-    for x in [hint - 1, hint, hint + 1, hint + 2, label + 5] {
+    assert_eq!(hovered[(icon, 0)].fg, palette.accent);
+    for x in [icon - 1, icon, icon + 1, label + 5] {
         assert!(!hovered[(x, 0)].modifier.contains(Modifier::UNDERLINED));
     }
 }
@@ -2248,7 +2246,7 @@ fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_unfinished_runs() {
 
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let top = row_text(&render((200, 30), &state, &data, false), 0);
-    for badge in ["⁴▣ Terminals 1", "⁶✉ Inbox 1", "⁸⇄ Workflows 4"] {
+    for badge in ["▣ Terminals 1", "✉ Inbox 1", "⇄ Workflows 4"] {
         assert!(top.contains(badge), "{top}");
     }
 }
@@ -2258,8 +2256,9 @@ fn top_bar_at_110_shows_compact_labels_and_badge() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((110, 30), &state, &data_with_system(), false);
     let top = row_text(&buf, 0);
-    assert!(top.starts_with(" ⌂ Over   ◔ Quota   ∑ Usage"), "{top}");
-    assert!(top.ends_with("● BUSY "), "{top}");
+    // Tabs sit next to each other (2 blank cells between labels), which leaves room for cpu/ram.
+    assert!(top.starts_with(" ⌂ Over  ◔ Quota  ∑ Usage"), "{top}");
+    assert!(top.ends_with("● BUSY  cpu 23%  ram 61% "), "{top}");
     let palette = theme(state.theme);
     for x in 0..8 {
         let cell = &buf[(x, 0)];
@@ -2267,8 +2266,8 @@ fn top_bar_at_110_shows_compact_labels_and_badge() {
         assert_eq!(cell.fg, palette.accent);
     }
     assert_eq!(buf[(12, 0)].fg, palette.muted);
-    assert_eq!(buf[(103, 0)].fg, palette.warn);
-    assert!(buf[(103, 0)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buf[(85, 0)].fg, palette.warn);
+    assert!(buf[(85, 0)].modifier.contains(Modifier::BOLD));
     assert_eq!(buf[(0, 1)].symbol(), "╭");
 }
 
@@ -2277,19 +2276,16 @@ fn top_bar_at_80_keeps_icons_and_the_active_label() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((80, 24), &state, &data_with_system(), false);
     let top = row_text(&buf, 0);
-    assert!(
-        top.starts_with(" ⌂ Over   ◔   ∑   ▣   $   ✉   ⚙   ⇄   ≡ "),
-        "{top}"
-    );
+    assert!(top.starts_with(" ⌂ Over  ◔  ∑  ▣  $  ✉  ⚙  ⇄  ≡ "), "{top}");
     assert!(top.ends_with("● BUSY "), "{top}");
 }
 
 #[test]
-fn top_bar_ascii_uses_digit_hints_and_no_icons() {
+fn top_bar_ascii_has_no_hints_or_icons() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((200, 30), &state, &data_with_system(), true);
     let top = row_text(&buf, 0);
-    assert!(top.starts_with(" 1: Overview    2: Quota"), "{top}");
+    assert!(top.starts_with(" Overview  Quota  Usage"), "{top}");
     assert!(top.contains("[BUSY]"), "{top}");
     assert!(top.is_ascii(), "{top}");
     assert!(
@@ -2318,14 +2314,14 @@ fn tab_slots_and_sys_are_hit_targets() {
     let map = state.hit_map();
     for ((start, end), tab) in [
         (0, 7),
-        (9, 17),
-        (19, 27),
-        (29, 37),
-        (39, 46),
-        (48, 56),
-        (58, 64),
-        (66, 74),
-        (76, 83),
+        (8, 16),
+        (17, 25),
+        (26, 34),
+        (35, 42),
+        (43, 51),
+        (52, 58),
+        (59, 67),
+        (68, 75),
     ]
     .into_iter()
     .zip(ViewTab::ALL)
@@ -2334,10 +2330,11 @@ fn tab_slots_and_sys_are_hit_targets() {
             assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::Tab(tab))));
         }
     }
-    for x in [103, 108] {
+    for x in [85, 108] {
         assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::SysSummary)));
     }
-    for x in [8, 18, 28, 38, 47, 57, 65, 75, 84, 102, 109] {
+    // Tabs touch each other now; only the space between the last tab and the summary is empty.
+    for x in [76, 84, 109] {
         assert_eq!(hit(&map, x, 0), None, "gap at {x} is not clickable");
     }
 

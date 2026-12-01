@@ -307,6 +307,8 @@ pub enum HitPanel {
     Section(Section),
     Output,
     Tab(ViewTab),
+    /// Opens System when clicked, but is not a hoverable tab slot.
+    SysSummary,
     /// The command line below the sections.
     CmdLine,
 }
@@ -415,6 +417,8 @@ pub struct GlobalData {
 pub struct GlobalState {
     pub focus: Focus,
     pub tab: ViewTab,
+    /// Tab slot under the mouse, shared by Overview and single-section views.
+    pub hover_tab: Option<ViewTab>,
     pub cmd: CmdLine,
     pub popup: Option<Popup>,
     /// Address of the selected terminal row.
@@ -459,6 +463,7 @@ impl GlobalState {
         Self {
             focus: Focus::CmdLine,
             tab: ViewTab::Overview,
+            hover_tab: None,
             cmd: CmdLine::default(),
             popup: None,
             sel_terminal: None,
@@ -575,16 +580,38 @@ impl GlobalState {
     /// One mouse event on the overview: (did the visible state change, effect for the app loop).
     ///
     /// The hit map is the one the last frame drew, so the app tests without a terminal. Only the
-    /// left button and the wheel act; everything else is ignored, and so is every event while a
-    /// confirmation popup is open or the Output overlay covers the sections.
+    /// left button and the wheel act. Motion updates tab hover, and popups and the Output
+    /// overlay block navigation and hover.
     pub fn on_mouse(&mut self, ev: MouseEvent, data: &GlobalData, now_ms: i64) -> (bool, GEffect) {
         if self.popup.is_some() {
             // A popup is keyboard-only: forget earlier clicks so closing it cannot pair with one,
             // and drop any half-finished drag so it cannot resume underneath the popup.
             self.last_click = None;
             self.drag = None;
+            self.hover_tab = None;
             return (false, GEffect::None);
         }
+
+        if ev.kind == MouseEventKind::Moved
+            || (matches!(ev.kind, MouseEventKind::Drag(_)) && self.drag.is_none())
+        {
+            if data.output.is_none() {
+                let pos = (ev.column, ev.row).into();
+                let hover =
+                    self.hit_map
+                        .borrow()
+                        .panels
+                        .iter()
+                        .find_map(|(rect, panel)| match panel {
+                            HitPanel::Tab(tab) if rect.contains(pos) => Some(*tab),
+                            _ => None,
+                        });
+                let changed = std::mem::replace(&mut self.hover_tab, hover) != hover;
+                return (changed, GEffect::None);
+            }
+            self.hover_tab = None;
+        }
+
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left)
             | MouseEventKind::Drag(MouseButton::Left)
@@ -602,6 +629,7 @@ impl GlobalState {
             // A click or drag armed under it must not come back when the panel closes.
             self.last_click = None;
             self.drag = None;
+            self.hover_tab = None;
             return match (ev.kind, target) {
                 (MouseEventKind::ScrollUp, Some(Hit::Panel(HitPanel::Output))) => {
                     let before = self.output_scroll;
@@ -643,7 +671,9 @@ impl GlobalState {
             Hit::Row(RowTarget::Message(_)) => Section::Messages,
             // The board's row targets never appear on the overview map.
             Hit::Row(RowTarget::Agent(_) | RowTarget::Project(_)) => return false,
-            Hit::Panel(HitPanel::Output | HitPanel::CmdLine | HitPanel::Tab(_))
+            Hit::Panel(
+                HitPanel::Output | HitPanel::CmdLine | HitPanel::Tab(_) | HitPanel::SysSummary,
+            )
             | Hit::Border(_) => {
                 return false;
             }
@@ -704,6 +734,10 @@ impl GlobalState {
         }
         match target {
             Hit::Panel(HitPanel::Tab(tab)) => (self.set_tab(tab, data), GEffect::None),
+            Hit::Panel(HitPanel::SysSummary) => (
+                self.set_tab(ViewTab::Section(Section::System), data),
+                GEffect::None,
+            ),
             Hit::Panel(HitPanel::Section(sec)) => {
                 self.drag = None;
                 (self.set_focus(Focus::Panel(sec)), GEffect::None)

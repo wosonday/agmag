@@ -1654,6 +1654,49 @@ mod tests {
     }
 
     #[test]
+    fn global_mouse_motion_redraws_only_when_the_hovered_tab_changes() {
+        use event::MouseEventKind::{Drag, Moved};
+
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let data = GlobalData::default();
+        let mut screen = Screen::Global;
+        state.push_panel(Rect::new(2, 0, 8, 1), HitPanel::Tab(ViewTab::Overview));
+        state.push_panel(
+            Rect::new(12, 0, 8, 1),
+            HitPanel::Tab(ViewTab::Section(Section::Inbox)),
+        );
+
+        for (kind, column, row, redraw) in [
+            (Moved, 10, 0, false),
+            (Moved, 12, 0, true),
+            (Moved, 19, 0, false),
+            (Moved, 10, 0, true),
+            (Moved, 11, 0, false),
+            (Drag(event::MouseButton::Left), 12, 0, true),
+            (Moved, 2, 0, true),
+            (Moved, 2, 1, true),
+            (Moved, 3, 1, false),
+        ] {
+            let next = handle_mouse(
+                mouse_ev(kind, column, row),
+                &mut screen,
+                &store,
+                &FakeHc,
+                &mut state,
+                &data,
+                &mut false,
+                0,
+            );
+            assert!(
+                matches!((next, redraw), (Next::Redraw, true) | (Next::Skip, false)),
+                "{kind:?} at ({column}, {row}), expected redraw: {redraw}"
+            );
+        }
+        assert_eq!(state.tab, ViewTab::Overview);
+    }
+
+    #[test]
     fn mouse_events_that_change_nothing_skip_the_redraw() {
         use event::{MouseButton, MouseEventKind};
 

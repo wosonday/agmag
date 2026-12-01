@@ -156,25 +156,76 @@ fn split_top(area: Rect) -> (Option<Rect>, Rect) {
 fn draw_top_bar(frame: &mut Frame, bar: Rect, state: &GlobalState, data: &GlobalData, ctx: Ctx) {
     let snapshot = data.snap.as_ref();
     let sys = snapshot.and_then(|snap| snap.system.as_ref());
+    let counts = TabCounts::from_snapshot(snapshot);
     let plan = plan_top_bar(
         bar.width,
         state.tab,
         ctx.ascii,
         sys_widths(sys, ctx.ascii),
-        TabCounts::from_snapshot(snapshot),
+        counts,
     );
+    let hover = state
+        .hover_tab
+        .filter(|_| state.popup.is_none() && data.output.is_none());
     for slot in plan.slots {
         let active = slot.tab == state.tab;
-        let style = if active {
+        let base = if active {
             Style::new()
                 .fg(ctx.theme.accent)
                 .add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::new().fg(ctx.theme.muted)
         };
+        let (hint_style, icon_style) = if active {
+            (Style::default(), Style::default())
+        } else {
+            (
+                Style::new().add_modifier(Modifier::DIM),
+                Style::new().fg(ctx.theme.accent),
+            )
+        };
+        let label_style = if !active && hover == Some(slot.tab) {
+            Style::new()
+                .fg(ctx.theme.selected)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default()
+        };
+        let [
+            left,
+            hint,
+            icon,
+            before_label,
+            label,
+            before_count,
+            count,
+            right,
+        ] = slot.parts.segments();
+        let mut count_style = match slot.tab {
+            ViewTab::Section(Section::Workflows) => Style::new().fg(ctx.theme.warn),
+            ViewTab::Section(Section::Inbox) if counts.inbox_urgent => Style::new()
+                .fg(ctx.theme.error)
+                .add_modifier(Modifier::BOLD),
+            _ => Style::default(),
+        };
+        // Keep the active background when a count uses its own foreground color.
+        if active && count_style.fg.is_some() {
+            count_style = count_style
+                .bg(ctx.theme.accent)
+                .remove_modifier(Modifier::REVERSED);
+        }
+        let line = Line::from(vec![
+            Span::raw(left),
+            Span::styled(hint, hint_style),
+            Span::styled(icon, icon_style),
+            Span::raw(before_label),
+            Span::styled(label, label_style),
+            Span::raw(before_count),
+            Span::styled(count, count_style),
+            Span::raw(right),
+        ]);
         let rect = Rect::new(bar.x + slot.x, bar.y, slot.width, 1);
-        let label = slot.parts.segments().concat();
-        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        frame.render_widget(Paragraph::new(line).style(base), rect);
         state.push_panel(rect, HitPanel::Tab(slot.tab));
     }
     if let Some((form, x)) = plan.sys {
@@ -194,7 +245,7 @@ fn draw_top_bar(frame: &mut Frame, bar: Rect, state: &GlobalState, data: &Global
             Span::styled(span.text, style)
         }));
         frame.render_widget(Paragraph::new(line), rect);
-        state.push_panel(rect, HitPanel::Tab(ViewTab::Section(Section::System)));
+        state.push_panel(rect, HitPanel::SysSummary);
     }
 }
 

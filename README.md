@@ -146,9 +146,11 @@ cmd: reply <#> <text> · done <#|a-b|kind:K|term:T> · send <terminal> <TYPE> <m
      TYPE: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL
 ```
 
-The full-screen board also supports mouse: click to focus/select, wheel to scroll, and double-click to open a project or pre-fill an inbox reply (nothing is sent until you press Enter). Hold Shift while dragging to select text; set `AGM_MOUSE=0` to disable mouse capture.
+The full-screen board also supports mouse: click to focus/select, wheel to scroll, and double-click to open a project or pre-fill an inbox reply (nothing is sent until you press Enter). Hold Shift while dragging to select text, or type `mouse off`; `mouse` re-arms capture if clicks stop working; set `AGM_MOUSE=0` to start without capture.
 
 The overview takes the same mouse: click a panel or row to focus/select, wheel to scroll, double-click a terminal to open its board or an inbox row to pre-fill `reply`, and drag a panel border to resize (double-click a border or type `layout reset` to return to the content-fitted layout).
+
+A top bar adds tabs: `Overview` (the screen above, unchanged) plus one full-screen tab per section — `Quota`, `Usage`, `Terminals`, `Budgets`, `Inbox`, `System`, `Workflows`, `Messages`. Click a tab, press `[`/`]` (previous/next while a panel is focused or the command line is empty), press `1`–`9` on a panel, type `tab <name>` (a unique prefix or digit also works), or press `Esc` to return to `Overview`. The right side of the bar is a one-line machine summary (`● OK  cpu 23%  ram 61%  C: 78%`, with the same 60/85% thresholds as `--plain`) that shrinks as the window narrows; click it to open the `System` tab. The Terminals panel also has a `dir` column with each agent's working directory (home shown as `~`, long paths shortened from the left); the `Terminals` tab shows the longer path.
 
 TUI commands (type, then Enter):
 
@@ -161,6 +163,8 @@ TUI commands (type, then Enter):
 | `interrupt t5` · `kill t5` | Interrupt / kill (both require an extra `y` confirmation) |
 | `policy off` | Disable all automatic actions |
 | `view` · `view terminals inbox workflows` · `view default` | Show the current view / pick up to 3 sections (`quota`, `usage`, `terminals`, `budgets`, `workflows`, `inbox`, `system`); remembered across restarts. RECENT MESSAGES is always shown and does not count |
+| `tab` · `tab inbox` · `tab 4` | Show the list of view tabs / switch tab (full-screen app only) |
+| `mouse` · `mouse off` · `mouse on` | Re-arm mouse capture and show its state / turn it off or on (full-screen app only) |
 | `cd` · `cd agmag` · `cd ..` | List projects / enter a project / return to the global view |
 | `show 1` | Print inbox item 1 in full |
 | `quit` | Quit |

@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use anyhow::{Result, anyhow, bail, ensure};
+use rusqlite::{Transaction, TransactionBehavior};
 
 use crate::actions::{canonical_kind, format_message, kind_to_english};
 use crate::dashboard::format_age_s;
@@ -11,6 +12,7 @@ use crate::workflow::meta::tail_chars;
 
 pub const RUN_ENV: &str = "AGM_RUN_ID";
 pub const RUN_ACTOR: &str = "agm-run";
+pub const RUN_INBOX_KINDS: [&str; 2] = ["QUESTION", "BLOCKED"];
 pub const TOOLS: [&str; 4] = ["opencode", "codex", "copilot", "other"];
 pub const REASONS: [&str; 7] = [
     "gates",
@@ -64,6 +66,67 @@ pub struct StartReq {
 
 fn load_run(store: &Store, id: i64) -> Result<HeadlessRun> {
     store.run(id)?.ok_or_else(|| anyhow!("unknown run:{id}"))
+}
+
+pub(crate) fn send_from_run(
+    store: &Store,
+    id: i64,
+    to: &str,
+    kind: &str,
+    task: Option<&str>,
+    text: &str,
+    now: i64,
+) -> Result<MessageRow> {
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+    let run = load_run(store, id)?;
+    ensure!(
+        run.status == "running",
+        "run:{id} is already {}",
+        run.status
+    );
+    let to = if to == "parent" { &run.parent } else { to };
+    let task = task.or(run.task.as_deref());
+    let inbox = to == "user" && RUN_INBOX_KINDS.contains(&kind);
+    let mut message = MessageRow {
+        ts_ms: now,
+        from: run_party(id),
+        to: to.into(),
+        kind: kind.into(),
+        task: task.map(String::from),
+        text: text.into(),
+        status: if inbox { "inbox" } else { "recorded" }.into(),
+        ..Default::default()
+    };
+    message.id = store.add_run_message(&message, id)?;
+    if inbox {
+        let body = format_message(&message.from, kind, task, text, true);
+        store.open_inbox(Some(&message.from), "message", Some(kind), &body, now)?;
+    }
+    tx.commit()?;
+    Ok(message)
+}
+
+pub(crate) fn record_to_run(
+    store: &Store,
+    from: &str,
+    id: i64,
+    kind: &str,
+    task: Option<&str>,
+    text: &str,
+    now: i64,
+) -> Result<MessageRow> {
+    let mut message = MessageRow {
+        ts_ms: now,
+        from: from.into(),
+        to: run_party(id),
+        kind: kind.into(),
+        task: task.map(String::from),
+        text: text.into(),
+        status: "recorded".into(),
+        ..Default::default()
+    };
+    message.id = store.add_run_message(&message, id)?;
+    Ok(message)
 }
 
 pub fn start(store: &Store, mut req: StartReq, parent: &str, now: i64) -> Result<HeadlessRun> {
@@ -237,7 +300,7 @@ fn short_commit(commit: &str) -> &str {
         .map_or(commit, |(index, _)| &commit[..index])
 }
 
-fn retake_hint(id: i64) -> String {
+pub(crate) fn retake_hint(id: i64) -> String {
     format!("scripts/agm-run.sh retake {id}")
 }
 

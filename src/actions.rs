@@ -2,11 +2,12 @@
 //! Quy tắc của người dùng (2026-11-18): Codex và Claude chỉ bị kill/ngắt khi **người dùng** ra lệnh;
 //! agent (vd Codex quản lý) chỉ được kill/ngắt thợ không phải Codex/Claude (thực tế là OpenCode).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::config::{Config, HARD_PROHIBITED_ACTIONS};
 use crate::hc::{Hc, RunSpec, terminal_row_from};
 use crate::launch::LaunchSpec;
+use crate::runs;
 use crate::store::{ApprovalGrant, MessageRow, Store, TerminalRow};
 
 pub const KINDS: [&str; 7] = [
@@ -613,6 +614,7 @@ pub fn format_message(
 
 #[allow(clippy::too_many_arguments)]
 /// Gửi một tin theo mẫu §3.2. Đích `user` → hộp thư. Tin luôn được ghi lại, kể cả khi gửi thất bại.
+/// Tin từ hoặc đến headless run được ghi qua `runs`.
 pub fn send(
     store: &Store,
     hc: &dyn Hc,
@@ -629,6 +631,17 @@ pub fn send(
             KINDS.join(", ")
         );
     };
+    if from.starts_with("run:") {
+        let id =
+            runs::parse_run_party(from).ok_or_else(|| anyhow!("invalid run sender '{from}'"))?;
+        return runs::send_from_run(store, id, to, kind, task, text, now);
+    }
+    if to == "parent" {
+        bail!("'parent' only works inside a headless run");
+    }
+    if let Some(id) = runs::parse_run_party(to) {
+        return runs::record_to_run(store, from, id, kind, task, text, now);
+    }
     let to_user = to == "user";
     let body = format_message(from, kind, task, text, to_user);
     let mut m = MessageRow {
@@ -686,6 +699,15 @@ pub fn reply(store: &Store, hc: &dyn Hc, inbox_id: i64, text: &str, now: i64) ->
     let Some(term) = item.terminal.as_deref() else {
         bail!("mục #{inbox_id} không gắn với terminal nào để trả lời")
     };
+    if term.starts_with("run:") {
+        let Some(id) = runs::parse_run_party(term) else {
+            bail!("headless run '{term}' cannot read replies");
+        };
+        bail!(
+            "{term} is a headless run and cannot read replies; re-dispatch it with your answer: {} --note \"…\"",
+            runs::retake_hint(id)
+        );
+    }
     if term == "agent" {
         bail!(
             "mục #{inbox_id} do một agent không rõ terminal gửi qua MCP — không có terminal để trả lời; dùng `agm done {inbox_id}` để đóng"

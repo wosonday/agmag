@@ -1,9 +1,13 @@
+mod common;
+
+use agmag::actions;
 use agmag::runs::{
     FinishReq, StartReq, asked, batch_cancelled, cancel_batch, finish, ls_text, parse_run_env,
     parse_run_party, run_party, show_text, start, tail,
 };
 use agmag::store::{MessageRow, RunFilter, Store};
 use anyhow::Result;
+use common::FakeHc;
 
 fn request() -> StartReq {
     StartReq {
@@ -405,6 +409,171 @@ fn show_text_contains_prompt_and_hint() -> Result<()> {
 
 fn two_hours() -> i64 {
     2 * 60 * 60 * 1000
+}
+
+#[test]
+fn run_report_to_parent_is_recorded_only() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let run = start(&store, request(), "t1q", 100)?;
+    let party = run_party(run.id);
+
+    let message = actions::send(&store, &hc, &party, "parent", "report", None, "done", 200)?;
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(message.from, party);
+    assert_eq!(message.to, "t1q");
+    assert_eq!(message.kind, "REPORT");
+    assert_eq!(message.status, "recorded");
+    assert_eq!(message.task.as_deref(), Some("3"));
+    assert_eq!(message.text, "done");
+    assert_eq!(store.messages_for_run(run.id)?.get(1), Some(&message));
+    assert_eq!(store.run(run.id)?.unwrap().status, "running");
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn run_question_to_user_opens_inbox() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let run = start(&store, request(), "t1q", 100)?;
+    let party = run_party(run.id);
+
+    for (index, (kind, status, inbox_count)) in [
+        ("REPORT", "recorded", 0),
+        ("ERROR", "recorded", 0),
+        ("PASS", "recorded", 0),
+        ("FAIL", "recorded", 0),
+        ("ASSIGN", "recorded", 0),
+        ("QUESTION", "inbox", 1),
+        ("BLOCKED", "inbox", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let message = actions::send(&store, &hc, &party, "user", kind, None, "Decide?", 200)?;
+        assert_eq!(message.status, status, "{kind}");
+        assert_eq!(
+            store.messages_for_run(run.id)?.get(index + 1),
+            Some(&message)
+        );
+        let inbox = store.inbox(true)?;
+        assert_eq!(inbox.len(), inbox_count, "{kind}");
+        if status == "inbox" {
+            let item = inbox
+                .iter()
+                .find(|item| item.kind.as_deref() == Some(kind))
+                .unwrap();
+            assert_eq!(item.terminal.as_deref(), Some(party.as_str()));
+            assert_eq!(item.source, "message");
+            assert_eq!(item.text, format!("[{kind}] [ID 3] Decide?"));
+        }
+    }
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn run_send_to_other_terminal_is_not_typed() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let run = start(&store, request(), "t1q", 100)?;
+    let party = run_party(run.id);
+
+    let message = actions::send(
+        &store,
+        &hc,
+        &party,
+        "t9",
+        "QUESTION",
+        Some("override"),
+        "Decide?",
+        200,
+    )?;
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(message.status, "recorded");
+    assert_eq!(message.to, "t9");
+    assert_eq!(message.task.as_deref(), Some("override"));
+    assert_eq!(store.messages_for_run(run.id)?.get(1), Some(&message));
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn finished_or_unknown_run_cannot_send() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let run = start(&store, request(), "t1q", 100)?;
+    finish(&store, run.id, &failure("exit"), 200)?;
+    let existing = store.messages(10)?;
+    let finished_party = run_party(run.id);
+
+    for (party, expected) in [
+        (finished_party.as_str(), "failed"),
+        ("run:999", "unknown run:999"),
+    ] {
+        let error = actions::send(&store, &hc, party, "user", "QUESTION", None, "Decide?", 300)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(store.messages(10)?, existing);
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn malformed_run_sender_fails() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+
+    let error = actions::send(&store, &hc, "run:x", "t9", "REPORT", None, "done", 100).unwrap_err();
+    assert!(error.to_string().contains("run:x"), "{error}");
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.messages(10)?.is_empty());
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn message_to_run_is_recorded() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let run = start(&store, request(), "t1q", 100)?;
+    let party = run_party(run.id);
+
+    let message = actions::send(&store, &hc, "t1q", &party, "ASSIGN", None, "next", 200)?;
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(message.from, "t1q");
+    assert_eq!(message.to, party);
+    assert_eq!(message.kind, "ASSIGN");
+    assert_eq!(message.status, "recorded");
+    assert_eq!(store.messages_for_run(run.id)?.get(1), Some(&message));
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn run_send_rolls_back_when_inbox_cannot_open() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let run = start(&store, request(), "user", 100)?;
+    let party = run_party(run.id);
+    let existing = store.messages(10)?;
+    store.conn().execute_batch(
+        "CREATE TRIGGER reject_question BEFORE INSERT ON inbox
+         BEGIN SELECT RAISE(ABORT, 'inbox unavailable'); END;",
+    )?;
+
+    let error = actions::send(
+        &store, &hc, &party, "parent", "QUESTION", None, "Decide?", 200,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("inbox unavailable"), "{error}");
+    assert_eq!(store.messages(10)?, existing);
+    assert!(store.inbox(true)?.is_empty());
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
 }
 
 #[test]

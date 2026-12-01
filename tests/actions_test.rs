@@ -322,6 +322,33 @@ fn send_to_user_goes_to_inbox() -> Result<()> {
 }
 
 #[test]
+fn parent_outside_run_fails() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+
+    let error = actions::send(&store, &hc, "t1", "parent", "REPORT", None, "done", 1).unwrap_err();
+    assert!(error.to_string().contains("headless run"), "{error}");
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.messages(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reply_to_run_item_is_refused_with_hint() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let id = store
+        .open_inbox(Some("run:3"), "message", Some("QUESTION"), "Decide?", 1)?
+        .unwrap();
+
+    let error = actions::reply(&store, &hc, id, "yes", 2).unwrap_err();
+    assert!(error.to_string().contains("retake 3"), "{error}");
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(store.inbox_item(id)?.unwrap().resolved_ms, None);
+    Ok(())
+}
+
+#[test]
 fn send_records_message_and_calls_hc_if_idle() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = FakeHc::default();

@@ -16,7 +16,7 @@ It also lets you intervene in a controlled way: assign work with worker-count an
 
 > Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.6.1** — see [CHANGELOG.md](CHANGELOG.md).
 >
-> Tables and command output are in **English**. Message types stored by `agm send` are still the Vietnamese codes listed below; `agm tui` also accepts their English names.
+> Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
 ---
 
@@ -169,13 +169,15 @@ TUI commands (type, then Enter):
 | `show 1` | Print inbox item 1 in full |
 | `quit` | Quit |
 
-Each command also accepts its first letter as a shortcut (`r`, `d`, `s`, `c`, `i`, `k`, `p`, `q`). Message types for `send`: `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL` (any letter case). The legacy Vietnamese types (`GIAO`, `BÁO CÁO`, `LỖI`, `HỎI`, `CHẶN`, `ĐẠT`, `CHƯA ĐẠT`) still work in the TUI; messages are stored and forwarded with the Vietnamese code, and `agm send --type` is unchanged.
+Each command also accepts its first letter as a shortcut (`r`, `d`, `s`, `c`, `i`, `k`, `p`, `q`). Message kinds for `send`: `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL` (any letter case). Messages are stored and forwarded with the English kind; the Vietnamese codes of agm < 0.9 (`GIAO`, `BÁO CÁO`, `LỖI`, `HỎI`, `CHẶN`, `ĐẠT`, `CHƯA ĐẠT`) are still accepted and stored as their English kind.
 
 TERMINALS columns: `●` is colored by state (green working, cyan idle/done, red blocked, yellow handed off, gray exited) followed by the terminal name, shortened to 12 characters (address when unnamed; commands accept either). `agent` is the CLI, `model`/`effort` come from the linked session log (Codex `effort`, Claude Code `effort`, OpenCode variant, agy model suffix such as `-high`), and `where` is herdr's location as `hc ls` shows it (`MATHY-AI / 1`, `agmag / agm-ceo`), falling back to the working folder name. `last msg` is the latest message involving the terminal, in English: `→ REPORT` means it sent a report, `← ASSIGN` means it received an assignment. Colors match RECENT MESSAGES (cyan ASSIGN, green REPORT/PASS, yellow QUESTION, red ERROR/FAIL, bold red BLOCKED).
 
 The dashboard prints every row (nothing is cut to the pane height); scroll up with the mouse to see the top. Each repaint clears the screen and the scrollback first, so older frames never pile up, and it only repaints when something changed or after you type a command, so scrolling up to read is not interrupted on every refresh. It shows at most 3 chosen sections (default `quota terminals inbox`) plus RECENT MESSAGES, always pinned just above the command bar. The pane width is detected automatically; `COLUMNS` overrides it (clamped to 60–200). Long names, paths and messages are shortened to that width. Unicode text is measured in terminal cells without splitting graphemes; embedded terminal control sequences are stripped. Truncation affects display only, not stored messages or action targets.
 
-`view workflows` adds a WORKFLOWS section with active workflow runs: task, tier, attempt, state, terminal and age, with the first line of `needs_attention`/`paused` errors under each row. It is bounded at 60 and 110 columns and shows a hint when there are no runs.
+`view workflows` adds a WORKFLOWS section with active workflow runs (task, tier, attempt, state, terminal and age, with the first line of `needs_attention`/`paused` errors under each row) and the headless runs of the last 24 hours (`run:<id>`, tool, model, state, age). It is bounded at 60 and 110 columns and shows a hint when there are no runs. The command `run [<id>]` lists the runs or prints one run's prompt and messages.
+
+Messages older than `[tui].messages_max_age_h` (default 72 h, `0` = never hide) are hidden behind a one-line notice such as `2 older than 72h hidden · a: show all`; press `a` on the Messages panel (or type `msgs all|recent`) to see them. `agm tui --plain` hides them too.
 
 ### Per-project view (`cd`)
 
@@ -209,7 +211,7 @@ The TUI shows a **red** warning when a handed-off session and its successor are 
 | Look in / type directly | `hc attach t5`, `hc read t5` |
 | Run commands or background tests (not agents) | `hc run --bg …`, `hc exec …` |
 | **Assign work to a worker** (spawn an agent per task) | `agm spawn worker-mid --task login-7 -- "…"` |
-| **Message an agent** | `agm send w-login-7-1 --type GIAO --task login-7 "…"` |
+| **Message an agent** | `agm send w-login-7-1 --type ASSIGN --task login-7 "…"` |
 | **Answer an agent asking a question / permission** | `agm reply 1 "yes"` (or `r` in the TUI) |
 | **Stop an agent** | `agm kill t5` (guarded; `hc kill` is not) |
 | See tokens, quota, who is waiting for you | `agm quota / ls / cost / inbox / tui` |
@@ -227,13 +229,13 @@ Add this to your project's `AGENTS.md` (read by Codex, OpenCode) and `CLAUDE.md`
 
 ```markdown
 ## Communication via agmag
-- Message another agent: `agm send <terminal-name> --type GIAO|BÁO CÁO|LỖI|HỎI|CHẶN|ĐẠT|CHƯA ĐẠT --task <ID> "<short text>"`
-- Need a user decision: `agm send user --type HỎI --task <ID> "<question>"` (goes to the user's inbox)
+- Message another agent: `agm send <terminal-name> --type ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL --task <ID> "<short text>"`
+- Need a user decision: `agm send user --type QUESTION --task <ID> "<question>"` (goes to the user's inbox)
 - Check the inbox (Codex manager): `agm inbox --json`
 - Never use `agm kill` on Codex/Claude sessions — only the user may do that.
 ```
 
-Message types: `GIAO` assign · `BÁO CÁO` report · `LỖI` error · `HỎI` question · `CHẶN` blocked · `ĐẠT` pass · `CHƯA ĐẠT` fail.
+Message kinds: `ASSIGN` assign · `REPORT` report · `ERROR` error · `QUESTION` question · `BLOCKED` blocked · `PASS` pass · `FAIL` fail. The Vietnamese codes of agm < 0.9 are still accepted.
 
 agm knows who is sending via the `HC_TERMINAL_ID` variable that herdr-core sets in each terminal. Every command prints JSON when output is not a terminal (or with `--json`) so agents can parse it. See [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (Vietnamese) for a detailed agent guide.
 
@@ -253,7 +255,7 @@ claude mcp add -s user agm -- agm mcp
 
 | Tool | Purpose |
 |---|---|
-| `agm_send` | Send a recorded message (`kind`: `ASSIGN\|REPORT\|ERROR\|QUESTION\|BLOCKED\|PASS\|FAIL`; Vietnamese codes also accepted) |
+| `agm_send` | Send a recorded message (`kind`: `ASSIGN\|REPORT\|ERROR\|QUESTION\|BLOCKED\|PASS\|FAIL`; the Vietnamese codes of agm < 0.9 are also accepted). Inside a run, `to: "parent"` reaches the coordinating terminal |
 | `agm_inbox` | Read the inbox |
 | `agm_ps` | List herdr-core terminals |
 | `agm_quota` | Subscription quota as stored in the DB, kept fresh by `agm daemon` (no log scan, no refresh) |
@@ -289,6 +291,8 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 | `agm sys` | Live machine load: CPU % with a grid of **every logical core** (`#0 ██████▏░ 76%`, busiest core and idle count on the CPU line), RAM (and swap), every disk (used/free, read/write per second) and each agent's **process tree** (`claude-code`, `codex`, `opencode`, `agy`; desktop apps as `claude-app`, `codex-app`, `agy-app`): process count, RAM, % of machine CPU, plus a **Σ SUM** row. Colored report in three sections (MACHINE · DISKS · AGENTS) opening with a load verdict: green `● OK` (room for more workers), yellow `● BUSY` (CPU or RAM ≥ 60%), red `● HIGH LOAD` (≥ 85%, hold off spawning) and `⚠ <disk> nearly full` at 90%. Each agent keeps its TERMINALS color and gets a RAM-share bar. Takes about 1–1.5 s (CPU % needs two readings, plus a scan of the process table); nothing is stored. `--json` for agents, `NO_COLOR=1` for plain text. `--check` prints `ok` / `ok (warn: …)` / `busy: …`: exit code **0** (warnings included) or **7** when busy; `--samples N` overrides the CPU sample count for one check (CPU is advisory) |
 | `agm tui [--refresh 2]` | Dashboard. The header always shows `cpu · ram · fullest disk` (green < 60%, yellow < 85%, red); `view system` adds the full SYSTEM section, with one colored column per core (`┊ cores ▆▃▆▅▅▅`) |
 | `agm ps [--all]` | herdr-core terminals known to agm |
+| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Headless run records: `start` prints the id and sends the ASSIGN to the parent, `finish` records the authoritative outcome, `agm run show <id>` prints the prompt, messages and the retake hint, `prompt` re-prints the prompt with a note, `cancel --batch` stops a batch before the next worker. `scripts/agm-run.sh one\|tasks\|retake` drives the workers and reports through agm |
+| `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Delete old messages and resolved inbox items (user only, `y` confirmation; keeps open inbox items and messages of running runs / active workflow tasks) |
 | `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Inbox; answer an agent's question; dismiss inbox item(s) |
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
@@ -386,6 +390,9 @@ price = { input = 3.0, cache_read = 0.3, cache_write = 3.75, output = 15.0 }   #
 
 [aliases]
 "opus" = "claude-opus-5-5"
+
+[tui]
+messages_max_age_h = 72         # hide messages older than this in the TUI; 0 = never hide
 
 [policy]
 max_workers = 3                 # max concurrent workers

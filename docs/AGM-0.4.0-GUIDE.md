@@ -292,7 +292,7 @@ Khi bị từ chối, tệp **không đổi một byte**. Lần thử vẫn đư
 
 | Tool | Tham số (bắt buộc **in đậm**) | Trả về (`structuredContent`) | Ghi chú |
 |---|---|---|---|
-| `agm_send` | **`to`**, **`kind`**, **`text`**, `task` | Bản ghi tin (`from`, `to`, `kind`, `status`, …) | `kind` nhận `ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL`, và cả mã Việt (`GIAO`, `BÁO CÁO`, …). Tin được lưu bằng mã Việt như CLI. `to: "user"` thì tin vào hộp thư. Gửi tới terminal mà thất bại thì trả `isError: true` kèm chi tiết. |
+| `agm_send` | **`to`**, **`kind`**, **`text`**, `task` | Bản ghi tin (`from`, `to`, `kind`, `status`, …) | `kind` nhận `ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL`; tin được lưu bằng mã tiếng Anh, mã tiếng Việt của agm < 0.9 vẫn được nhận. Trong một lượt chạy, `to: "parent"` trỏ về terminal điều phối. `to: "user"` thì tin vào hộp thư (chỉ `QUESTION`/`BLOCKED` từ lượt chạy mới vào hộp thư, tin khác chỉ được ghi lại). Gửi tới terminal mà thất bại thì trả `isError: true` kèm chi tiết. |
 | `agm_inbox` | `all` (bool) | `{"items": [...]}` | Mặc định chỉ lấy mục đang mở. |
 | `agm_ps` | `all` (bool) | `{"terminals": [...]}` | Mặc định chỉ lấy terminal đang sống. |
 | `agm_quota` | `task` | `{"quota": [...], "task": {"id", "tokens"} \| null}` | Đọc DB do `agm daemon` giữ mới; không quét log, không refresh. `providers.toml` hỏng thì báo lỗi. |

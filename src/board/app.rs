@@ -117,6 +117,7 @@ pub fn run_app(
         .and_then(|s| theme::ThemeName::parse(&s))
         .unwrap_or_default();
     let mut state = GlobalState::new(theme_name);
+    state.home = dirs::home_dir().map(|p| p.to_string_lossy().into_owned());
     state.layout = saved_layout(store)?;
     let mut data = GlobalData {
         view: initial_view,

@@ -421,6 +421,8 @@ pub struct GlobalState {
     pub scroll: HashMap<Section, u16>,
     pub output_scroll: u16,
     pub theme: ThemeName,
+    /// User home for `~` in the dir column; set once at start, `None` in tests.
+    pub home: Option<String>,
     pub note: Option<(NoteKind, String)>,
     /// Panel proportions chosen by dragging; empty means content-fitted defaults.
     pub layout: LayoutOverride,
@@ -460,6 +462,7 @@ impl GlobalState {
             scroll: HashMap::new(),
             output_scroll: 0,
             theme,
+            home: None,
             note: None,
             layout: LayoutOverride::default(),
             prev_terminal_idx: None,

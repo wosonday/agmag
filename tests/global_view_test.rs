@@ -1884,3 +1884,137 @@ fn layout_override_survives_window_shrinks_end_to_end() {
         assert_eq!(state.layout.height(3), Some(0.3));
     }
 }
+
+fn terminals_header_tokens(buf: &Buffer) -> Vec<String> {
+    (0..buf.area.height)
+        .map(|y| row_text(buf, y))
+        .find(|row| row.contains(" name ") && row.contains(" model "))
+        .expect("terminals header row")
+        .split(|c: char| c.is_whitespace() || c == '│')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn terminals_dir_column_uses_leftover_width() {
+    let mut d = data(&[Section::Terminals]);
+    d.snap
+        .as_mut()
+        .unwrap()
+        .terminals
+        .push(terminal("t1", "worker-one"));
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((140, 40), &state, &d, false);
+
+    let tokens = terminals_header_tokens(&buf);
+    let order = [
+        "name", "app", "model", "dir", "st", "ctx", "tok", "last", "task",
+    ];
+    let positions: Vec<usize> = order
+        .iter()
+        .map(|hdr| {
+            tokens
+                .iter()
+                .position(|t| t == hdr)
+                .unwrap_or_else(|| panic!("missing {hdr:?} in {tokens:?}:\n{}", text(&buf)))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "wrong header order: {tokens:?}"
+    );
+    let (_, y) = find(&buf, "worker-one");
+    assert!(
+        row_text(&buf, y).contains("D:/p/agmag"),
+        "dir not on the terminal row:\n{}",
+        text(&buf)
+    );
+}
+
+#[test]
+fn terminals_dir_hidden_when_every_cwd_is_empty() {
+    let mut d = data(&[Section::Terminals]);
+    d.snap.as_mut().unwrap().terminals.push(TermView {
+        cwd: String::new(),
+        ..terminal("t1", "worker-one")
+    });
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((140, 40), &state, &d, false);
+    let tokens = terminals_header_tokens(&buf);
+    assert!(!tokens.iter().any(|t| t == "dir"), "dir header: {tokens:?}");
+}
+
+#[test]
+fn terminals_dir_never_steals_existing_columns() {
+    let mut d = data(&Section::DEFAULT);
+    let snap = d.snap.as_mut().unwrap();
+    snap.quota.push(quota("claude", 300, 80.0));
+    snap.terminals.push(terminal("t1", "worker-1"));
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((150, 40), &state, &d, false);
+
+    let tokens = terminals_header_tokens(&buf);
+    for hdr in ["name", "app", "model", "st", "ctx", "tok", "task"] {
+        assert!(
+            tokens.iter().any(|t| t == hdr),
+            "dir stole {hdr:?}: {tokens:?}"
+        );
+    }
+    let (_, y) = find(&buf, "worker-1");
+    if tokens.iter().any(|t| t == "dir") {
+        assert!(
+            row_text(&buf, y).contains("D:/p"),
+            "dir cell not on the terminal row:\n{}",
+            text(&buf)
+        );
+    }
+}
+
+fn long_cwd_terminal() -> TermView {
+    TermView {
+        cwd: "D:/Project/agmag.wt/a-very-long-worktree-name/sub".into(),
+        ..terminal("t1", "worker-one")
+    }
+}
+
+#[test]
+fn terminals_dir_is_shortened_not_wrapped() {
+    let mut d = data(&[Section::Terminals]);
+    d.snap.as_mut().unwrap().terminals.push(long_cwd_terminal());
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, false);
+
+    let (_, y) = find(&buf, "worker-one");
+    let row = row_text(&buf, y);
+    let cell = row
+        .split_whitespace()
+        .find(|part| part.starts_with("…/"))
+        .unwrap_or_else(|| panic!("no shortened dir cell:\n{row}\n{}", text(&buf)));
+    assert!(cell.starts_with("…/"), "cell: {cell:?}");
+    assert_eq!(
+        (0..buf.area.height)
+            .filter(|&row_y| row_text(&buf, row_y).contains('…'))
+            .count(),
+        1,
+        "dir wrapped onto more than one line:\n{}",
+        text(&buf)
+    );
+}
+
+#[test]
+fn dir_column_ascii_mode() {
+    let mut d = data(&[Section::Terminals]);
+    d.snap.as_mut().unwrap().terminals.push(long_cwd_terminal());
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, true);
+
+    let (_, y) = find(&buf, "worker-one");
+    let row = row_text(&buf, y);
+    let cell = row
+        .split_whitespace()
+        .find(|part| part.starts_with(".../"))
+        .unwrap_or_else(|| panic!("no ascii dir cell:\n{row}\n{}", text(&buf)));
+    assert!(cell.starts_with(".../"), "cell: {cell:?}");
+    assert!(!text(&buf).contains('…'), "unicode ellipsis in ascii mode");
+}

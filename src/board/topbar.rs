@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 use super::global::is_plain_shell;
 use crate::actions::kind_to_english;
 use crate::dashboard::{Section, Snapshot};
-use crate::workflow::ACTIVE_STATES;
+use crate::workflow::FINAL_STATES;
 
 /// One tab of the full-screen app's top bar: today's Overview plus one per section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,7 +167,7 @@ impl TabCounts {
             workflows: u16::try_from(
                 snap.workflows
                     .iter()
-                    .filter(|run| ACTIVE_STATES.contains(&run.state.as_str()))
+                    .filter(|run| !FINAL_STATES.contains(&run.state.as_str()))
                     .count(),
             )
             .unwrap_or(u16::MAX),

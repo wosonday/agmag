@@ -2174,7 +2174,7 @@ fn top_bar_count_colors_follow_inbox_urgency_and_active_workflows() {
 }
 
 #[test]
-fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_active_runs() {
+fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_unfinished_runs() {
     let mut data = data_with_system();
     let snap = data.snap.as_mut().unwrap();
     snap.terminals = vec![
@@ -2220,7 +2220,8 @@ fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_active_runs() {
         terminals: 1,
         inbox: 1,
         inbox_urgent: false,
-        workflows: 2,
+        // paused and needs_attention runs are unfinished and need the user most.
+        workflows: 4,
     };
     assert_eq!(TabCounts::from_snapshot(Some(snap)), counts);
     for (source, kind) in [
@@ -2247,7 +2248,7 @@ fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_active_runs() {
 
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let top = row_text(&render((200, 30), &state, &data, false), 0);
-    for badge in ["⁴▣ Terminals 1", "⁶✉ Inbox 1", "⁸⇄ Workflows 2"] {
+    for badge in ["⁴▣ Terminals 1", "⁶✉ Inbox 1", "⁸⇄ Workflows 4"] {
         assert!(top.contains(badge), "{top}");
     }
 }

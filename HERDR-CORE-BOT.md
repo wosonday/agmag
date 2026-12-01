@@ -1,6 +1,6 @@
 # Điều phối nền với herdr-core và `agm` (`agmag`), quy tắc tin nhắn và Understand-Anything (`.ua/`)
 
-Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [BOT-CEO.md](BOT-CEO.md). Phạm vi: (1) dùng **`agm` (`agmag` v0.7.0)** đứng trên `hc` (`herdr-core`) để chạy nền, giao việc, đo token/quota, xoay vòng, ghi `BRANCHES.md` có khóa (`agm branch`), MCP server cho quản lý/duyệt kèm `resources` `skill://` và lọc theo vai (`agm mcp`; chi tiết [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)), engine workflow `agm workflow`, và kiểm sức khoẻ trước spawn (`agm sys --check`); (2) tin nhắn ngắn & hộp thư; (3) thiết lập **Understand-Anything (`.ua/`)**, kiểm soát quyền ghi Shared Memory và **Ponytail** trên từng template.
+Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [BOT-CEO.md](BOT-CEO.md). Phạm vi: (1) dùng **`agm` (`agmag` v0.9.0)** đứng trên `hc` (`herdr-core`) để chạy nền, giao việc, đo token/quota, xoay vòng, ghi `BRANCHES.md` có khóa (`agm branch`), MCP server cho quản lý/duyệt kèm `resources` `skill://` và lọc theo vai (`agm mcp`; chi tiết [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)), engine workflow `agm workflow`, và kiểm sức khoẻ trước spawn (`agm sys --check`); (2) tin nhắn ngắn & hộp thư; (3) thiết lập **Understand-Anything (`.ua/`)**, kiểm soát quyền ghi Shared Memory và **Ponytail** trên từng template.
 
 ---
 
@@ -11,7 +11,7 @@ Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (
 | Thành phần | Đảm nhận | Lệnh chính |
 |---|---|---|
 | **`hc` (`herdr-core`)** | Chạy nền terminal, đọc màn hình, gõ phím, phát `hc events --json`, đặt `HC_TERMINAL_ID` | `hc run`, `hc read`, `hc attach`, `hc ls`, `hc server start\|status` |
-| **`agm` (`agmag` v0.7.0)** | Theo dõi `hc events`, đo token & hạn mức (Claude, Codex, `agy`, **OpenCode Go** `5h`/`7d`/`mo`), hộp thư, `agm send`, `max_workers`, ngân sách (kể cả chặn provider), xoay vòng phiên, khóa ghi `BRANCHES.md`, engine workflow bền vững, MCP stdio 10 tool + `resources` `skill://` + lọc theo vai, kiểm sức khoẻ trước spawn & bảo vệ không tự kill Claude/Codex | `agm daemon`, `agm tui`, `agm spawn [--ignore-health]`, `agm send`, `agm inbox`, `agm reply`, `agm quota --refresh`, `agm manage`, `agm rotate`, `agm cleanup`, `agm budget`, `agm policy`, `agm approval`, `agm hook`, `agm branch get\|set`, `agm workflow submit\|ls\|show\|resume\|cancel`, `agm skills ls\|resolve`, `agm sys --check`, `agm log --grep`, `agm mcp [--role]` |
+| **`agm` (`agmag` v0.9.0)** | Theo dõi `hc events`, đo token & hạn mức (Claude, Codex, `agy`, **OpenCode Go** `5h`/`7d`/`mo`), hộp thư, `agm send`, `max_workers`, ngân sách (kể cả chặn provider), xoay vòng phiên, khóa ghi `BRANCHES.md`, engine workflow bền vững, MCP stdio 10 tool + `resources` `skill://` + lọc theo vai, kiểm sức khoẻ trước spawn & bảo vệ không tự kill Claude/Codex | `agm daemon`, `agm tui`, `agm spawn [--ignore-health]`, `agm send`, `agm inbox`, `agm reply`, `agm quota --refresh`, `agm manage`, `agm rotate`, `agm cleanup`, `agm budget`, `agm policy`, `agm approval`, `agm hook`, `agm branch get\|set`, `agm workflow submit\|ls\|show\|resume\|cancel`, `agm skills ls\|resolve`, `agm sys --check`, `agm log --grep`, `agm mcp [--role]`, `agm run start`, `agm run finish`, `agm run ls`, `agm run show`, `agm run prompt`, `agm run cancel --batch`, `agm run check --batch`, `agm messages prune --older-than` |
 | **Wrapper worktree (tùy chọn)** | Tạo `git worktree`, đọc `tier:` / `skills:` dạng CSV trong `.agents/tasks/<ID>.md`, gọi `agm spawn`; chọn skill theo giai đoạn, không chặn cứng ở 2 | `dispatch.sh`, `cleanup-wt.sh` |
 
 **Lưu ý đo lường:** `agm cost --by model` tách tự động OpenCode theo `provider/id` (`opencode-go/deepseek-v4-pro`, `openai/gpt-6.1-sol`, `nvidia-kimi/moonshotai/kimi-k3.1-pro`). Cột **USD** là giá trị quy đổi theo giá API niêm yết (`assets/prices.toml`); chi phí API thực trả nằm ở `billed (API)` của `agm cost --summary`. Cài `agm` bằng `cargo install --path .` (dữ liệu mặc định tại `~/.agmag/`, đổi qua `AGM_HOME`).
@@ -95,8 +95,8 @@ Các mẫu dưới đây dùng [Skill Routing](docs/SKILL-ROUTING.md): một wor
 **Ngữ cảnh CEO/Codex High:** theo [Context Rotation](docs/CONTEXT-ROTATION.md), phiên đã managed tự gọi `agm rotate <terminal-của-mình>` ở 50%, dự trữ đến 55% chỉ để bàn giao; task dài thường chọn 40% (35–45%) hoặc thấp hơn khi có dự báo cụ thể. Daemon cũng tự xoay vòng mọi phiên Claude Code/Codex đã managed ở `interactive_ctx_rotate` (mặc định 50%), nên mốc 40% là việc phiên tự chủ động; không đổi `ctx_rotate` chung (dành cho thợ OpenCode) để đạt ngưỡng theo vai. Trước khi giao lại phải giữ task đang chạy và quyền đã duyệt trong handoff.
 
 > **Quy tắc `agm` nhúng vào `AGENTS.md` / `CLAUDE.md`:**
-> - Gửi tin ngắn (1–3 dòng, không truyền lịch sử hội thoại): `agm send <terminal> --type GIAO|BÁO CÁO|LỖI|HỎI|CHẶN|ĐẠT|CHƯA ĐẠT --task <ID> "<tóm tắt; xem tệp>"` (nhận cả mã tiếng Anh `ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL`)
-> - Cần người dùng quyết định: `agm send user --type HỎI --task <ID> "<câu hỏi>"`
+> - Gửi tin ngắn (1–3 dòng, không truyền lịch sử hội thoại): `agm send <terminal> --type ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL --task <ID> "<tóm tắt; xem tệp>"` (tin lưu bằng mã tiếng Anh; mã tiếng Việt của agm < 0.9 vẫn được nhận)
+> - Cần người dùng quyết định: `agm send user --type QUESTION --task <ID> "<câu hỏi>"`
 > - Không dùng `agm kill` với Claude/Codex. Không sửa `.agents/memory/published/` hay `.ua/` trừ Claude CEO.
 > - Ghi `BRANCHES.md` chỉ qua `agm branch set` / `agm_branch_update`. Profile quản lý/review mount `agm mcp` đầy đủ; thợ có thể mount `agm mcp --role worker` (chỉ `agm_send`, `agm_quota`, `agm_branch_get` + `resources/*`, không spawn/ghi `BRANCHES.md`).
 
@@ -132,7 +132,7 @@ Chạy kiểm trên worktree của `<ID>`:
 1. Phạm vi & quyền ghi: `git diff --name-only <base>...HEAD` nằm hoàn toàn trong `files_allowed`, khớp `.agents/log/<ID>.md`, KHÔNG chạm cấu hình lint, `.agents/memory/published/`, `.ua/` hay `BRANCHES.md`.
 2. Chặn lách rule: từ chối `CHƯA ĐẠT` ngay nếu diff thêm mới `eslint-disable`, `@ts-ignore`, `@ts-nocheck`.
 3. Lint & Test: chạy đúng lệnh kiểm trong Brief đạt 100%.
-Ghi kết quả vào `.agents/log/<ID>.md`, commit và báo qua `agm send <MANAGER> --type BÁO CÁO --task <ID> "..."`.
+Ghi kết quả vào `.agents/log/<ID>.md`, commit và báo qua `agm send <MANAGER> --type REPORT --task <ID> "..."`.
 ```
 
 **3) `reviewer.md` (Reviewer độc lập — Ponytail `full` khi dùng Codex Reviewer):**
@@ -150,7 +150,7 @@ Workflow chính là `code-review` đã kiểm khả dụng theo `skill_refs`, th
 1. Đọc `.agents/tasks/<ID>.md`, `.agents/log/<ID>.md`, `git diff <base>...HEAD`, và truy vấn `.ua/` (hiểu tác động diff) + `.agents/memory/published/` (kiểm bất biến).
 2. Kiểm tập trung: correctness, security, testing, performance, complexity (Ponytail full; không chất vấn phạm vi CEO đã duyệt).
 3. Ghi kết quả ngắn gọn vào `.agents/reviews/<ID>-<n>.md` (ĐẠT | CHƯA ĐẠT; mỗi Blocker ghi `file:line`, hậu quả, cách sửa tối thiểu). Nếu có phát hiện dài hạn hoặc xung đột bộ nhớ, ghi đề xuất vào `.agents/memory/inbox/<ID>-<agent>.md`.
-4. Áp dụng verification, ghi base/head đầu vào (dòng `Đối tượng: HEAD <sha>` — guard `ready` đòi tệp review nhắc đúng SHA này) và phần chưa kiểm, commit tệp review trên nhánh rồi báo `agm send <MANAGER> --type ĐẠT|CHƯA ĐẠT --task <ID> "xem .agents/reviews/<ID>-<n>.md"`.
+4. Áp dụng verification, ghi base/head đầu vào (dòng `Đối tượng: HEAD <sha>` — guard `ready` đòi tệp review nhắc đúng SHA này) và phần chưa kiểm, commit tệp review trên nhánh rồi báo `agm send <MANAGER> --type PASS|FAIL --task <ID> "xem .agents/reviews/<ID>-<n>.md"`.
 ```
 
 **4) `sparring-opus.md` (Đồng Kiến trúc sư & Reviewer cấp cao — `agy` Opus High):**
@@ -179,7 +179,7 @@ Bạn là agent Docs & Báo cáo. Không sửa code nghiệp vụ.
 Chọn `documentation` theo skill_refs đã kiểm; chỉ thêm skill artifact khi có yêu cầu định dạng cụ thể, và giữ verification khi kết thúc.
 1. Đọc `.agents/tasks/<ID>.md`, `.agents/log/<ID>.md`, `.agents/reviews/<ID>-*.md` và `git diff --stat <base>...HEAD`.
 2. Cập nhật docs bị ảnh hưởng (nếu có) và viết báo cáo ngắn gọn (≤ 300 từ) vào `.agents/reports/<ID>.md`.
-3. Ghi 1 mục vào `.agents/log/<ID>.md`, commit (`<ID>: docs: ...`), và báo `agm send <MANAGER> --type BÁO CÁO --task <ID> "SHA mới: <sha>"`.
+3. Ghi 1 mục vào `.agents/log/<ID>.md`, commit (`<ID>: docs: ...`), và báo `agm send <MANAGER> --type REPORT --task <ID> "SHA mới: <sha>"`.
 ```
 
 **6) `argon-advisor.md` (Cố vấn kỹ thuật & Tối ưu Harness — `agy` Gemini Argon):**
@@ -240,7 +240,7 @@ fi
 # agm spawn: 0 = thành công; 3 = terminal đã mở nhưng chưa nhận brief; khác = không có gì chạy.
 rc=0
 agm spawn "$TPL" --task "$ID" --role "$ROLE" --cwd "$PROJECT_DIR/$WT" -- \
-  "Việc: $ID. Skill: ${skills:-không}. Khi xong/chặn: agm send $MANAGER --type BÁO CÁO --task $ID \"xong, xem .agents/log/$ID.md\"" || rc=$?
+  "Việc: $ID. Skill: ${skills:-không}. Khi xong/chặn: agm send $MANAGER --type REPORT --task $ID \"xong, xem .agents/log/$ID.md\"" || rc=$?
 if [ "$rc" -eq 3 ]; then
   # Thợ đang chạy trong worktree: KHÔNG dọn, không spawn lại; gửi brief từ agm inbox (brief_failed).
   echo "spawn $ID: terminal đã mở nhưng chưa nhận brief — xem agm inbox (brief_failed)" >&2
@@ -261,7 +261,9 @@ fi
 - **Hai tầng lưu trữ:**
   - **Bền trong Git:** `.ua/` (Knowledge Graph), `.agents/memory/published/` (tri thức dài hạn CEO duyệt), `.agents/tasks|log|reviews|reports/` (hồ sơ đầu việc chuẩn hóa).
   - **Sổ máy & Tạm:** `~/.agmag/agm.db` (tin nhắn, inbox, quota, token), `.agents/handoff/` (trong `git info/exclude`), `.agents/.runtime/` (gitignored).
-- **Quy tắc `agm send`:** đúng 7 loại (`GIAO`, `BÁO CÁO`, `LỖI`, `HỎI`, `CHẶN`, `ĐẠT`, `CHƯA ĐẠT`, hoặc mã tiếng Anh `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`), 1–3 dòng trỏ tới tệp bền, **không dán lịch sử chat**.
+- **Quy tắc `agm send`:** đúng 7 loại (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`; mã tiếng Việt của agm < 0.9 vẫn được nhận), 1–3 dòng trỏ tới tệp bền, **không dán lịch sử chat**.
+- **Lượt chạy headless (`agm run`):** `scripts/agm-run.sh one|tasks|retake` chạy thợ `opencode run` / `codex exec` / `copilot -p`; mỗi lượt mang `AGM_RUN_ID` (`run:<id>`). Trong lượt, thợ báo `agm send parent --type REPORT` và hỏi người dùng bằng `agm send user --type QUESTION`. Kết quả do runner ghi (`agm-run`) là có thẩm quyền; xem bằng `agm run ls|show|prompt`, dừng loạt bằng `agm run cancel --batch`. Hộp thư chỉ nhận `QUESTION`/`BLOCKED` (kèm mục `STOP`) từ lượt chạy; mọi tin khác chỉ được ghi lại.
+- **Dọn tin cũ:** `agm messages prune --older-than <N>d|<N>h [--dry-run]` (chỉ người dùng ở TTY, xác nhận `y/N`) xóa tin cũ và mục hộp thư đã xử lý, giữ mục còn mở và tin của lượt chạy/workflow đang hoạt động.
 - **Dọn dẹp 2 lớp tách biệt:**
   1. `agm cleanup` (chỉ người dùng, xác nhận `y/N`): dọn terminal `[HANDED OFF]` cũ sau xoay vòng.
   2. `.agents/bot/cleanup-wt.sh` (`copilot-git` chạy sau merge):

@@ -7,10 +7,11 @@ use comfy_table::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{KINDS, KINDS_EN, kind_to_english};
+use crate::actions::{KINDS, LEGACY_KINDS, canonical_kind, kind_to_english};
 use crate::config::Config;
 use crate::policy::{budget_value, enabled, session_context_pct};
 use crate::report::{QuotaRow, UsageBucket, UsageSummary, spark_bar, usage_summary};
+use crate::runs::{STALE_AFTER_MS, run_party};
 use crate::store::{InboxRow, MessageRow, Store, TaskRun};
 use crate::sysmon::{CpuStats, Load, SysStats, human_bytes, load_level, load_verdict, mount_label};
 use crate::workflow::FINAL_STATES;
@@ -80,6 +81,17 @@ pub struct WorkflowView {
     pub last_error: Option<String>,
 }
 
+/// One headless run in the Workflows section.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunView {
+    pub id: i64,
+    pub task: String,
+    pub tool: String,
+    pub model: String,
+    pub state: String,
+    pub age_s: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub now_s: i64,
@@ -90,8 +102,11 @@ pub struct Snapshot {
     pub live_rotation_pairs: Vec<(String, String, String)>,
     pub budgets: Vec<BudgetView>,
     pub workflows: Vec<WorkflowView>,
+    pub runs: Vec<RunView>,
     pub inbox: Vec<InboxRow>,
     pub messages: Vec<MessageRow>,
+    /// Age window of the Messages panel; the loaded rows are filtered at render time.
+    pub messages_window: MessagesWindow,
     /// Live RAM/CPU/disk readings; `agm tui` fills this in (the database has none). `None` = not measured.
     pub system: Option<SysStats>,
 }
@@ -110,6 +125,118 @@ pub fn format_status(status: Option<&str>, kind: Option<&str>) -> String {
 /// Messages a snapshot loads (enough to fill a tall Messages panel) and how many `--plain` prints.
 pub const SNAPSHOT_MESSAGES: usize = 50;
 pub const PLAIN_MESSAGES: usize = 5;
+
+/// Age window for the Messages panel: rows before `cutoff_ms` are hidden unless the user toggles it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MessagesWindow {
+    pub max_age_h: u64,
+    pub cutoff_ms: Option<i64>,
+    /// All stored rows before the cutoff, not just the ones in the snapshot.
+    pub older: u64,
+    pub newest_ms: Option<i64>,
+}
+
+/// Counts the rows the window hides; `max_age_h = 0` disables hiding. Two cheap queries, no row loads.
+pub fn messages_window(store: &Store, cfg: &Config, now_ms: i64) -> Result<MessagesWindow> {
+    let max_age_h = cfg.tui.messages_max_age_h;
+    let cutoff_ms = (max_age_h > 0).then(|| {
+        now_ms.saturating_sub(
+            i64::try_from(max_age_h)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(3_600_000),
+        )
+    });
+    let older = match cutoff_ms {
+        Some(cutoff) => store.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE ts_ms < ?1",
+            [cutoff],
+            |r| r.get::<_, i64>(0),
+        )? as u64,
+        None => 0,
+    };
+    let newest_ms = store
+        .conn()
+        .query_row("SELECT MAX(ts_ms) FROM messages", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?;
+    Ok(MessagesWindow {
+        max_age_h,
+        cutoff_ms,
+        older,
+        newest_ms,
+    })
+}
+
+/// The loaded messages inside the window; `show_old` (or a disabled window) keeps them all.
+pub fn visible_messages<'a>(
+    msgs: &'a [MessageRow],
+    w: &MessagesWindow,
+    show_old: bool,
+) -> Vec<&'a MessageRow> {
+    match w.cutoff_ms {
+        Some(cutoff) if !show_old => msgs.iter().filter(|m| m.ts_ms >= cutoff).collect(),
+        _ => msgs.iter().collect(),
+    }
+}
+
+/// Notice ages stay compact (`5d`, not `5d00h`).
+fn notice_age_s(age_s: i64) -> String {
+    let age_s = age_s.max(0);
+    if age_s >= 86_400 {
+        format!("{}d", age_s / 86_400)
+    } else {
+        format_age_s(age_s)
+    }
+}
+
+fn last_age(w: &MessagesWindow, now_ms: i64) -> Option<String> {
+    w.newest_ms
+        .map(|ms| notice_age_s(now_ms.saturating_sub(ms) / 1000))
+}
+
+/// Full-screen Messages notice; `shown` is how many messages the panel displays. `None` when nothing is hidden.
+pub fn messages_notice(
+    w: &MessagesWindow,
+    shown: usize,
+    show_old: bool,
+    ascii: bool,
+    now_ms: i64,
+) -> Option<String> {
+    if w.max_age_h == 0 || w.older == 0 {
+        return None;
+    }
+    let sep = if ascii { " - " } else { " · " };
+    if show_old {
+        return Some(format!(
+            "showing all messages{sep}a: last {}h only",
+            w.max_age_h
+        ));
+    }
+    if shown == 0 {
+        let age = last_age(w, now_ms)?;
+        Some(format!(
+            "no messages in {}h (last {age} ago){sep}{} hidden{sep}a: show all",
+            w.max_age_h, w.older
+        ))
+    } else {
+        Some(format!(
+            "{} older than {}h hidden{sep}a: show all",
+            w.older, w.max_age_h
+        ))
+    }
+}
+
+/// `--plain` has no toggle: when the whole window is empty, explain why in parentheses.
+fn plain_messages_notice(w: &MessagesWindow, now_ms: i64) -> Option<String> {
+    if w.max_age_h == 0 || w.older == 0 {
+        return None;
+    }
+    let age = last_age(w, now_ms)?;
+    Some(format!(
+        "(no messages in {}h · last {age} ago · {} hidden)",
+        w.max_age_h, w.older
+    ))
+}
 
 /// Non-final runs plus final ones from the last 24 h: attention first, then paused, then active, then final.
 fn workflow_views(store: &Store, now_ms: i64) -> Result<Vec<WorkflowView>> {
@@ -167,6 +294,46 @@ fn workflow_views(store: &Store, now_ms: i64) -> Result<Vec<WorkflowView>> {
         });
     }
     Ok(out)
+}
+
+fn run_views(store: &Store, now_ms: i64) -> Result<Vec<RunView>> {
+    let mut stmt = store.conn().prepare(
+        "SELECT id, task, tool, model, status, reason, commit_sha,
+                COALESCE(finished_ms, started_ms) AS activity_ms
+         FROM headless_runs
+         WHERE status = 'running' OR finished_ms >= ?1
+         ORDER BY (status = 'running') DESC, activity_ms DESC, id DESC
+         LIMIT 10",
+    )?;
+    let cutoff = now_ms.saturating_sub(86_400_000);
+    Ok(stmt
+        .query_map([cutoff], |row| {
+            let mut state: String = row.get(4)?;
+            let age_ms = now_ms.saturating_sub(row.get(7)?);
+            let label: Option<String> = match state.as_str() {
+                "running" if age_ms > STALE_AFTER_MS => Some("(stale?)".into()),
+                "done" => row
+                    .get::<_, Option<String>>(6)?
+                    .map(|commit| commit.chars().take(7).collect()),
+                "failed" => row.get(5)?,
+                _ => None,
+            };
+            if let Some(label) = label.filter(|label| !label.is_empty()) {
+                state.push(' ');
+                state.push_str(&label);
+            }
+            Ok(RunView {
+                id: row.get(0)?,
+                task: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                tool: row.get(2)?,
+                model: row
+                    .get::<_, Option<String>>(3)?
+                    .unwrap_or_else(|| "-".into()),
+                state,
+                age_s: age_ms / 1000,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
@@ -264,9 +431,11 @@ pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
         live_rotation_pairs,
         budgets,
         workflows: workflow_views(store, now_ms)?,
+        runs: run_views(store, now_ms)?,
         inbox: store.inbox(true)?,
         // The full-screen app's Messages panel grows with free space; `--plain` still shows the newest 5.
         messages: store.messages(SNAPSHOT_MESSAGES)?,
+        messages_window: messages_window(store, cfg, now_ms)?,
         system: None,
     })
 }
@@ -1083,9 +1252,9 @@ pub(crate) fn render_footer(width: usize) -> String {
         out += &format!("{prefix} {l}\n");
     }
     // Message types for `send`, one styled item each so they wrap instead of being clipped at narrow widths.
-    let kinds: Vec<(usize, String)> = KINDS_EN
+    let kinds: Vec<(usize, String)> = KINDS
         .iter()
-        .map(|(en, _)| (en.len(), paint(BOLD_CYAN, en)))
+        .map(|kind| (kind.len(), paint(BOLD_CYAN, kind)))
         .collect();
     for (idx, l) in wrap_styled_items(&kinds, " ", 1, 11, width.saturating_sub(1))
         .into_iter()
@@ -1312,6 +1481,17 @@ pub fn render_section_body(s: &Snapshot, sec: Section, width: usize) -> String {
         Some((_, body)) => body.to_string(),
         None => String::new(),
     }
+}
+
+pub(crate) fn workflows_title(s: &Snapshot, name: &str, separator: &str) -> String {
+    if s.runs.is_empty() {
+        return name.into();
+    }
+    let flows = s.workflows.len();
+    let runs = s.runs.len();
+    let flow_label = if flows == 1 { "flow" } else { "flows" };
+    let run_label = if runs == 1 { "run" } else { "runs" };
+    format!("{name} ({flows} {flow_label}{separator}{runs} {run_label})")
 }
 
 fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
@@ -1649,8 +1829,8 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
             out += &render_system(s.system.as_ref(), max_w);
         }
         Section::Workflows => {
-            out += &section("◇", "WORKFLOWS", width);
-            if s.workflows.is_empty() {
+            out += &section("◇", &workflows_title(s, "WORKFLOWS", " · "), width);
+            if s.workflows.is_empty() && s.runs.is_empty() {
                 for l in wrap_plain_words(
                     "(no workflow runs — agm workflow submit <ID> --repo <PATH>)",
                     "  ",
@@ -1661,7 +1841,9 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                 }
             } else {
                 // Fixed columns: 2 indent + 5 gaps + attempt 3 + age 6 + the four padded cells.
-                let (task_w, tier_w, state_w, term_w) = if max_w >= 75 {
+                let (task_w, tier_w, state_w, term_w) = if max_w >= 75 && !s.runs.is_empty() {
+                    (20, 8, 16, 15)
+                } else if max_w >= 75 {
                     (24, 6, 15, 14)
                 } else if max_w >= 52 {
                     (14, 5, 10, 9)
@@ -1677,6 +1859,17 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                     paint(GRAY, &pad_cells(&one_line("terminal", term_w), term_w)),
                     paint(GRAY, "age"),
                 );
+                let row = |[task, tier, attempt, state, terminal]: [&str; 5], age_s, col| {
+                    format!(
+                        "  {} {} {} {} {} {}\n",
+                        paint(WHITE, &pad_cells(&one_line(task, task_w), task_w)),
+                        paint(CYAN, &pad_cells(&one_line(tier, tier_w), tier_w)),
+                        paint(GRAY, &format!("{attempt:>3}")),
+                        paint(col, &pad_cells(&one_line(state, state_w), state_w)),
+                        paint(WHITE, &pad_cells(&one_line(terminal, term_w), term_w)),
+                        paint(GRAY, &format!("{:>6}", format_age_s(age_s))),
+                    )
+                };
                 for v in s.workflows.iter().take(20) {
                     let col = match v.state.as_str() {
                         "needs_attention" => BRIGHT_RED,
@@ -1685,14 +1878,16 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         "cancelled" => GRAY,
                         _ => BRIGHT_CYAN,
                     };
-                    out += &format!(
-                        "  {} {} {} {} {} {}\n",
-                        paint(WHITE, &pad_cells(&one_line(&v.task_id, task_w), task_w)),
-                        paint(CYAN, &pad_cells(&one_line(&v.tier, tier_w), tier_w)),
-                        paint(GRAY, &format!("{:>3}", v.attempt)),
-                        paint(col, &pad_cells(&one_line(&v.state, state_w), state_w)),
-                        paint(WHITE, &pad_cells(&one_line(&v.terminal, term_w), term_w)),
-                        paint(GRAY, &format!("{:>6}", format_age_s(v.age_s))),
+                    out += &row(
+                        [
+                            &v.task_id,
+                            &v.tier,
+                            &v.attempt.to_string(),
+                            &v.state,
+                            &v.terminal,
+                        ],
+                        v.age_s,
+                        col,
                     );
                     if let Some(err) = &v.last_error {
                         out += &format!(
@@ -1710,14 +1905,32 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         paint(GRAY, &format!("  … {} more", s.workflows.len() - 20))
                     );
                 }
+                if !s.runs.is_empty() {
+                    out += &format!("  {}\n", paint(GRAY, "RUNS"));
+                    for v in &s.runs {
+                        let mut task = run_party(v.id);
+                        if !v.task.is_empty() {
+                            task.push_str(" #");
+                            task.push_str(&v.task);
+                        }
+                        out += &row(
+                            [&task, &v.tool, "-", &v.state, &v.model],
+                            v.age_s,
+                            BRIGHT_CYAN,
+                        );
+                    }
+                }
             }
         }
         Section::Messages => {
             out += &section("»", "RECENT MESSAGES", width);
-            if s.messages.is_empty() {
-                out += &format!("  {}\n", paint(GRAY, "(no messages)"));
+            let visible = visible_messages(&s.messages, &s.messages_window, false);
+            if visible.is_empty() {
+                let hint = plain_messages_notice(&s.messages_window, s.now_s * 1000)
+                    .unwrap_or_else(|| "(no messages)".to_string());
+                out += &format!("  {}\n", paint(GRAY, &hint));
             }
-            for m in s.messages.iter().take(PLAIN_MESSAGES) {
+            for m in visible.into_iter().take(PLAIN_MESSAGES) {
                 let from = one_line(&m.from, max_w / 6);
                 let to = one_line(&m.to, max_w / 6);
                 let kind = one_line(&m.kind, max_w / 6);
@@ -1890,11 +2103,12 @@ pub enum TuiCmd {
     CdText(String),
     /// `show <#>` prints one inbox item in full.
     Show(i64),
+    /// `run` lists recent headless runs; `run <id>` shows one in full.
+    Run(Option<i64>),
 }
 
 /// TUI commands: full name shown in the `cmd:` bar, single-letter alias still accepted.
-/// `cd`/`show` take no alias (`c` is cleanup, `s` is send): their alias field is empty.
-pub const TUI_COMMANDS: [(&str, &str, &str); 11] = [
+pub const TUI_COMMANDS: [(&str, &str, &str); 12] = [
     ("reply", "r", "<#> <text>"),
     ("done", "d", "<#|a-b|kind:K|term:T>"),
     ("send", "s", "<terminal> <TYPE> <message>"),
@@ -1905,16 +2119,9 @@ pub const TUI_COMMANDS: [(&str, &str, &str); 11] = [
     ("view", "v", "<up to 3 sections>"),
     ("cd", "", "[project|..] (text: -t <project>)"),
     ("show", "", "<#>"),
+    ("run", "", "[id]"),
     ("quit", "q", ""),
 ];
-
-fn english_kinds() -> String {
-    KINDS_EN
-        .iter()
-        .map(|(en, _)| *en)
-        .collect::<Vec<_>>()
-        .join("|")
-}
 
 fn usage(name: &str) -> String {
     let args = TUI_COMMANDS
@@ -1922,29 +2129,28 @@ fn usage(name: &str) -> String {
         .find(|(n, _, _)| *n == name)
         .map_or("", |(_, _, a)| *a);
     let args = if name == "send" {
-        format!("<terminal> <{}> <message>", english_kinds())
+        format!("<terminal> <{}> <message>", KINDS.join("|"))
     } else {
         args.to_string()
     };
     format!("usage: {name} {args}").trim_end().to_string()
 }
 
-/// Splits `<TYPE> <message>` after `send <terminal>`. Returns the stored code and the untouched message text.
+/// Splits `<TYPE> <message>` after `send <terminal>`. Returns the canonical kind and the untouched message text.
 /// English types are one word, any case; the legacy Vietnamese codes (incl. `BÁO CÁO`, `CHƯA ĐẠT`) stay accepted.
 fn split_kind(after: &str) -> Option<(&'static str, &str)> {
     let (word, text) = after.split_once(' ').unwrap_or((after, ""));
-    if let Some(kind) = crate::actions::kind_from_english(word) {
+    if let Some(kind) = canonical_kind(word) {
         return Some((kind, text));
     }
-    let kind = KINDS
-        .iter()
-        .filter(|k| {
-            after
-                .strip_prefix(**k)
-                .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+    LEGACY_KINDS
+        .into_iter()
+        .filter_map(|(kind, legacy)| {
+            let (prefix, rest) = after.split_at_checked(legacy.len())?;
+            ((rest.is_empty() || rest.starts_with(' ')) && canonical_kind(prefix) == Some(kind))
+                .then_some((kind, rest))
         })
-        .max_by_key(|k| k.len())?;
-    Some((kind, &after[kind.len()..]))
+        .min_by_key(|(_, rest)| rest.len())
 }
 
 fn split_tui_tokens(s: &str) -> Vec<String> {
@@ -2116,6 +2322,13 @@ pub fn parse_command(line: &str) -> std::result::Result<TuiCmd, String> {
             .parse::<i64>()
             .map(TuiCmd::Show)
             .map_err(|_| usage("show"))?,
+        "run" if rest.is_empty() => TuiCmd::Run(None),
+        "run" => TuiCmd::Run(Some(
+            rest.parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| usage("run"))?,
+        )),
         other => return Err(usage(other)),
     })
 }

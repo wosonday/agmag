@@ -24,7 +24,10 @@ use super::sysline::{Tone, spans_width, sys_line, sys_widths};
 use super::theme::Theme;
 use super::topbar::{TabCounts, ViewTab, plan_top_bar};
 use crate::actions::kind_to_english;
-use crate::dashboard::{Section, Snapshot, TermView, render_section_body, sanitize_one_line};
+use crate::dashboard::{
+    Section, Snapshot, TermView, messages_notice, render_section_body, sanitize_one_line,
+    visible_messages, workflows_title,
+};
 use crate::project_render::age_label;
 use crate::report::QuotaRow;
 
@@ -1433,24 +1436,36 @@ fn message_row_count(lines: Vec<Line<'static>>, width: u16, wrap: bool) -> usize
 }
 
 fn draw_messages(frame: &mut Frame, area: Rect, state: &GlobalState, data: &GlobalData, ctx: Ctx) {
-    let block = panel(
-        format!(" {} ", section_title(Section::Messages)),
-        ctx.theme.border,
-        ctx,
-    );
-    let inner = block.inner(area);
+    let snap = data.snap.as_ref();
+    let show_old = state.show_old_messages;
+    let visible = snap.map_or_else(Vec::new, |snap| {
+        visible_messages(&snap.messages, &snap.messages_window, show_old)
+    });
+    let notice = snap.and_then(|snap| {
+        messages_notice(
+            &snap.messages_window,
+            visible.len(),
+            show_old,
+            ctx.ascii,
+            ctx.now_ms,
+        )
+    });
+    let title = if show_old && notice.is_some() {
+        " Messages (all) "
+    } else {
+        " Messages "
+    };
+    let block = panel(title.into(), ctx.theme.border, ctx);
+    let mut inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let Some(snap) = &data.snap else {
-        render_text(frame, inner, "-", Style::new().fg(ctx.theme.muted));
+    let muted = Style::new().fg(ctx.theme.muted);
+    let Some(snap) = snap.filter(|_| !visible.is_empty()) else {
+        render_text(frame, inner, notice.as_deref().unwrap_or("-"), muted);
         return;
     };
-    if snap.messages.is_empty() {
-        render_text(frame, inner, "-", Style::new().fg(ctx.theme.muted));
-        return;
-    }
 
     let labels = party_labels(snap);
     let arrow = if ctx.ascii { "->" } else { "→" };
@@ -1461,11 +1476,19 @@ fn draw_messages(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glob
             .unwrap_or_else(|| sanitize_one_line(address))
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut message_rows: Vec<usize> = Vec::new();
+    let mut message_rows = Vec::new();
     // Wide panels have room for one line per message (`from → to KIND age  text`), so the pinned
     // six rows show more of the conversation; narrow ones keep the header/text split.
     let one_line = inner.width >= 100;
-    for message in &snap.messages {
+    let mut visible = visible.into_iter().peekable();
+    for (i, message) in snap.messages.iter().enumerate() {
+        // Keep hit indices relative to the snapshot even when an earlier row is hidden.
+        if visible
+            .next_if(|shown| std::ptr::eq(*shown, message))
+            .is_none()
+        {
+            continue;
+        }
         let age = age_label(ctx.now_ms.saturating_sub(message.ts_ms) / 1_000);
         let header = Line::from(vec![
             Span::styled(
@@ -1486,24 +1509,36 @@ fn draw_messages(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glob
                 format!("  {}", sanitize_one_line(&message.text)),
                 Style::new(),
             ));
-            message_rows.push(message_row_count(vec![line.clone()], inner.width, false).max(1));
+            let rows = message_row_count(vec![line.clone()], inner.width, false).max(1);
+            message_rows.push((i, rows));
             lines.push(line);
         } else {
             let text = Line::from(Span::styled(sanitize_one_line(&message.text), Style::new()));
             // Count exactly the two lines this message renders, so the hit map sees what ratatui
             // wraps (spaces at the break, trailing space, wide chars in an over-long word).
-            message_rows.push(
-                message_row_count(vec![header.clone(), text.clone()], inner.width, true).max(1),
-            );
+            let rows = message_row_count(vec![header.clone(), text.clone()], inner.width, true);
+            message_rows.push((i, rows.max(1)));
             lines.push(header);
             lines.push(text);
         }
     }
     let scroll = state.scroll.get(&Section::Messages).copied().unwrap_or(0);
     let scroll_rows = scroll as usize;
+    if let Some(notice) = notice {
+        let total_rows = message_rows.iter().map(|(_, rows)| rows).sum::<usize>();
+        let offset = total_rows
+            .saturating_sub(scroll_rows)
+            .min(usize::from(inner.height - 1)) as u16;
+        let notice_area = Rect::new(inner.x, inner.y + offset, inner.width, 1);
+        render_text(frame, notice_area, &notice, muted);
+        inner.height = offset;
+        if inner.height == 0 {
+            return;
+        }
+    }
     let view_rows = inner.height as usize;
     let mut top = 0usize;
-    for (i, rows) in message_rows.iter().enumerate() {
+    for (i, rows) in message_rows {
         let bottom = top + rows;
         if bottom <= scroll_rows || top >= scroll_rows + view_rows {
             top = bottom;
@@ -1540,7 +1575,15 @@ fn draw_bridged(
     data: &GlobalData,
     ctx: Ctx,
 ) {
-    let block = panel(format!(" {} ", section_title(sec)), ctx.theme.border, ctx);
+    let name = section_title(sec);
+    let title = if sec == Section::Workflows
+        && let Some(snap) = &data.snap
+    {
+        workflows_title(snap, name, if ctx.ascii { " - " } else { " · " })
+    } else {
+        name.into()
+    };
+    let block = panel(format!(" {title} "), ctx.theme.border, ctx);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

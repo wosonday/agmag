@@ -36,6 +36,7 @@ fn agm(tmp: &Path, args: &[&str]) -> Output {
         .env("AGM_CLAUDE_DIR", tmp.join("claude"))
         .env("AGM_OPENCODE_DB", tmp.join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.join("agy"))
+        .env_remove("AGM_RUN_ID")
         .output()
         .unwrap()
 }
@@ -61,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.8.2");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.9.0");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.8.2";
+    let version = "0.9.0";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -250,7 +251,8 @@ fn agm_env(tmp: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env("AGM_OPENCODE_DB", tmp.join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.join("agy"))
         .env("AGM_HC_BIN", tmp.join("khong-co-hc"))
-        .env_remove("HC_TERMINAL_ID");
+        .env_remove("HC_TERMINAL_ID")
+        .env_remove("AGM_RUN_ID");
     for (k, v) in env {
         c.env(k, v);
     }
@@ -273,8 +275,42 @@ fn cli_send_to_user_and_inbox_json() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v = json(&agm_env(tmp.path(), &["inbox", "--json"], &[]));
-    assert_eq!(v[0]["text"], "[HỎI] [ID a] đổi đặc tả?");
+    assert_eq!(v[0]["text"], "[QUESTION] [ID a] đổi đặc tả?");
     assert_eq!(v[0]["terminal"], "t5");
+}
+
+#[test]
+fn cli_send_accepts_english_and_stores_it() {
+    for kind in ["REPORT", "BÁO CÁO"] {
+        let tmp = sandbox(None);
+        let out = agm_env(
+            tmp.path(),
+            &["send", "user", "--type", kind, "hello"],
+            &[("HC_TERMINAL_ID", "t5")],
+        );
+        assert!(
+            out.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let inbox = json(&agm_env(tmp.path(), &["inbox", "--json"], &[]));
+        assert_eq!(inbox[0]["kind"], "REPORT");
+        assert_eq!(inbox[0]["text"], "[REPORT] hello");
+        assert_eq!(inbox[0]["terminal"], "t5");
+    }
+
+    let tmp = sandbox(None);
+    let out = agm_env(
+        tmp.path(),
+        &["send", "user", "--type", "NOPE", "hello"],
+        &[("HC_TERMINAL_ID", "t5")],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -478,6 +514,7 @@ fn cli_tui_with_piped_stdin_cannot_kill_codex() {
         .env("AGM_OPENCODE_DB", tmp.path().join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.path().join("agy"))
         .env("AGM_HC_BIN", tmp.path().join("khong-co-hc"))
+        .env_remove("AGM_RUN_ID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -1041,17 +1078,10 @@ fn cli_send_help_explains_existing_message_codes() {
     let out = agm_env(tmp.path(), &["send", "--help"], &[]);
     assert!(out.status.success());
     let help = String::from_utf8(out.stdout).unwrap();
-    for description in [
-        "GIAO (assign)",
-        "\"BÁO CÁO\" (report)",
-        "LỖI (error)",
-        "HỎI (ask)",
-        "CHẶN (blocked)",
-        "ĐẠT (pass)",
-        "\"CHƯA ĐẠT\" (fail)",
-    ] {
-        assert!(help.contains(description), "{help}");
-    }
+    assert!(
+        help.contains("ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL"),
+        "{help}"
+    );
 }
 
 #[test]
@@ -1481,6 +1511,7 @@ fn approval_emit_failure_exits_1_not_swallowed() {
         .env("AGM_CLAUDE_DIR", tmp.path().join("claude"))
         .env("AGM_OPENCODE_DB", tmp.path().join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.path().join("agy"))
+        .env_remove("AGM_RUN_ID")
         .stdout(Stdio::from(handle))
         .spawn()
         .unwrap()

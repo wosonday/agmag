@@ -19,8 +19,8 @@ use agmag::hc::{Hc, HcCli, effective_cwd, terminal_row_from};
 use agmag::launch::{
     check_claude_hook_installed, extract_launch_argv, parse_cmd_tokens, parse_launch_spec,
 };
-use agmag::store::{BudgetRow, Store};
-use agmag::{correlate, daemon, policy, report, rotation};
+use agmag::store::{BudgetRow, HeadlessRun, MessageRow, RunFilter, Store};
+use agmag::{correlate, daemon, policy, report, rotation, runs};
 
 pub fn hc_terminal() -> Option<String> {
     std::env::var("HC_TERMINAL_ID")
@@ -28,9 +28,22 @@ pub fn hc_terminal() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn run_env() -> Option<String> {
+    std::env::var_os(runs::RUN_ENV)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned())
+}
+
+pub fn run_caller_party(value: &str) -> String {
+    runs::parse_run_env(value).map_or_else(|| "run:?".into(), runs::run_party)
+}
+
 /// Ai đang gọi: người dùng (TTY, terminal gọi không phải agent) hay agent. Hỏi y/N khi cần xác nhận.
 /// Fail-closed (`actions::detect_caller`): không chắc thì là agent.
 pub fn caller(store: &Store, yes: bool, needs_confirm: Option<&str>) -> Result<Caller> {
+    if let Some(value) = run_env() {
+        return Ok(Caller::Agent(Some(run_caller_party(&value))));
+    }
     let term = hc_terminal();
     let tty = std::io::stdin().is_terminal();
     let first = actions::detect_caller(store, &HcCli::default(), term.as_deref(), tty, yes);
@@ -57,6 +70,182 @@ pub fn caller(store: &Store, yes: bool, needs_confirm: Option<&str>) -> Result<C
 
 pub fn print_json(v: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+pub fn messages_prune(store: &Store, older_than: &str, dry_run: bool, now: i64) -> Result<()> {
+    if !dry_run {
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        actions::require_human(
+            store,
+            &HcCli::default(),
+            hc_terminal().as_deref(),
+            tty,
+            "messages prune: only the user at an interactive terminal may delete messages",
+        )?;
+    }
+    let cutoff = now.saturating_sub(agmag::history::parse_age(older_than)?);
+    let preview = store.prune(cutoff, true)?;
+    println!(
+        "Would prune {} messages, {} resolved inbox items, {} runs older than {older_than} \
+         (keeping {} messages of active runs/workflows; {} open inbox items untouched).",
+        preview.messages, preview.inbox, preview.runs, preview.kept_messages, preview.open_inbox,
+    );
+    if dry_run {
+        return Ok(());
+    }
+
+    std::io::stdout().flush()?;
+    eprint!("Delete these rows? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "yes") {
+        println!("Cancelled.");
+        return Ok(());
+    }
+
+    let report = store.prune(cutoff, false)?;
+    store.log_action(
+        "user",
+        "messages_prune",
+        "messages",
+        &serde_json::to_string(&report)?,
+        true,
+        now,
+    )?;
+    println!(
+        "Pruned {} messages, {} resolved inbox items, {} runs older than {older_than} \
+         (kept {} messages of active runs/workflows; {} open inbox items untouched).",
+        report.messages, report.inbox, report.runs, report.kept_messages, report.open_inbox,
+    );
+    Ok(())
+}
+
+// ---------- headless runs ----------
+
+pub fn run_start(
+    store: &Store,
+    mut req: runs::StartReq,
+    prompt_file: Option<&Path>,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    if let Some(file) = prompt_file {
+        req.prompt = Some(
+            std::fs::read_to_string(file)
+                .with_context(|| format!("read run prompt from {}", file.display()))?,
+        );
+    }
+    if let Some(worktree) = req.worktree.as_mut().filter(|path| !path.trim().is_empty()) {
+        let absolute = std::path::absolute(&*worktree)
+            .with_context(|| format!("resolve run worktree {worktree:?}"))?;
+        *worktree = absolute
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("absolute run worktree is not valid UTF-8"))?;
+    }
+    let parent = hc_terminal().unwrap_or_else(|| {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            "user".into()
+        } else {
+            "agent".into()
+        }
+    });
+    let run = runs::start(store, req, &parent, now)?;
+    if json_out {
+        return print_json(&json!({"id": run.id, "run": runs::run_party(run.id)}));
+    }
+    println!("{}", run.id);
+    Ok(())
+}
+
+pub fn run_finish(
+    store: &Store,
+    id: i64,
+    mut req: runs::FinishReq,
+    detail_file: Option<&Path>,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    if let Some(file) = detail_file {
+        req.detail = Some(
+            std::fs::read_to_string(file)
+                .with_context(|| format!("read run detail from {}", file.display()))?,
+        );
+    }
+    let run = runs::finish(store, id, &req, now)?;
+    if json_out {
+        return print_json(&run);
+    }
+    println!("Finished run:{id} ({})", run.status);
+    Ok(())
+}
+
+pub fn run_ls(store: &Store, filter: &RunFilter, json_out: bool) -> Result<()> {
+    let rows = store.runs(filter)?;
+    if json_out {
+        return print_json(&rows);
+    }
+    println!("{}", runs::ls_text(&rows, filter.now_ms).trim_end());
+    Ok(())
+}
+
+pub fn run_show(store: &Store, id: i64, json_out: bool, now: i64) -> Result<()> {
+    if !json_out {
+        print!("{}", runs::show_text(store, id, now)?);
+        return Ok(());
+    }
+
+    #[derive(serde::Serialize)]
+    struct RunView {
+        #[serde(flatten)]
+        run: HeadlessRun,
+        messages: Vec<MessageRow>,
+        asked: bool,
+    }
+
+    let tx = store.conn().unchecked_transaction()?;
+    let view = RunView {
+        run: store
+            .run(id)?
+            .with_context(|| format!("unknown run:{id}"))?,
+        messages: store.messages_for_run(id)?,
+        asked: runs::asked(store, id)?,
+    };
+    tx.commit()?;
+    print_json(&view)
+}
+
+pub fn run_prompt(store: &Store, id: i64, note: Option<&str>) -> Result<()> {
+    let run = store
+        .run(id)?
+        .with_context(|| format!("unknown run:{id}"))?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(run.prompt.as_bytes())?;
+    if let Some(note) = note {
+        write!(out, "\n\nUser note (retake of run:{id}): {note}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+pub fn run_cancel(store: &Store, batch: &str, json_out: bool, now: i64) -> Result<()> {
+    runs::cancel_batch(store, batch, now)?;
+    if json_out {
+        return print_json(&json!({"batch": batch, "cancelled": true}));
+    }
+    println!("Cancelled batch {batch}");
+    Ok(())
+}
+
+pub fn run_check(store: &Store, batch: &str) -> Result<()> {
+    let status = if runs::batch_cancelled(store, batch)? {
+        "cancelled"
+    } else {
+        "active"
+    };
+    println!("{status}");
     Ok(())
 }
 
@@ -295,7 +484,13 @@ pub fn send(
     json_out: bool,
     now: i64,
 ) -> Result<()> {
-    let from = hc_terminal().unwrap_or_else(|| "user".into());
+    let from = if let Some(value) = run_env() {
+        let id = runs::parse_run_env(&value)
+            .ok_or_else(|| anyhow::anyhow!("invalid run identity '{value}'"))?;
+        runs::run_party(id)
+    } else {
+        hc_terminal().unwrap_or_else(|| "user".into())
+    };
     let m = actions::send(store, &HcCli::default(), &from, to, kind, task, text, now)?;
     if json_out {
         print_json(&m)?;

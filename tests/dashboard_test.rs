@@ -1,10 +1,11 @@
 use agmag::config::Config;
 use agmag::dashboard::{
-    Section, TuiCmd, parse_command, parse_view, render, render_scoped, render_view, snapshot,
+    MessagesWindow, Section, TuiCmd, messages_notice, messages_window, parse_command, parse_view,
+    render, render_scoped, render_view, snapshot, visible_messages,
 };
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
 use agmag::report::QuotaRow;
-use agmag::store::{BudgetRow, Store, TaskRun, TerminalRow};
+use agmag::store::{BudgetRow, NewRun, RunFinish, Store, TaskRun, TerminalRow};
 use unicode_width::UnicodeWidthStr;
 
 fn strip_ansi(s: &str) -> String {
@@ -410,16 +411,8 @@ fn send_accepts_english_and_legacy_vietnamese_types() {
     let send = |t: &str, k: &str, m: &str| -> Result<TuiCmd, String> {
         Ok(TuiCmd::Send(t.into(), k.into(), m.into()))
     };
-    for (en, vi) in [
-        ("ASSIGN", "GIAO"),
-        ("REPORT", "BÁO CÁO"),
-        ("ERROR", "LỖI"),
-        ("QUESTION", "HỎI"),
-        ("BLOCKED", "CHẶN"),
-        ("PASS", "ĐẠT"),
-        ("FAIL", "CHƯA ĐẠT"),
-    ] {
-        let expected = send("t5", vi, "Nội dung");
+    for (en, vi) in agmag::actions::LEGACY_KINDS {
+        let expected = send("t5", en, "Nội dung");
         assert_eq!(
             parse_command(&format!("send t5 {en} Nội dung")),
             expected,
@@ -437,13 +430,13 @@ fn send_accepts_english_and_legacy_vietnamese_types() {
     );
     assert_eq!(
         parse_command("s t5 report Đã chạy test"),
-        send("t5", "BÁO CÁO", "Đã chạy test")
+        send("t5", "REPORT", "Đã chạy test")
     );
-    assert_eq!(parse_command("send t5 Pass OK"), send("t5", "ĐẠT", "OK"));
+    assert_eq!(parse_command("send t5 Pass OK"), send("t5", "PASS", "OK"));
     // Message text keeps its case and Unicode; extra spaces between fields are ignored.
     assert_eq!(
         parse_command("send t5  REPORT  Đã XONG 界 👩‍💻"),
-        send("t5", "BÁO CÁO", "Đã XONG 界 👩‍💻")
+        send("t5", "REPORT", "Đã XONG 界 👩‍💻")
     );
 }
 
@@ -1269,6 +1262,151 @@ fn workflows_section_renders_rows_at_110() -> anyhow::Result<()> {
 }
 
 #[test]
+fn workflows_section_lists_runs() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let run = NewRun {
+        tool: "codex".into(),
+        model: Some("gpt-6.2-sol".into()),
+        task: Some("4".into()),
+        ..Default::default()
+    };
+    let minute = 60_000;
+    let running = store.insert_run(&run, WF_NOW - 3 * minute)?;
+    let done = store.insert_run(&run, WF_NOW - 30 * minute)?;
+    let failed = store.insert_run(&run, WF_NOW - 60 * minute)?;
+    let old = store.insert_run(&run, WF_NOW - 3 * 86_400_000)?;
+    for (id, finish, at) in [
+        (
+            done,
+            RunFinish {
+                status: "done".into(),
+                commit_sha: Some("3f2a9c1d".into()),
+                ..Default::default()
+            },
+            WF_NOW - 25 * minute,
+        ),
+        (
+            failed,
+            RunFinish {
+                status: "failed".into(),
+                reason: Some("gates".into()),
+                ..Default::default()
+            },
+            WF_NOW - 57 * minute,
+        ),
+        (
+            old,
+            RunFinish {
+                status: "done".into(),
+                ..Default::default()
+            },
+            WF_NOW - 2 * 86_400_000,
+        ),
+    ] {
+        assert!(store.finish_run(id, &finish, at)?);
+    }
+
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render(&snap, 120));
+    let header = plain
+        .lines()
+        .find(|line| line.contains("WORKFLOWS"))
+        .unwrap();
+    assert!(
+        header.contains("2 flows") && header.contains("3 runs"),
+        "{header}"
+    );
+    let rows = plain
+        .lines()
+        .skip_while(|line| line.trim() != "RUNS")
+        .skip(1);
+    for (line, (id, state, age)) in rows.zip([
+        (running, "running", "3m"),
+        (done, "done 3f2a9c1", "25m"),
+        (failed, "failed gates", "57m"),
+    ]) {
+        assert!(
+            line.contains(&format!("run:{id} #4")) && line.contains(state),
+            "{line}"
+        );
+        assert!(
+            line.contains("codex") && line.contains("gpt-6.2-sol"),
+            "{line}"
+        );
+        assert!(line.ends_with(age), "{line}");
+    }
+    assert_eq!(
+        plain.lines().filter(|line| line.contains("run:")).count(),
+        3,
+        "{plain}"
+    );
+    assert!(!plain.contains(&format!("run:{old}")), "{plain}");
+    assert!(!plain.contains("3f2a9c1d"), "{plain}");
+    assert!(
+        plain.find("wf-working").unwrap() < plain.find("\n  RUNS").unwrap(),
+        "{plain}"
+    );
+    Ok(())
+}
+
+#[test]
+fn workflows_section_without_runs_is_unchanged() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 120, &[Section::Workflows], None));
+    let section: Vec<_> = plain
+        .lines()
+        .skip_while(|line| !line.contains("WORKFLOWS"))
+        .take_while(|line| !line.contains("RECENT MESSAGES"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        &section[1..],
+        [
+            "task tier att state terminal age",
+            "wf-attention mid 2 needs_attention w-login-7-1 2m",
+            "└ gate failed",
+            "wf-working mid 2 working w-login-7-1 1m",
+        ]
+    );
+    assert!(!section[0].contains("runs"), "{plain}");
+    Ok(())
+}
+
+#[test]
+fn workflows_section_caps_runs_with_running_first() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let run = NewRun {
+        tool: "opencode".into(),
+        ..Default::default()
+    };
+    let stale = store.insert_run(&run, WF_NOW - 3 * 86_400_000)?;
+    let finished = RunFinish {
+        status: "abandoned".into(),
+        ..Default::default()
+    };
+    for i in 1..=11 {
+        let id = store.insert_run(&run, WF_NOW - i * 60_000)?;
+        assert!(store.finish_run(id, &finished, WF_NOW - i * 30_000)?);
+    }
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 120, &[Section::Workflows], None));
+    let rows: Vec<_> = plain.lines().filter(|line| line.contains("run:")).collect();
+    assert_eq!(rows.len(), 10, "{plain}");
+    assert!(
+        rows[0].contains(&format!("run:{stale} ")) && rows[0].contains("running (stale?)"),
+        "{plain}"
+    );
+    assert!(
+        rows[1].contains("run:2 ") && rows[1].contains("abandoned"),
+        "{plain}"
+    );
+    assert!(rows[9].contains("run:10 "), "{plain}");
+    assert!(!plain.contains("no workflow runs"), "{plain}");
+    Ok(())
+}
+
+#[test]
 fn workflows_section_bounded_at_60() -> anyhow::Result<()> {
     let store = workflow_store()?;
     let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
@@ -1320,4 +1458,123 @@ fn view_accepts_workflows() {
         Ok(vec![Section::Quota, Section::Workflows])
     );
     assert_eq!(Section::from_name("WORKFLOWS"), Some(Section::Workflows));
+}
+
+const MSG_NOW: i64 = 1_800_000_000_000;
+const MSG_HOUR: i64 = 3_600_000;
+
+fn add_test_message(store: &Store, ts_ms: i64, text: &str) -> anyhow::Result<()> {
+    store.add_message(&agmag::store::MessageRow {
+        ts_ms,
+        from: "ceo".into(),
+        to: "t1".into(),
+        kind: "REPORT".into(),
+        text: text.into(),
+        status: "recorded".into(),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+#[test]
+fn messages_window_counts_older_rows() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    for ts in [
+        MSG_NOW - MSG_HOUR,
+        MSG_NOW - 5 * 24 * MSG_HOUR,
+        MSG_NOW - 6 * 24 * MSG_HOUR,
+    ] {
+        add_test_message(&store, ts, "x")?;
+    }
+    let cfg = Config::builtin();
+    let w = messages_window(&store, &cfg, MSG_NOW)?;
+    assert_eq!(w.max_age_h, 72);
+    assert_eq!(w.cutoff_ms, Some(MSG_NOW - 72 * MSG_HOUR));
+    assert_eq!(w.older, 2);
+    assert_eq!(w.newest_ms, Some(MSG_NOW - MSG_HOUR));
+
+    let mut no_hide = Config::builtin();
+    no_hide.tui.messages_max_age_h = 0;
+    let w0 = messages_window(&store, &no_hide, MSG_NOW)?;
+    assert_eq!(w0.cutoff_ms, None);
+    assert_eq!(w0.older, 0);
+
+    let rows = [
+        agmag::store::MessageRow {
+            ts_ms: MSG_NOW - MSG_HOUR,
+            text: "fresh".into(),
+            ..Default::default()
+        },
+        agmag::store::MessageRow {
+            ts_ms: MSG_NOW - 5 * 24 * MSG_HOUR,
+            text: "old".into(),
+            ..Default::default()
+        },
+    ];
+    let recent = visible_messages(&rows, &w, false);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].text, "fresh");
+    assert_eq!(visible_messages(&rows, &w, true).len(), 2);
+    assert_eq!(visible_messages(&rows, &w0, false).len(), 2);
+    Ok(())
+}
+
+#[test]
+fn messages_notice_texts() {
+    let w = MessagesWindow {
+        max_age_h: 72,
+        cutoff_ms: Some(MSG_NOW - 72 * MSG_HOUR),
+        older: 2,
+        newest_ms: Some(MSG_NOW - 5 * 24 * MSG_HOUR),
+    };
+    assert_eq!(
+        messages_notice(&w, 0, false, false, MSG_NOW).as_deref(),
+        Some("no messages in 72h (last 5d ago) · 2 hidden · a: show all")
+    );
+    assert_eq!(
+        messages_notice(&w, 1, false, false, MSG_NOW).as_deref(),
+        Some("2 older than 72h hidden · a: show all")
+    );
+    assert_eq!(
+        messages_notice(&w, 2, true, false, MSG_NOW).as_deref(),
+        Some("showing all messages · a: last 72h only")
+    );
+    assert_eq!(
+        messages_notice(
+            &MessagesWindow {
+                older: 0,
+                ..w.clone()
+            },
+            2,
+            false,
+            false,
+            MSG_NOW
+        ),
+        None
+    );
+    assert_eq!(
+        messages_notice(&w, 0, false, true, MSG_NOW).as_deref(),
+        Some("no messages in 72h (last 5d ago) - 2 hidden - a: show all")
+    );
+}
+
+#[test]
+fn plain_hides_old_messages() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    add_test_message(&store, MSG_NOW - 5 * 24 * MSG_HOUR, "old-secret-a")?;
+    add_test_message(&store, MSG_NOW - 6 * 24 * MSG_HOUR, "old-secret-b")?;
+    let snap = snapshot(&store, &Config::builtin(), MSG_NOW)?;
+    let plain = strip_ansi(&render(&snap, 120));
+    assert!(
+        plain.contains("(no messages in 72h · last 5d ago · 2 hidden)"),
+        "{plain}"
+    );
+    assert!(!plain.contains("old-secret-a"), "{plain}");
+    assert!(!plain.contains("old-secret-b"), "{plain}");
+
+    add_test_message(&store, MSG_NOW - MSG_HOUR, "fresh-visible")?;
+    let snap = snapshot(&store, &Config::builtin(), MSG_NOW)?;
+    let plain = strip_ansi(&render(&snap, 120));
+    assert!(plain.contains("fresh-visible"), "{plain}");
+    Ok(())
 }

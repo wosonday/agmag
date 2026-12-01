@@ -8,8 +8,10 @@ use crate::model::{
 };
 
 mod project;
+mod runs;
 mod v2;
 mod workflow;
+pub use runs::{HeadlessRun, NewRun, PruneReport, RunFilter, RunFinish};
 pub use v2::{ApprovalGrant, BudgetRow, InboxRow, MessageRow, TerminalRow};
 pub use workflow::TaskRun;
 
@@ -18,7 +20,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -142,6 +144,15 @@ impl Store {
             if version < 8 {
                 conn.execute_batch(include_str!("schema_v8.sql"))?;
                 conn.execute_batch("PRAGMA user_version = 8;")?;
+            }
+            if version < 9 {
+                conn.execute_batch(include_str!("schema_v9.sql"))?;
+                Self::add_column_if_missing(&conn, "messages", "run_id", "INTEGER")?;
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id);",
+                )?;
+                runs::migrate_kinds_to_english(&conn)?;
+                conn.execute_batch("PRAGMA user_version = 9;")?;
             }
             Ok(())
         };

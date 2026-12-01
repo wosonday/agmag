@@ -29,3 +29,7 @@ provider = "claude"
 # context_window để trống, chờ người dùng xác nhận.
 
 # Không đặt giá mặc định; người dùng điền giá cho model api.
+
+# [tui]
+# Ẩn tin cũ hơn số giờ này trong TUI (`--plain` cũng ẩn); 0 = không ẩn.
+# messages_max_age_h = 72

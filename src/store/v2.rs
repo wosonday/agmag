@@ -394,8 +394,10 @@ impl Store {
     ) -> Result<Option<i64>> {
         // Một câu lệnh nguyên tử: daemon và CLI cùng ghi không tạo được mục trùng.
         let n = self.conn.execute(
-            "INSERT INTO inbox (ts_ms, terminal, source, kind, text)
-             SELECT ?1, ?2, ?3, ?4, ?5
+            "INSERT INTO inbox (id, ts_ms, terminal, source, kind, text)
+             SELECT MAX(COALESCE((SELECT MAX(id) FROM inbox), 0),
+                        COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'prune:inbox_id'), 0)) + 1,
+                    ?1, ?2, ?3, ?4, ?5
              WHERE NOT EXISTS (SELECT 1 FROM inbox WHERE resolved_ms IS NULL AND terminal IS ?2 AND source = ?3 AND text = ?5)",
             params![now, terminal, source, kind, text],
         )?;
@@ -413,8 +415,10 @@ impl Store {
         now: i64,
     ) -> Result<Option<i64>> {
         let n = self.conn.execute(
-            "INSERT INTO inbox (ts_ms, terminal, source, kind, text)
-             SELECT ?1, ?2, ?3, ?4, ?5
+            "INSERT INTO inbox (id, ts_ms, terminal, source, kind, text)
+             SELECT MAX(COALESCE((SELECT MAX(id) FROM inbox), 0),
+                        COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'prune:inbox_id'), 0)) + 1,
+                    ?1, ?2, ?3, ?4, ?5
              WHERE NOT EXISTS (SELECT 1 FROM inbox WHERE resolved_ms IS NULL AND terminal = ?2 AND source = ?3 AND kind = ?4)",
             params![now, terminal, source, kind, text],
         )?;
@@ -500,11 +504,17 @@ impl Store {
     }
 
     pub fn add_message(&self, m: &MessageRow) -> Result<i64> {
+        self.insert_message(m, None)
+    }
+
+    pub(super) fn insert_message(&self, m: &MessageRow, run_id: Option<i64>) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO messages (ts_ms, from_t, to_t, kind, task, text, status, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (id, ts_ms, from_t, to_t, kind, task, text, status, detail, run_id)
+             VALUES (MAX(COALESCE((SELECT MAX(id) FROM messages), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'prune:messages_id'), 0)) + 1,
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                m.ts_ms, m.from, m.to, m.kind, m.task, m.text, m.status, m.detail
+                m.ts_ms, m.from, m.to, m.kind, m.task, m.text, m.status, m.detail, run_id,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())

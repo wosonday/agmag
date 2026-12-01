@@ -40,7 +40,7 @@ struct Rotation {
 
 pub fn handoff_text(task: &str) -> String {
     format!(
-        "[GIAO] [ID {task}] từ agmag: ngữ cảnh của bạn đã đầy. Hãy dừng việc đang làm, ghi mục bàn giao vào .agents/log/{task}.md \
+        "[ASSIGN] [ID {task}] từ agmag: ngữ cảnh của bạn đã đầy. Hãy dừng việc đang làm, ghi mục bàn giao vào .agents/log/{task}.md \
          (đã làm gì, còn gì, lỗi nguyên văn, quyết định đã chốt), commit tất cả (thông điệp bắt đầu bằng '{task}:'), rồi dừng. \
          Một phiên mới sẽ tiếp tục từ tệp đó."
     )
@@ -54,7 +54,7 @@ pub fn resume_text(task: &str) -> String {
 
 pub fn interactive_handoff_text(rot_id: i64, rel_path: &str) -> String {
     format!(
-        "[GIAO] từ agmag (rotation {rot_id}): ngữ cảnh của bạn đã đầy. Hãy tạm dừng việc đang làm, \
+        "[ASSIGN] từ agmag (rotation {rot_id}): ngữ cảnh của bạn đã đầy. Hãy tạm dừng việc đang làm, \
          ghi đầy đủ trạng thái hiện tại, việc đã làm, việc còn lại, các tệp liên quan và bước tiếp theo vào tệp `{rel_path}`. \
          Trong tệp phải ghi rõ `rotation_id: {rot_id}` và dòng cuối cùng phải là đúng chuỗi `{HANDOFF_MARKER}` rồi dừng lại. \
          Một phiên mới sẽ đọc tệp đó để tiếp tục."

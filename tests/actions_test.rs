@@ -316,8 +316,35 @@ fn send_to_user_goes_to_inbox() -> Result<()> {
             inbox[0].source.as_str(),
             inbox[0].text.as_str()
         ),
-        (Some("t5"), "message", "[HỎI] [ID a] đổi đặc tả?")
+        (Some("t5"), "message", "[QUESTION] [ID a] đổi đặc tả?")
     );
+    Ok(())
+}
+
+#[test]
+fn parent_outside_run_fails() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+
+    let error = actions::send(&store, &hc, "t1", "parent", "REPORT", None, "done", 1).unwrap_err();
+    assert!(error.to_string().contains("headless run"), "{error}");
+    assert!(hc.calls.borrow().is_empty());
+    assert!(store.messages(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reply_to_run_item_is_refused_with_hint() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let id = store
+        .open_inbox(Some("run:3"), "message", Some("QUESTION"), "Decide?", 1)?
+        .unwrap();
+
+    let error = actions::reply(&store, &hc, id, "yes", 2).unwrap_err();
+    assert!(error.to_string().contains("retake 3"), "{error}");
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(store.inbox_item(id)?.unwrap().resolved_ms, None);
     Ok(())
 }
 
@@ -338,7 +365,7 @@ fn send_records_message_and_calls_hc_if_idle() -> Result<()> {
     assert_eq!(m.status, "sent");
     assert_eq!(
         hc.calls.borrow()[0],
-        "send w-a-1 if_idle=true force=false [GIAO] [ID a] từ codex-mgr: làm .agents/tasks/a.md"
+        "send w-a-1 if_idle=true force=false [ASSIGN] [ID a] từ codex-mgr: làm .agents/tasks/a.md"
     );
     let failing = FakeHc {
         fail_send: true,
@@ -348,6 +375,23 @@ fn send_records_message_and_calls_hc_if_idle() -> Result<()> {
     assert_eq!(m2.status, "failed");
     assert_eq!(store.messages(10)?.len(), 2);
     assert!(actions::send(&store, &hc, "a", "b", "BỪA", None, "x", 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn send_stores_canonical_kind() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    for kind in ["GIAO", "assign", "ASSIGN"] {
+        actions::send(&store, &hc, "manager", "worker", kind, None, kind, 1)?;
+        let messages = store.messages(10)?;
+        let stored = messages.iter().find(|row| row.text == kind).unwrap();
+        assert_eq!(stored.kind, "ASSIGN", "{kind}");
+        assert_eq!(
+            hc.calls.borrow().last().unwrap(),
+            &format!("send worker if_idle=true force=false [ASSIGN] từ manager: {kind}")
+        );
+    }
     Ok(())
 }
 
@@ -636,6 +680,41 @@ fn agent_kill_and_interrupt_require_fresh_opencode_app() -> Result<()> {
     actions::kill(&store, &open, &agent, "t3", 1)?;
     actions::interrupt(&store, &open, &agent, "t3", 2)?;
     assert_eq!(open.calls.borrow().as_slice(), ["kill t3", "interrupt t3"]);
+    Ok(())
+}
+
+#[test]
+fn authorize_refuses_run_callers_for_opencode_targets() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc {
+        apps: vec![("w1".into(), "opencode".into())],
+        ..Default::default()
+    };
+    let caller = Caller::Agent(Some("run:1".into()));
+    term(&store, "w1", "opencode", Some("worker"));
+    let kill = actions::kill(&store, &hc, &caller, "w1", 1).unwrap_err();
+    assert_eq!(kill.to_string(), "headless runs may not kill any terminal");
+    let interrupt = actions::interrupt(&store, &hc, &caller, "w1", 2).unwrap_err();
+    assert_eq!(
+        interrupt.to_string(),
+        "headless runs may not interrupt any terminal"
+    );
+    assert!(hc.calls.borrow().is_empty());
+    let logged: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM actions WHERE actor = 'run:1' AND target = 'w1'
+         AND kind IN ('kill', 'interrupt') AND ok = 0 AND detail LIKE 'từ chối:%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(logged, 2);
+    assert_eq!(
+        store
+            .inbox(true)?
+            .iter()
+            .filter(|item| item.source == "request")
+            .count(),
+        2
+    );
     Ok(())
 }
 
@@ -1575,6 +1654,45 @@ fn done_source_accepts_workflow() {
         agmag::actions::normalize_done_source("Workflow"),
         Some("workflow".into())
     );
+}
+
+#[test]
+fn canonical_kind_accepts_both_spellings() {
+    use agmag::actions::{LEGACY_KINDS, canonical_kind, kind_aliases, kind_to_english};
+
+    for (en, vi) in LEGACY_KINDS {
+        assert_eq!(canonical_kind(en), Some(en));
+        assert_eq!(canonical_kind(&en.to_lowercase()), Some(en));
+        assert_eq!(canonical_kind(vi), Some(en));
+        assert_eq!(canonical_kind(&vi.to_lowercase()), Some(en));
+        assert_eq!(canonical_kind(&format!("  {vi} ")), Some(en));
+    }
+    for unknown in ["REPORTING", "", "BÁO"] {
+        assert_eq!(canonical_kind(unknown), None);
+    }
+    assert_eq!(kind_aliases("FAIL"), ["FAIL", "CHƯA ĐẠT"]);
+    assert!(kind_aliases("other").is_empty());
+    assert_eq!(kind_to_english("CHƯA ĐẠT"), "FAIL");
+    assert_eq!(kind_to_english("other"), "other");
+}
+
+#[test]
+fn done_kind_filter_matches_either_spelling() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let vi = store
+        .open_inbox(Some("t1"), "message", Some("BÁO CÁO"), "legacy report", 1)?
+        .unwrap();
+    let en = store
+        .open_inbox(Some("t1"), "message", Some("REPORT"), "English report", 2)?
+        .unwrap();
+    let filters = actions::DoneFilters {
+        kind: actions::normalize_done_kind("report"),
+        ..Default::default()
+    };
+    let mut done = actions::dismiss_done(&store, vec![], filters, false, false, 10)?.done;
+    done.sort_unstable();
+    assert_eq!(done, [vi, en]);
+    Ok(())
 }
 
 #[test]

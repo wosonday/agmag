@@ -310,7 +310,7 @@ const BYPASS_RULES: &str =
 
 pub fn worker_brief(run: &TaskRun, report_to: &str) -> String {
     let mut out = format!(
-        "You are the worker for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md before starting.\nGate: {}\n{}\nReport: agm send {} --type \"BÁO CÁO\" --task {} \"<summary>\"\nQuestion: agm send {} --type HỎI --task {} \"<question>\"",
+        "You are the worker for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md before starting.\nGate: {}\n{}\nReport: agm send {} --type REPORT --task {} \"<summary>\"\nQuestion: agm send {} --type QUESTION --task {} \"<question>\"",
         run.task_id,
         run.worktree_path,
         run.branch,
@@ -330,7 +330,7 @@ pub fn worker_brief(run: &TaskRun, report_to: &str) -> String {
 
 pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
     let mut brief = format!(
-        "You are the reviewer for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nBase: {}\nHead: {}\nGate: {}\n{}\nPASS: agm send {} --type \"ĐẠT\" --task {} \"<summary>\"\nFAIL: agm send {} --type \"CHƯA ĐẠT\" --task {} \"<summary>\"\nQuestion: agm send {} --type HỎI --task {} \"<question>\"",
+        "You are the reviewer for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nBase: {}\nHead: {}\nGate: {}\n{}\nPASS: agm send {} --type PASS --task {} \"<summary>\"\nFAIL: agm send {} --type FAIL --task {} \"<summary>\"\nQuestion: agm send {} --type QUESTION --task {} \"<question>\"",
         run.task_id,
         run.worktree_path,
         run.branch,
@@ -359,7 +359,7 @@ pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
 
 pub fn docs_brief(run: &TaskRun, report_to: &str) -> String {
     format!(
-        "You are updating docs for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nGate: {}\n{}\nReport: agm send {} --type \"BÁO CÁO\" --task {} \"<summary>\"\nQuestion: agm send {} --type HỎI --task {} \"<question>\"",
+        "You are updating docs for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nGate: {}\n{}\nReport: agm send {} --type REPORT --task {} \"<summary>\"\nQuestion: agm send {} --type QUESTION --task {} \"<question>\"",
         run.task_id,
         run.worktree_path,
         run.branch,

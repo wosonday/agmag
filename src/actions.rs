@@ -2,14 +2,17 @@
 //! Quy tắc của người dùng (2026-11-18): Codex và Claude chỉ bị kill/ngắt khi **người dùng** ra lệnh;
 //! agent (vd Codex quản lý) chỉ được kill/ngắt thợ không phải Codex/Claude (thực tế là OpenCode).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::config::{Config, HARD_PROHIBITED_ACTIONS};
 use crate::hc::{Hc, RunSpec, terminal_row_from};
 use crate::launch::LaunchSpec;
+use crate::runs;
 use crate::store::{ApprovalGrant, MessageRow, Store, TerminalRow};
 
-pub const KINDS: [&str; 7] = ["GIAO", "BÁO CÁO", "LỖI", "HỎI", "CHẶN", "ĐẠT", "CHƯA ĐẠT"];
+pub const KINDS: [&str; 7] = [
+    "ASSIGN", "REPORT", "ERROR", "QUESTION", "BLOCKED", "PASS", "FAIL",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -209,8 +212,8 @@ pub fn revoke_grant(store: &Store, lane: &str, task: &str, action: &str, now: i6
     Ok(())
 }
 
-/// English message types shown in `agm tui`, paired with the stored code (SQLite, forwarded text, `agm send --type`).
-pub const KINDS_EN: [(&str, &str); 7] = [
+/// Canonical English message kinds paired with their legacy Vietnamese codes.
+pub const LEGACY_KINDS: [(&str, &str); 7] = [
     ("ASSIGN", "GIAO"),
     ("REPORT", "BÁO CÁO"),
     ("ERROR", "LỖI"),
@@ -220,21 +223,28 @@ pub const KINDS_EN: [(&str, &str); 7] = [
     ("FAIL", "CHƯA ĐẠT"),
 ];
 
-/// English name of a stored code for display; unknown codes are returned unchanged.
-pub fn kind_to_english(stored: &str) -> &str {
-    KINDS_EN
-        .iter()
-        .find(|(_, vi)| *vi == stored)
-        .map_or(stored, |(en, _)| en)
+/// Resolve an English or Vietnamese message kind to its canonical English name.
+pub fn canonical_kind(input: &str) -> Option<&'static str> {
+    let input = input.trim();
+    let uppercase = input.to_uppercase();
+    LEGACY_KINDS.into_iter().find_map(|(en, vi)| {
+        (en.eq_ignore_ascii_case(input) || vi == input || vi == uppercase).then_some(en)
+    })
 }
 
-/// Stored code for an English type (any letter case). Whole word only: `REPORTING` is not `REPORT`.
-pub fn kind_from_english(word: &str) -> Option<&'static str> {
-    KINDS_EN
-        .iter()
-        .find(|(en, _)| en.eq_ignore_ascii_case(word))
-        .map(|(_, vi)| *vi)
+/// Stored spellings for a canonical kind, English first.
+pub fn kind_aliases(canonical: &str) -> Vec<&'static str> {
+    LEGACY_KINDS
+        .into_iter()
+        .find_map(|(en, vi)| (en == canonical).then(|| vec![en, vi]))
+        .unwrap_or_default()
 }
+
+/// English name of a stored code for display; unknown codes are returned unchanged.
+pub fn kind_to_english(stored: &str) -> &str {
+    canonical_kind(stored).unwrap_or(stored)
+}
+
 const PROTECTED_APPS: [&str; 2] = ["codex", "claude-code"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -419,7 +429,7 @@ pub fn parse_done_selectors(args: &[String]) -> Result<DoneSelectorParse> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoneFilters {
-    /// Canonical stored kind code (e.g. "BÁO CÁO"), if specified.
+    /// Canonical message kind (e.g. "REPORT"), if specified.
     pub kind: Option<String>,
     pub terminal: Option<String>,
     /// One of "message", "context", "rotation", "blocked".
@@ -444,15 +454,9 @@ pub struct DoneReport {
     pub skipped: Vec<DoneSkip>,
 }
 
-/// Normalize a `--kind` filter value (English alias or Vietnamese code) to a stored code.
+/// Normalize a `--kind` filter value to the canonical English name.
 pub fn normalize_done_kind(input: &str) -> Option<String> {
-    if let Some(code) = kind_from_english(input) {
-        return Some(code.to_string());
-    }
-    KINDS
-        .iter()
-        .find(|k| k.eq_ignore_ascii_case(input) || **k == input)
-        .map(|k| (*k).to_string())
+    canonical_kind(input).map(String::from)
 }
 
 /// Validate and normalize a `--source` filter value.
@@ -467,10 +471,12 @@ pub fn normalize_done_source(input: &str) -> Option<String> {
 
 fn done_item_matches_filters(item: &crate::store::InboxRow, filters: &DoneFilters) -> bool {
     if let Some(ref kind) = filters.kind {
+        let expected = kind_to_english(kind);
         let ok = item
             .kind
             .as_deref()
-            .is_some_and(|k| k == kind.as_str() || k.eq_ignore_ascii_case(kind.as_str()));
+            .map(kind_to_english)
+            .is_some_and(|k| k.eq_ignore_ascii_case(expected));
         if !ok {
             return false;
         }
@@ -608,6 +614,7 @@ pub fn format_message(
 
 #[allow(clippy::too_many_arguments)]
 /// Gửi một tin theo mẫu §3.2. Đích `user` → hộp thư. Tin luôn được ghi lại, kể cả khi gửi thất bại.
+/// Tin từ hoặc đến headless run được ghi qua `runs`.
 pub fn send(
     store: &Store,
     hc: &dyn Hc,
@@ -618,11 +625,22 @@ pub fn send(
     text: &str,
     now: i64,
 ) -> Result<MessageRow> {
-    if !KINDS.contains(&kind) {
+    let Some(kind) = canonical_kind(kind) else {
         bail!(
             "loại tin '{kind}' không hợp lệ; dùng một trong: {}",
             KINDS.join(", ")
         );
+    };
+    if from.starts_with("run:") {
+        let id =
+            runs::parse_run_party(from).ok_or_else(|| anyhow!("invalid run sender '{from}'"))?;
+        return runs::send_from_run(store, id, to, kind, task, text, now);
+    }
+    if to == "parent" {
+        bail!("'parent' only works inside a headless run");
+    }
+    if let Some(id) = runs::parse_run_party(to) {
+        return runs::record_to_run(store, from, id, kind, task, text, now);
     }
     let to_user = to == "user";
     let body = format_message(from, kind, task, text, to_user);
@@ -681,6 +699,15 @@ pub fn reply(store: &Store, hc: &dyn Hc, inbox_id: i64, text: &str, now: i64) ->
     let Some(term) = item.terminal.as_deref() else {
         bail!("mục #{inbox_id} không gắn với terminal nào để trả lời")
     };
+    if term.starts_with("run:") {
+        let Some(id) = runs::parse_run_party(term) else {
+            bail!("headless run '{term}' cannot read replies");
+        };
+        bail!(
+            "{term} is a headless run and cannot read replies; re-dispatch it with your answer: {} --note \"…\"",
+            runs::retake_hint(id)
+        );
+    }
     if term == "agent" {
         bail!(
             "mục #{inbox_id} do một agent không rõ terminal gửi qua MCP — không có terminal để trả lời; dùng `agm done {inbox_id}` để đóng"
@@ -1215,14 +1242,14 @@ fn authorize(
     verb: &str,
     now: i64,
 ) -> Result<()> {
-    let fresh = fresh_app(hc, target);
-    let app = fresh.clone().or_else(|| stored_app(store, target));
-    let shown = app.clone().unwrap_or_else(|| "không rõ app".into());
-    let fresh_shown = fresh.clone().unwrap_or_else(|| "không rõ app".into());
+    let is_run = matches!(caller, Caller::Agent(Some(name)) if name.starts_with("run:"));
+    let fresh = if is_run { None } else { fresh_app(hc, target) };
+    let fresh_shown = fresh.as_deref().unwrap_or("không rõ app");
     let who = caller_name(caller);
     let refusal = match caller {
         Caller::User { confirmed: false } => Some("cần xác nhận (trả lời y)".to_string()),
         Caller::User { confirmed: true } => None,
+        Caller::Agent(_) if is_run => Some(format!("headless runs may not {verb} any terminal")),
         // Agent: chỉ dựa vào phân loại mới từ `hc get`; app đã lưu không được cấp quyền.
         Caller::Agent(_) => match fresh.as_deref() {
             Some(a) if AGENT_KILLABLE_APPS.contains(&a) => None,
@@ -1247,6 +1274,12 @@ fn authorize(
             now,
         )?;
         if matches!(caller, Caller::Agent(_)) {
+            let app = if is_run {
+                None
+            } else {
+                fresh.or_else(|| stored_app(store, target))
+            };
+            let shown = app.as_deref().unwrap_or("không rõ app");
             store.open_inbox(
                 Some(target),
                 "request",

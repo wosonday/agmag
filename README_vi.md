@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.6.1** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.9.0** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.6.1
+agm --version                   # agm 0.9.0
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -163,13 +163,15 @@ Lệnh trong TUI (gõ rồi Enter):
 | `show 1` | In đầy đủ mục hộp thư 1 |
 | `quit` | Thoát |
 
-Mỗi lệnh vẫn nhận chữ cái đầu làm phím tắt (`r`, `d`, `s`, `c`, `i`, `k`, `p`, `q`). Loại tin cho `send`: `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL` (không phân biệt hoa/thường). Mã tiếng Việt cũ (`GIAO`, `BÁO CÁO`, `LỖI`, `HỎI`, `CHẶN`, `ĐẠT`, `CHƯA ĐẠT`) vẫn dùng được trong TUI; tin vẫn được lưu và chuyển đi với mã tiếng Việt, `agm send --type` không đổi.
+Mỗi lệnh vẫn nhận chữ cái đầu làm phím tắt (`r`, `d`, `s`, `c`, `i`, `k`, `p`, `q`). Loại tin cho `send`: `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL` (không phân biệt hoa/thường). Tin được lưu và chuyển đi với mã tiếng Anh; mã tiếng Việt của agm < 0.9 (`GIAO`, `BÁO CÁO`, `LỖI`, `HỎI`, `CHẶN`, `ĐẠT`, `CHƯA ĐẠT`) vẫn được nhận và lưu thành mã tiếng Anh tương ứng.
 
 Cột TERMINALS: chấm `●` tô màu theo trạng thái (xanh lá working, xanh ngọc idle/done, đỏ blocked, vàng đã bàn giao, xám đã thoát), sau đó là tên terminal, rút gọn còn 12 ký tự (không có tên thì hiện địa chỉ; lệnh nhận cả hai). `agent` là CLI, `model`/`effort` lấy từ log phiên đã ghép (Codex `effort`, Claude Code `effort`, variant của OpenCode, hậu tố tên model agy như `-high`), `where` là vị trí trong herdr giống `hc ls` (`MATHY-AI / 1`, `agmag / agm-ceo`); không có thì hiện tên thư mục làm việc. `last msg` là tin gần nhất liên quan tới terminal, ghi bằng tiếng Anh: `→ REPORT` là terminal đã gửi báo cáo, `← ASSIGN` là terminal vừa nhận việc. Màu giống RECENT MESSAGES (xanh ngọc ASSIGN, xanh lá REPORT/PASS, vàng QUESTION, đỏ ERROR/FAIL, đỏ đậm BLOCKED).
 
 Bảng điều khiển in đầy đủ mọi dòng (không cắt theo chiều cao pane); lướt chuột lên để xem phần trên. Mỗi lần vẽ lại sẽ xoá màn hình và lịch sử cuộn trước, nên không có khung cũ bị in lặp; và chỉ vẽ lại khi dữ liệu thay đổi hoặc sau khi bạn gõ lệnh, để lúc đang lướt lên đọc không bị kéo xuống mỗi lần làm mới. Chỉ hiện tối đa 3 bảng tự chọn (mặc định `quota terminals inbox`) cùng RECENT MESSAGES luôn ghim ngay trên thanh lệnh. Bề rộng pane được tự nhận; `COLUMNS` dùng để ghi đè (giới hạn 60–200). Tên, đường dẫn và tin nhắn dài được rút gọn theo bề rộng đó. Unicode được đo theo số cột terminal, không cắt giữa một cụm ký tự; chuỗi điều khiển terminal trong dữ liệu được loại bỏ. Việc rút gọn chỉ ảnh hưởng hiển thị, không đổi tin nhắn đã lưu hay đích thao tác.
 
-`view workflows` thêm bảng WORKFLOWS với các lượt chạy workflow đang hoạt động: đầu việc, tier, số lần thử, trạng thái, terminal và tuổi; dòng đầu của lỗi `needs_attention`/`paused` được in ngay bên dưới mỗi lượt. Bảng gọn ở cả 60 và 110 cột, và có dòng gợi ý khi chưa có lượt chạy nào.
+`view workflows` thêm bảng WORKFLOWS với các lượt chạy workflow đang hoạt động (đầu việc, tier, số lần thử, trạng thái, terminal và tuổi; dòng đầu của lỗi `needs_attention`/`paused` in ngay bên dưới mỗi lượt) và các lượt chạy headless trong 24 giờ (`run:<id>`, tool, model, trạng thái, tuổi). Bảng gọn ở cả 60 và 110 cột, và có dòng gợi ý khi chưa có lượt chạy nào. Lệnh `run [<id>]` liệt kê các lượt chạy hoặc in prompt cùng tin nhắn của một lượt.
+
+Tin cũ hơn `[tui].messages_max_age_h` (mặc định 72 giờ, `0` = không ẩn) được ẩn sau một dòng thông báo như `2 older than 72h hidden · a: show all`; nhấn `a` trên panel Messages (hoặc gõ `msgs all|recent`) để xem lại. `agm tui --plain` cũng ẩn tin cũ.
 
 ### Xem theo dự án (`cd`)
 
@@ -202,7 +204,7 @@ TUI hiển thị bằng tiếng Anh có màu sắc ANSI, cảnh báo **đỏ** k
 | Vào xem / gõ trực tiếp | `hc attach t5`, `hc read t5` |
 | Chạy lệnh, test nền (không phải agent) | `hc run --bg …`, `hc exec …` |
 | **Giao việc cho thợ** (sinh agent theo đầu việc) | `agm spawn worker-mid --task login-7 -- "…"` |
-| **Gửi tin cho agent** | `agm send w-login-7-1 --type GIAO --task login-7 "…"` |
+| **Gửi tin cho agent** | `agm send w-login-7-1 --type ASSIGN --task login-7 "…"` |
 | **Trả lời agent đang hỏi / xin quyền** | `agm reply 1 "có"` (hoặc `r` trong TUI) |
 | **Dừng agent** | `agm kill t5` (có bảo vệ; `hc kill` thì không) |
 | Xem token, hạn mức, ai đang chờ bạn | `agm quota / ls / cost / inbox / tui` |
@@ -220,8 +222,8 @@ Thêm đoạn này vào `AGENTS.md` (Codex, OpenCode đọc) và `CLAUDE.md` (Cl
 
 ```markdown
 ## Liên lạc qua agmag
-- Gửi tin cho agent khác: `agm send <tên-terminal> --type GIAO|BÁO CÁO|LỖI|HỎI|CHẶN|ĐẠT|CHƯA ĐẠT --task <ID> "<nội dung ngắn>"`
-- Cần người dùng quyết định: `agm send user --type HỎI --task <ID> "<câu hỏi>"` (vào hộp thư của người dùng)
+- Gửi tin cho agent khác: `agm send <tên-terminal> --type ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL --task <ID> "<nội dung ngắn>"`
+- Cần người dùng quyết định: `agm send user --type QUESTION --task <ID> "<câu hỏi>"` (vào hộp thư của người dùng)
 - Xem hộp thư (Codex quản lý): `agm inbox --json`
 - Không dùng `agm kill` với phiên Codex/Claude — chỉ người dùng được làm việc đó.
 ```
@@ -244,7 +246,7 @@ claude mcp add -s user agm -- agm mcp
 
 | Tool | Việc |
 |---|---|
-| `agm_send` | Gửi tin có ghi lại (`kind`: `ASSIGN\|REPORT\|ERROR\|QUESTION\|BLOCKED\|PASS\|FAIL`; vẫn nhận mã tiếng Việt) |
+| `agm_send` | Gửi tin có ghi lại (`kind`: `ASSIGN\|REPORT\|ERROR\|QUESTION\|BLOCKED\|PASS\|FAIL`; mã tiếng Việt của agm < 0.9 vẫn được nhận). Trong một lượt chạy, `to: "parent"` trỏ về terminal điều phối |
 | `agm_inbox` | Đọc hộp thư |
 | `agm_ps` | Liệt kê terminal của herdr-core |
 | `agm_quota` | Hạn mức gói như đang lưu trong DB, do `agm daemon` giữ mới (không quét log, không refresh) |
@@ -280,6 +282,8 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 | `agm sys` | Tải máy hiện tại: CPU % kèm lưới **từng nhân logic** (`#0 ██████▏░ 76%`, dòng CPU ghi nhân bận nhất và số nhân rảnh), RAM (và swap), từng ổ đĩa (đã dùng/còn trống, đọc/ghi mỗi giây) và **cây tiến trình** của từng agent (`claude-code`, `codex`, `opencode`, `agy`; app desktop là `claude-app`, `codex-app`, `agy-app`): số tiến trình, RAM, % CPU toàn máy, kèm hàng **Σ SUM**. Báo cáo có màu gồm ba phần (MACHINE · DISKS · AGENTS), mở đầu bằng dòng đánh giá tải: xanh `● OK` (còn chỗ mở thêm thợ), vàng `● BUSY` (CPU hoặc RAM ≥ 60%), đỏ `● HIGH LOAD` (≥ 85%, tạm dừng mở thợ) và `⚠ <ổ> nearly full` khi ổ đầy từ 90%. Mỗi agent giữ màu như bảng TERMINALS và có thanh tỉ lệ RAM. Mất khoảng 1–1,5 giây (CPU % cần hai lần đo, cộng thời gian quét bảng tiến trình); không lưu gì. `--json` cho agent, `NO_COLOR=1` để in không màu. `--check` in `ok` / `ok (warn: …)` / `busy: …`: mã thoát **0** (kể cả có cảnh báo) hoặc **7** khi busy; `--samples N` đổi số lần đo CPU cho một lần kiểm tra (CPU chỉ để cảnh báo) |
 | `agm tui [--refresh 2]` | Bảng điều khiển. Thanh tiêu đề luôn hiện `cpu · ram · ổ đầy nhất` (xanh < 60%, vàng < 85%, đỏ); `view system` thêm bảng SYSTEM đầy đủ, mỗi nhân một cột màu (`┊ cores ▆▃▆▅▅▅`) |
 | `agm ps [--all]` | Terminal của herdr-core mà agm biết |
+| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Bản ghi lượt chạy headless: `start` in id và gửi ASSIGN cho terminal cha, `finish` ghi kết quả có thẩm quyền, `show` in prompt và tin nhắn, `retake` giao lại kèm ghi chú, `cancel --batch` dừng loạt trước thợ kế tiếp. `scripts/agm-run.sh one\|tasks\|retake` chạy thợ theo từng bước và báo qua agm |
+| `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Xóa tin cũ và mục hộp thư đã xử lý (chỉ người dùng, xác nhận `y`; giữ mục hộp thư còn mở và tin của lượt chạy/workflow đang hoạt động) |
 | `agm inbox [--all]` • `agm reply <#> <text>` • `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Hộp thư; trả lời câu hỏi của agent; đóng một hoặc nhiều mục |
 | `agm send <đích> --type <LOẠI> [--task ID] <tin>` | Gửi tin có ghi lại; đích `user` → hộp thư |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <đối số…>` | Sinh agent (`hc run --bg --outlive-parent`), giữ nguyên từng đối số sau `--`; nếu `<template>` là template của hc, các đối số được gộp thành một chuỗi nhiệm vụ. Trên Windows, khi `hc run <template>` lỗi `cannot start "sh"`, agm dự phòng chạy thẳng `command:` của template và gửi thân template cùng nhiệm vụ vào terminal; nếu không gửi được brief đó (agent chưa sẵn sàng sau 20 giây, terminal đã thoát), brief vào hộp thư (`brief_failed`), địa chỉ vẫn được in và agm thoát mã **3** — terminal vẫn chạy, nên không dọn worktree và không spawn lại. Kiểm `max_workers`, ngân sách và sức khỏe máy: RAM/đĩa quá ngưỡng → từ chối (`machine busy: …`), CPU cao chỉ cảnh báo. `--ignore-health` chỉ có tác dụng với người dùng ở TTY — MCP/workflow/xoay vòng không bao giờ bypass được; xem verdict bằng `agm sys --check` |
@@ -377,6 +381,9 @@ price = { input = 3.0, cache_read = 0.3, cache_write = 3.75, output = 15.0 }   #
 
 [aliases]
 "opus" = "claude-opus-5-5"
+
+[tui]
+messages_max_age_h = 72         # ẩn tin cũ hơn số giờ này trong TUI; 0 = không ẩn
 
 [policy]
 max_workers = 3                 # số thợ chạy cùng lúc tối đa

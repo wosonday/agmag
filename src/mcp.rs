@@ -53,14 +53,21 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
+/// Kinds `agm_send` accepts: English first, then the legacy Vietnamese aliases, so schema-validating
+/// clients do not reject the aliases the description promises.
+fn send_kind_enum() -> Vec<&'static str> {
+    let legacy = crate::actions::LEGACY_KINDS.map(|(_, vi)| vi);
+    crate::actions::KINDS.into_iter().chain(legacy).collect()
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "agm_send",
-            "Send a message to a terminal, or to the user's inbox with to=\"user\". The sender is this agent's terminal, never the user.",
+            "Send a message to a terminal or address the user with to=\"user\". Inside a headless run, to=\"parent\" records a message to the orchestrator, and only QUESTION or BLOCKED messages to the user open inbox items. Kinds: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL (Vietnamese codes of agm < 0.9 are also accepted).",
             json!({
                 "to": {"type": "string"},
-                "kind": {"type": "string", "enum": ["ASSIGN", "REPORT", "ERROR", "QUESTION", "BLOCKED", "PASS", "FAIL"]},
+                "kind": {"type": "string", "enum": send_kind_enum()},
                 "task": {"type": "string"},
                 "text": {"type": "string"},
             }),
@@ -255,17 +262,10 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
             let kind = req_str(args, "kind")?;
             let task = opt_str(args, "task")?;
             let text = req_str(args, "text")?;
-            let stored = crate::actions::kind_from_english(kind)
-                .or_else(|| crate::actions::KINDS.iter().copied().find(|k| *k == kind))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "loại tin '{kind}' không hợp lệ; dùng một trong: ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL"
-                    )
-                })?;
             // Người gửi luôn là terminal gọi hoặc "agent"; không bao giờ là "user".
             let from = mcp_actor(ctx);
             let now = (ctx.clock)();
-            let row = crate::actions::send(ctx.store, ctx.hc, from, to, stored, task, text, now)?;
+            let row = crate::actions::send(ctx.store, ctx.hc, from, to, kind, task, text, now)?;
             if row.status == "failed" {
                 // Giống CLI: gửi thất bại thì báo lỗi, không báo thành công.
                 return Err(anyhow::anyhow!(
@@ -598,21 +598,28 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
     let id = msg.get("id")?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let run_caller = ctx
+        .caller_terminal
+        .as_deref()
+        .is_some_and(|party| party.starts_with("run:"));
     Some(match method {
         "initialize" => {
             let want = params.get("protocolVersion").and_then(Value::as_str);
             let ver = want
                 .filter(|v| PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
+            let mut capabilities = json!({
+                "tools": {"listChanged": false},
+                "resources": {"subscribe": false, "listChanged": false},
+            });
+            if !run_caller {
+                capabilities["prompts"] = json!({"listChanged": false});
+            }
             ok(
                 id,
                 json!({
                     "protocolVersion": ver,
-                    "capabilities": {
-                        "tools": {"listChanged": false},
-                        "resources": {"subscribe": false, "listChanged": false},
-                        "prompts": {"listChanged": false},
-                    },
+                    "capabilities": capabilities,
                     "serverInfo": {"name": "agm", "version": env!("CARGO_PKG_VERSION")},
                 }),
             )
@@ -650,8 +657,8 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
             )
         }),
         "resources/read" => resources_read(ctx, id, &params),
-        "prompts/list" => prompts_list(ctx, id),
-        "prompts/get" => prompts_get(ctx, id, &params),
+        "prompts/list" if !run_caller => prompts_list(ctx, id),
+        "prompts/get" if !run_caller => prompts_get(ctx, id, &params),
         _ => err(id, -32601, &format!("method not found: {method}")),
     })
 }

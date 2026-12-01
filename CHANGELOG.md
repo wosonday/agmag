@@ -2,9 +2,28 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-01
+
 ### Thêm mới
 
 - `agm tui`: thanh tab được trang trí: mỗi tab có biểu tượng (`⌂ ◔ ∑ ▣ $ ✉ ⚙ ⇄ ≡`), đệm 1 ô hai bên và nằm sát nhau (không hiện số phím tắt; phím `1`–`9` vẫn chuyển tab); số đếm trên tab Terminals (agent đang chạy), Inbox (mục đang mở, đỏ đậm khi có mục chờ người dùng trả lời) và Workflows (lượt chưa kết thúc); tab sáng lên và gạch chân khi rê chuột. Cửa sổ hẹp thì rút gọn tên, rồi chỉ còn biểu tượng. `AGM_ASCII=1` không có biểu tượng.
+- Bản ghi lượt chạy headless (`opencode run`, `codex exec`, `copilot -p`): `agm run start|finish|ls|show|prompt|cancel|check`, bảng `headless_runs` (schema CSDL v9) lưu tool, model, worktree, plan, task, terminal cha, toàn bộ prompt, trạng thái, mã thoát, commit và số test trước/sau. `agm run start --retake-of <id> [--note …]` giao lại một yêu cầu (kèm câu trả lời của người dùng); `agm run cancel --batch` dừng loạt chạy trước thợ kế tiếp.
+- Danh tính lượt chạy: khi có `AGM_RUN_ID`, `agm send` (CLI và MCP) ghi người gửi là `run:<id>`; đích `parent` trỏ về terminal điều phối. Tin từ/tới lượt chạy chỉ được ghi lại, không bao giờ gõ vào terminal nào; chỉ `QUESTION`/`BLOCKED` gửi `user` mới vào hộp thư.
+- Kết quả có thẩm quyền do runner ghi: `REPORT` khi commit (sha, số test trước→sau), `ERROR` khi gate fail (đuôi log), `BLOCKED` "STOP" vào hộp thư khi mọi model đều thất bại.
+- Script `scripts/agm-run.sh` (`one`, `tasks`, `retake`) thay runner tạm: chạy từng task của plan qua chuỗi model, gate fmt/clippy/test, yêu cầu số `#[test]` tăng, commit, và báo mọi bước vào agm.
+- `agm tui`: ẩn tin cũ hơn `[tui].messages_max_age_h` (mặc định 72, `0` = không ẩn) với một dòng thông báo; phím `a` trên panel Messages hoặc lệnh `msgs [all|recent]` để xem lại. `--plain` cũng ẩn tin cũ.
+- `agm tui`: phần Workflows liệt kê các lượt chạy headless (đang chạy và kết thúc trong 24 giờ); lệnh `run [<id>]` hiện chi tiết.
+- `agm messages prune --older-than <N>d` (tối thiểu 24h, `--dry-run` để xem trước): chỉ người dùng ở terminal tương tác, luôn hỏi y/N; giữ mục hộp thư còn mở và tin của lượt chạy/workflow đang hoạt động; chỉ mục FTS luôn khớt.
+
+### Thay đổi
+
+- Loại tin lưu trong CSDL chuyển hẳn sang tiếng Anh: `ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL`. Migration v9 đổi tin và mục hộp thư cũ; mã tiếng Việt (`GIAO`, `BÁO CÁO`, …) vẫn được nhận khi nhập và khi đọc. Brief của workflow, kỹ năng built-in và tài liệu harness dùng mã tiếng Anh.
+- Lượt chạy headless (`AGM_RUN_ID`) chỉ được dùng các lệnh đọc và `agm send`; không bao giờ kill/interrupt, spawn, duyệt, dọn dẹp hay xóa tin; MCP của lượt chạy luôn ở vai `worker`.
+- Bản agm cũ hơn 0.9.0 từ chối `providers.toml` có bảng `[tui]`.
+
+### Sửa lỗi
+
+- `agm send --type REPORT` (và các mã tiếng Anh khác) từ CLI không còn bị từ chối; trước đây chỉ MCP và TUI nhận mã tiếng Anh.
 
 ## [0.8.2] - 2026-12-01
 

@@ -4,8 +4,9 @@ use agmag::store::Store;
 #[cfg(windows)]
 use agmag::sysmon::volume_id;
 use agmag::sysmon::{
-    AgentLoad, CpuStats, DiskStats, MemStats, ProcInfo, SysStats, agent_of, attribute, average,
-    health_verdict, human_bytes, merge_disks, pct,
+    AgentLoad, CpuStats, DiskStats, LOAD_HIGH_PCT, LOAD_WARN_PCT, Load, MemStats, ProcInfo,
+    SysStats, agent_of, attribute, average, health_verdict, human_bytes, load_level, load_verdict,
+    merge_disks, pct,
 };
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -461,6 +462,24 @@ fn health_policy() -> Policy {
 
 fn disk_with_free_gb(free_gb: u64) -> DiskStats {
     DiskStats::new("C:\\", "NTFS", 100 * GB, free_gb * GB, false)
+}
+
+#[test]
+fn load_level_thresholds() {
+    assert_eq!(LOAD_WARN_PCT, 60.0);
+    assert_eq!(LOAD_HIGH_PCT, 85.0);
+    assert_eq!(load_level(59.9), Load::Ok);
+    assert_eq!(load_level(60.0), Load::Busy);
+    assert_eq!(load_level(84.9), Load::Busy);
+    assert_eq!(load_level(85.0), Load::High);
+    assert_eq!(load_level(100.0), Load::High);
+}
+
+#[test]
+fn load_verdict_uses_the_busiest() {
+    assert_eq!(load_verdict(Some(10.0), Some(70.0)), Some(Load::Busy));
+    assert_eq!(load_verdict(Some(90.0), None), Some(Load::High));
+    assert_eq!(load_verdict(None, None), None);
 }
 
 #[test]

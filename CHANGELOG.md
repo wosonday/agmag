@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-01
+
+### Thêm mới
+
+- `agm tui`: thanh tab trên cùng (`Overview` + một tab cho mỗi phần: Quota, Usage, Terminals, Budgets, Inbox, System, Workflows, Messages). Bấm chuột vào tab, phím `[`/`]` (khi đang chọn một panel hoặc dòng lệnh trống), `1`–`9` (khi đang chọn một panel), `Esc` để về Overview, hoặc lệnh `tab <tên>` (chấp nhận tiền tố và số). Overview giữ nguyên; các tab khác hiển thị một phần trên toàn màn hình. `view …` vẫn chọn các phần của Overview và chuyển về Overview.
+- `agm tui`: một dòng trạng thái máy ở bên phải thanh tab (`● OK  cpu 23%  ram 61%  C: 78%`, cùng ngưỡng 60/85% với `--plain`), tự rút gọn khi cửa sổ hẹp; bấm vào để mở tab System.
+- Bảng Terminals có cột `dir` (thư mục làm việc; thư mục home hiện là `~`, đường dài được rút gọn từ bên trái); tab Terminals hiện đường dẫn dài hơn.
+- Lệnh `mouse` trong `agm tui` (cả thanh `:` của board): bật lại chuột và hiện trạng thái (chế độ console, số lần tự khôi phục); `mouse off` / `mouse on`.
+
+### Sửa lỗi
+
+- Chuột trong `agm tui` và `agm board` không còn mất giữa chừng (bấm chuột thành bôi đen chữ như khi giữ Shift): tiến trình con không còn dùng chung stdin của console (`opencode api GET /api/model`), và ứng dụng tự kiểm tra rồi khôi phục chế độ console (raw mode + chuột) sau mỗi lần làm mới, sau lệnh, khi đổi kích thước cửa sổ và khi chuyển màn hình.
+
 ## [0.8.1] - 2026-12-01
 
 ### Thêm mới

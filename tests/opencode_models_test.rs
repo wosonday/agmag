@@ -228,6 +228,20 @@ fn load_with_returns_catalog_from_cli_json() -> anyhow::Result<()> {
 }
 
 #[test]
+fn load_with_gives_the_child_a_closed_stdin() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // CI may already provide null stdin. The source test catches inheritance in that case.
+    #[cfg(windows)]
+    let body = format!("set /p X=\r\n{OK_CATALOG_BODY}");
+    #[cfg(unix)]
+    let body = format!("if [ -t 0 ]; then exit 3; fi\n{OK_CATALOG_BODY_UNIX}");
+    let bin = fake_cli(tmp.path(), "fake-closed-stdin", &body);
+    let catalog = agmag::opencode_models::load_with(bin.to_str().unwrap())?;
+    assert_eq!(catalog.context("opencode-go/fixture-kimi"), Some(1_000_000));
+    Ok(())
+}
+
+#[test]
 fn load_with_bails_within_deadline_when_cli_holds_stdout() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = fake_cli(tmp.path(), "fake-hang", HANG_BODY);

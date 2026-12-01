@@ -152,6 +152,33 @@ pub fn pct(part: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| part.min(total) as f64 * 100.0 / total as f64)
 }
 
+/// Shared load thresholds (percentage): the text dashboard header, `agm sys` and the TUI sys line all agree.
+pub const LOAD_WARN_PCT: f64 = 60.0;
+pub const LOAD_HIGH_PCT: f64 = 85.0;
+
+/// Load band for a percentage reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    Ok,
+    Busy,
+    High,
+}
+
+pub fn load_level(pct: f64) -> Load {
+    if pct >= LOAD_HIGH_PCT {
+        Load::High
+    } else if pct >= LOAD_WARN_PCT {
+        Load::Busy
+    } else {
+        Load::Ok
+    }
+}
+
+/// Verdict over readings that may be missing: the busiest present value decides, `None` when all are missing.
+pub fn load_verdict(cpu: Option<f64>, ram: Option<f64>) -> Option<Load> {
+    cpu.into_iter().chain(ram).reduce(f64::max).map(load_level)
+}
+
 /// Binary units like Windows Task Manager / Explorer (1 GB = 1024³ bytes).
 pub fn human_bytes(n: u64) -> String {
     const K: f64 = 1024.0;

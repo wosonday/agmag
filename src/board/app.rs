@@ -13,12 +13,15 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 
+use super::appcmd::{AppCmd, MouseArg, parse_app_command};
 use super::cmd::{Dispatched, NoteKind, Outcome};
 use super::global::{
     CmdKey, Focus, GEffect, GlobalData, GlobalState, LAYOUT_SETTING_KEY, LayoutOverride, Popup,
 };
 use super::global_view;
+use super::mouse::{self, Reassert};
 use super::state::{Mode, Panel};
+use super::topbar::ViewTab;
 use super::{BoardKeyResult, BoardScreen, theme};
 use crate::config::Config;
 use crate::dashboard::{self, Section};
@@ -76,6 +79,7 @@ enum AppAction {
     Stay,
     /// Refresh the global data (and with it the selections) before drawing again.
     Refresh,
+    Mouse(MouseArg),
     OpenBoard(ProjectKey),
     Quit,
 }
@@ -98,6 +102,8 @@ const OVERVIEW_HELP: &str = "overview help
 click focus/select · wheel scroll · double-click open board / prefill reply
 drag a border to resize · double-click a border resets it · `layout reset` clears all
 Shift+drag selects text · AGM_MOUSE=0 disables mouse capture
+mouse: `mouse` re-arms capture and shows its state · `mouse off` / `mouse on`
+tabs: click a tab · [ ] previous/next · 1-9 on a panel · `tab <name>` · esc back to Overview
 tab panels · ↑↓ select · ⏎ open · r reply · d done · s send · t theme · ? help · q quit";
 
 /// Runs the app until the user quits. `dispatch` runs one command line (shared with `--plain`).
@@ -116,6 +122,7 @@ pub fn run_app(
         .and_then(|s| theme::ThemeName::parse(&s))
         .unwrap_or_default();
     let mut state = GlobalState::new(theme_name);
+    state.home = dirs::home_dir().map(|p| p.to_string_lossy().into_owned());
     state.layout = saved_layout(store)?;
     let mut data = GlobalData {
         view: initial_view,
@@ -142,6 +149,7 @@ pub fn run_app(
             {
                 board.refresh(store, cfg, super::clock_ms());
             }
+            mouse::reassert(Reassert::Tick);
             draw(
                 &mut terminal,
                 &mut screen,
@@ -178,6 +186,10 @@ pub fn run_app(
                         } else {
                             match handle_global_key(key, store, &mut state, &mut data, dispatch) {
                                 AppAction::Stay => Next::Redraw,
+                                AppAction::Mouse(arg) => {
+                                    state.note = Some(run_mouse_command(arg));
+                                    Next::Redraw
+                                }
                                 AppAction::Refresh => {
                                     // Commands change what the snapshot holds (done, kill, reply):
                                     // reload before the next key can act on a stale row, keeping
@@ -189,6 +201,7 @@ pub fn run_app(
                                         &mut data,
                                         super::clock_ms(),
                                     );
+                                    mouse::reassert(Reassert::Command);
                                     Next::Redraw
                                 }
                                 AppAction::Quit => Next::Quit,
@@ -208,17 +221,20 @@ pub fn run_app(
                                     ascii,
                                 )?;
                             }
-                            Next::Restart => break,
+                            Next::Restart => {
+                                mouse::reassert(Reassert::Command);
+                                break;
+                            }
                             Next::Global(board_theme) => {
                                 // `q` / `esc` in the board returns to the global screen, never out
                                 // of the app (builder-check answer 5). `t` in the board applies to
                                 // the whole app, so the global screen adopts its theme.
                                 screen = Screen::Global;
                                 state.theme = board_theme;
-                                state.focus = Focus::CmdLine;
                                 board_cmd_focus = false;
                                 data.output = None;
                                 state.output_scroll = 0;
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                             Next::Board(key) => {
@@ -229,6 +245,7 @@ pub fn run_app(
                                     Some(key),
                                     state.theme,
                                 )));
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                         }
@@ -257,7 +274,10 @@ pub fn run_app(
                                     ascii,
                                 )?;
                             }
-                            Next::Restart => break,
+                            Next::Restart => {
+                                mouse::reassert(Reassert::Command);
+                                break;
+                            }
                             Next::Global(board_theme) => {
                                 screen = Screen::Global;
                                 state.theme = board_theme;
@@ -265,6 +285,7 @@ pub fn run_app(
                                 board_cmd_focus = false;
                                 data.output = None;
                                 state.output_scroll = 0;
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                             Next::Board(key) => {
@@ -275,18 +296,22 @@ pub fn run_app(
                                     Some(key),
                                     state.theme,
                                 )));
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                         }
                     }
-                    Event::Resize(_, _) => draw(
-                        &mut terminal,
-                        &mut screen,
-                        &state,
-                        &data,
-                        board_cmd_focus,
-                        ascii,
-                    )?,
+                    Event::Resize(_, _) => {
+                        mouse::reassert(Reassert::Resize);
+                        draw(
+                            &mut terminal,
+                            &mut screen,
+                            &state,
+                            &data,
+                            board_cmd_focus,
+                            ascii,
+                        )?;
+                    }
                     _ => {}
                 }
             }
@@ -391,6 +416,30 @@ fn save_layout(store: &Store, state: &mut GlobalState, text: &str) {
     });
 }
 
+fn run_mouse_command(arg: MouseArg) -> (NoteKind, String) {
+    let result = match arg {
+        MouseArg::Rearm => mouse::rearm(),
+        MouseArg::On => mouse::set_mouse(true),
+        MouseArg::Off => mouse::set_mouse(false),
+    };
+    match result {
+        Ok(()) => (NoteKind::Ok, mouse::status().describe()),
+        Err(err) => (NoteKind::Err, format!("mouse: {err}")),
+    }
+}
+
+fn tab_list_note(tab: ViewTab) -> (NoteKind, String) {
+    let names = ViewTab::ALL.map(ViewTab::name).join(" ");
+    (NoteKind::Ok, format!("tabs: {names} (now: {})", tab.name()))
+}
+
+pub(crate) fn switches_to_overview(line: &str) -> bool {
+    matches!(
+        dashboard::parse_command(line),
+        Ok(dashboard::TuiCmd::View(Some(_)))
+    )
+}
+
 /// One key on the global screen: `GlobalState::on_key` plus what only the loop can do (dispatch,
 /// persisting the theme, closing the Output panel, quitting).
 fn handle_global_key(
@@ -403,12 +452,42 @@ fn handle_global_key(
     // The Output panel closes on `esc` as well as on the next command (builder-check answer 1).
     // Windows emits a Release for every key; only Press/Repeat may act.
     if key.kind != KeyEventKind::Release && key.code == KeyCode::Esc && state.popup.is_none() {
-        data.output = None;
         state.output_scroll = 0;
+        if data.output.take().is_some() {
+            return AppAction::Stay;
+        }
+        if state.cmd.text.is_empty() && state.tab != ViewTab::Overview {
+            state.set_tab(ViewTab::Overview, data);
+            return AppAction::Stay;
+        }
     }
     match state.on_key(key, data) {
         GEffect::None => AppAction::Stay,
         GEffect::Run(line) => {
+            match parse_app_command(&line) {
+                Some(Ok(AppCmd::Mouse(arg))) => {
+                    data.output = None;
+                    state.output_scroll = 0;
+                    state.note = None;
+                    return AppAction::Mouse(arg);
+                }
+                Some(Ok(AppCmd::Tab(tab))) => {
+                    data.output = None;
+                    state.output_scroll = 0;
+                    state.note = if let Some(tab) = tab {
+                        state.set_tab(tab, data);
+                        None
+                    } else {
+                        Some(tab_list_note(state.tab))
+                    };
+                    return AppAction::Stay;
+                }
+                Some(Err(text)) => {
+                    state.note = Some((NoteKind::Err, text));
+                    return AppAction::Stay;
+                }
+                None => {}
+            }
             // `layout reset` belongs to the overview itself (T3): it clears the drag overrides
             // and saves the empty layout, without reaching the shared command dispatcher.
             if line.split_whitespace().eq(["layout", "reset"]) {
@@ -424,6 +503,9 @@ fn handle_global_key(
             let quit = dispatched.outcome == Outcome::Quit;
             let refresh = effect_requests_refresh(&dispatched.outcome);
             let board = apply_dispatched(state, data, dispatched);
+            if switches_to_overview(&line) {
+                state.set_tab(ViewTab::Overview, data);
+            }
             if quit {
                 AppAction::Quit
             } else if let Some(key) = board {
@@ -670,6 +752,19 @@ fn run_board_dispatch(
     board_cmd_focus: &mut bool,
     dispatch: &mut dyn FnMut(&str) -> Dispatched,
 ) -> Next {
+    if let Some(command) = parse_app_command(line) {
+        state.note = Some(match command {
+            Ok(AppCmd::Mouse(arg)) => run_mouse_command(arg),
+            Ok(AppCmd::Tab(Some(tab))) => {
+                state.set_tab(tab, data);
+                state.note = None;
+                return Next::Global(board.theme());
+            }
+            Ok(AppCmd::Tab(None)) => tab_list_note(state.tab),
+            Err(text) => (NoteKind::Err, text),
+        });
+        return Next::Redraw;
+    }
     let dispatched = dispatch(line);
     let quit = dispatched.outcome == Outcome::Quit;
     let refresh = effect_requests_refresh(&dispatched.outcome);
@@ -864,7 +959,10 @@ fn handle_board_key(
         }
     }
     match board.on_key(key, store, hc, now_ms) {
-        BoardKeyResult::Leave => Next::Global(board.theme()),
+        BoardKeyResult::Leave => {
+            state.focus = Focus::CmdLine;
+            Next::Global(board.theme())
+        }
         BoardKeyResult::Stay if board.needs_refresh() => Next::Restart,
         BoardKeyResult::Stay => Next::Redraw,
     }
@@ -883,6 +981,298 @@ mod tests {
 
     fn dispatched(outcome: Outcome, view: Vec<Section>) -> Dispatched {
         Dispatched { outcome, view }
+    }
+
+    #[test]
+    fn mouse_line_returns_a_mouse_action_and_never_dispatches() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        state.note = Some((NoteKind::Ok, "previous note".into()));
+        state.output_scroll = 9;
+        let mut data = GlobalData {
+            output: Some("previous output".into()),
+            ..GlobalData::default()
+        };
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        for c in "mouse off".chars() {
+            handle_global_key(
+                key_ev(KeyCode::Char(c)),
+                &store,
+                &mut state,
+                &mut data,
+                &mut dispatch,
+            );
+        }
+        let action = handle_global_key(
+            key_ev(KeyCode::Enter),
+            &store,
+            &mut state,
+            &mut data,
+            &mut dispatch,
+        );
+
+        assert!(matches!(action, AppAction::Mouse(MouseArg::Off)));
+        assert!(data.output.is_none());
+        assert_eq!(state.output_scroll, 0);
+        assert!(state.note.is_none());
+    }
+
+    #[test]
+    fn mouse_usage_error_is_a_note() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        for c in "mouse x".chars() {
+            handle_global_key(
+                key_ev(KeyCode::Char(c)),
+                &store,
+                &mut state,
+                &mut data,
+                &mut dispatch,
+            );
+        }
+        let action = handle_global_key(
+            key_ev(KeyCode::Enter),
+            &store,
+            &mut state,
+            &mut data,
+            &mut dispatch,
+        );
+
+        assert!(matches!(action, AppAction::Stay));
+        assert_eq!(
+            state.note,
+            Some((NoteKind::Err, "usage: mouse [on|off]".into()))
+        );
+    }
+
+    #[test]
+    fn board_bar_mouse_never_dispatches() {
+        let theme = theme::ThemeName::CatppuccinMocha;
+        let mut board = Box::new(BoardScreen::new(Some(pk("project")), theme));
+        let mut state = GlobalState::new(theme);
+        let mut data = GlobalData::default();
+        let mut board_cmd_focus = true;
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        let next = run_board_dispatch(
+            "mouse",
+            &mut board,
+            &mut state,
+            &mut data,
+            &mut board_cmd_focus,
+            &mut dispatch,
+        );
+
+        assert!(matches!(next, Next::Redraw));
+        assert!(state.note.is_some());
+    }
+
+    fn enter_global_command(
+        line: &str,
+        state: &mut GlobalState,
+        data: &mut GlobalData,
+        dispatch: &mut dyn FnMut(&str) -> Dispatched,
+    ) -> AppAction {
+        let store = Store::open_in_memory().unwrap();
+        state.focus = Focus::CmdLine;
+        for c in line.chars() {
+            handle_global_key(key_ev(KeyCode::Char(c)), &store, state, data, dispatch);
+        }
+        handle_global_key(key_ev(KeyCode::Enter), &store, state, data, dispatch)
+    }
+
+    #[test]
+    fn tab_command_switches_without_dispatch() {
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        state.output_scroll = 9;
+        let mut data = GlobalData {
+            output: Some("previous output".into()),
+            ..GlobalData::default()
+        };
+
+        let action = enter_global_command("tab inbox", &mut state, &mut data, &mut |line| {
+            panic!("unexpected dispatch: {line}")
+        });
+
+        assert!(matches!(action, AppAction::Stay));
+        assert_eq!(state.tab, ViewTab::Section(Section::Inbox));
+        assert_eq!(state.focus, Focus::Panel(Section::Inbox));
+        assert!(data.output.is_none());
+        assert_eq!(state.output_scroll, 0);
+    }
+
+    #[test]
+    fn bare_tab_lists_tabs() {
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+
+        let action = enter_global_command("tab", &mut state, &mut data, &mut |line| {
+            panic!("unexpected dispatch: {line}")
+        });
+
+        assert!(matches!(action, AppAction::Stay));
+        let (kind, note) = state.note.expect("tab list");
+        assert_eq!(kind, NoteKind::Ok);
+        assert_eq!(
+            note,
+            "tabs: overview quota usage terminals budgets inbox system workflows messages (now: overview)"
+        );
+    }
+
+    #[test]
+    fn unknown_tab_is_an_error_note() {
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+
+        let action = enter_global_command("tab nope", &mut state, &mut data, &mut |line| {
+            panic!("unexpected dispatch: {line}")
+        });
+
+        assert!(matches!(action, AppAction::Stay));
+        let (kind, note) = state.note.expect("unknown-tab error");
+        assert_eq!(kind, NoteKind::Err);
+        assert!(note.contains("unknown tab"), "{note}");
+        assert_eq!(state.tab, ViewTab::Overview);
+    }
+
+    #[test]
+    fn view_with_sections_returns_to_overview() {
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+        state.set_tab(ViewTab::Section(Section::Usage), &data);
+        let mut lines = Vec::new();
+
+        enter_global_command("view terminals inbox", &mut state, &mut data, &mut |line| {
+            lines.push(line.to_owned());
+            dispatched(Outcome::None, vec![Section::Terminals, Section::Inbox])
+        });
+
+        assert_eq!(lines, ["view terminals inbox"]);
+        assert_eq!(state.tab, ViewTab::Overview);
+        assert_eq!(data.view, [Section::Terminals, Section::Inbox]);
+    }
+
+    #[test]
+    fn view_alone_keeps_the_tab() {
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+        let tab = ViewTab::Section(Section::Usage);
+        state.set_tab(tab, &data);
+
+        for command in ["view", "view nope"] {
+            let mut lines = Vec::new();
+            enter_global_command(command, &mut state, &mut data, &mut |line| {
+                lines.push(line.to_owned());
+                dispatched(Outcome::None, vec![Section::Terminals])
+            });
+
+            assert_eq!(lines, [command]);
+            assert_eq!(state.tab, tab);
+        }
+    }
+
+    #[test]
+    fn esc_returns_to_overview_only_when_idle() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData::default();
+        let tab = ViewTab::Section(Section::Quota);
+        state.set_tab(tab, &data);
+        let mut lines = Vec::new();
+        let mut esc = |state: &mut GlobalState, data: &mut GlobalData| {
+            handle_global_key(key_ev(KeyCode::Esc), &store, state, data, &mut |line| {
+                lines.push(line.to_owned());
+                dispatched(Outcome::None, vec![])
+            })
+        };
+
+        state.popup = Some(Popup::Confirm {
+            prompt: "confirm?".into(),
+            input: "y".into(),
+        });
+        esc(&mut state, &mut data);
+        assert!(state.popup.is_none());
+        assert_eq!(state.tab, tab);
+
+        state.focus = Focus::CmdLine;
+        state.cmd.text = "draft".into();
+        state.cmd.cursor = 5;
+        data.output = Some("previous output".into());
+        state.output_scroll = 3;
+        esc(&mut state, &mut data);
+        assert!(data.output.is_none());
+        assert_eq!(state.output_scroll, 0);
+        assert_eq!(state.cmd.text, "draft");
+        assert_eq!(state.tab, tab);
+
+        esc(&mut state, &mut data);
+        assert!(state.cmd.text.is_empty());
+        assert_eq!(state.tab, tab);
+
+        esc(&mut state, &mut data);
+        assert_eq!(state.tab, ViewTab::Overview);
+        assert_eq!(lines, [""]);
+    }
+
+    #[test]
+    fn board_bar_tab_returns_to_global_on_that_tab() {
+        let theme = theme::ThemeName::CatppuccinMocha;
+        let mut board = Box::new(BoardScreen::new(Some(pk("project")), theme));
+        let mut state = GlobalState::new(theme);
+        let mut data = GlobalData::default();
+        let mut board_cmd_focus = true;
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        let next = run_board_dispatch(
+            "tab workflows",
+            &mut board,
+            &mut state,
+            &mut data,
+            &mut board_cmd_focus,
+            &mut dispatch,
+        );
+
+        assert!(matches!(next, Next::Global(t) if t == theme));
+        assert_eq!(state.tab, ViewTab::Section(Section::Workflows));
+        assert_eq!(state.focus, Focus::Panel(Section::Workflows));
+    }
+
+    #[test]
+    fn overview_help_lists_tabs() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        state.focus = Focus::Panel(Section::Terminals);
+        let mut data = GlobalData::default();
+
+        handle_global_key(
+            key_ev(KeyCode::Char('?')),
+            &store,
+            &mut state,
+            &mut data,
+            &mut |line| panic!("unexpected dispatch: {line}"),
+        );
+
+        let help = data.output.as_deref().expect("overview help");
+        for needle in [
+            "[ ]",
+            "1-9",
+            "tab <name>",
+            "esc",
+            "click",
+            "wheel",
+            "double-click",
+            "drag",
+            "layout reset",
+            "Shift+drag",
+            "AGM_MOUSE=0",
+        ] {
+            assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
+        }
+        assert!(help.lines().all(|line| line.chars().count() <= 100));
     }
 
     #[test]
@@ -1797,6 +2187,27 @@ mod tests {
             help.lines().all(|line| line.chars().count() <= 100),
             "the help must stay readable (and the footer line is not touched):\n{help}"
         );
+    }
+
+    #[test]
+    fn overview_help_mentions_the_mouse_command() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        state.focus = Focus::Panel(Section::Terminals);
+        let mut data = GlobalData::default();
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+
+        handle_global_key(
+            key_ev(KeyCode::Char('?')),
+            &store,
+            &mut state,
+            &mut data,
+            &mut dispatch,
+        );
+
+        let help = data.output.as_deref().expect("overview help");
+        assert!(help.contains("`mouse`"), "{help}");
+        assert!(help.lines().all(|line| line.chars().count() <= 100));
     }
 
     #[test]

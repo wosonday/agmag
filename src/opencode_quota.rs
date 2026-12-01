@@ -135,6 +135,7 @@ pub fn fetch_usage() -> Result<String> {
 fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
     let mut child = Command::new(bin)
         .args(["api", "GET", "/api/experimental/usage/limits"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

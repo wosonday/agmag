@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 use super::cmd::NoteKind;
 use super::global_view::{MESSAGES_MIN, MIN_PANEL_W, MIN_SECTION_H, WIDE_MIN_COLS};
 use super::theme::ThemeName;
+use super::topbar::ViewTab;
 use crate::dashboard::{Section, Snapshot, TermView, sanitize_one_line};
 use crate::project::ProjectKey;
 
@@ -305,6 +306,7 @@ impl LayoutOverride {
 pub enum HitPanel {
     Section(Section),
     Output,
+    Tab(ViewTab),
     /// The command line below the sections.
     CmdLine,
 }
@@ -412,6 +414,7 @@ pub struct GlobalData {
 #[derive(Debug, Clone)]
 pub struct GlobalState {
     pub focus: Focus,
+    pub tab: ViewTab,
     pub cmd: CmdLine,
     pub popup: Option<Popup>,
     /// Address of the selected terminal row.
@@ -421,6 +424,8 @@ pub struct GlobalState {
     pub scroll: HashMap<Section, u16>,
     pub output_scroll: u16,
     pub theme: ThemeName,
+    /// User home for `~` in the dir column; set once at start, `None` in tests.
+    pub home: Option<String>,
     pub note: Option<(NoteKind, String)>,
     /// Panel proportions chosen by dragging; empty means content-fitted defaults.
     pub layout: LayoutOverride,
@@ -453,6 +458,7 @@ impl GlobalState {
     pub fn new(theme: ThemeName) -> Self {
         Self {
             focus: Focus::CmdLine,
+            tab: ViewTab::Overview,
             cmd: CmdLine::default(),
             popup: None,
             sel_terminal: None,
@@ -460,6 +466,7 @@ impl GlobalState {
             scroll: HashMap::new(),
             output_scroll: 0,
             theme,
+            home: None,
             note: None,
             layout: LayoutOverride::default(),
             prev_terminal_idx: None,
@@ -467,6 +474,26 @@ impl GlobalState {
             last_click: None,
             drag: None,
             hit_map: RefCell::new(HitMap::default()),
+        }
+    }
+
+    /// Switch tabs, returning whether the active tab or focus changed.
+    pub fn set_tab(&mut self, tab: ViewTab, data: &GlobalData) -> bool {
+        let before = (self.tab, self.focus);
+        self.tab = tab;
+        match tab {
+            ViewTab::Section(sec) => self.focus = Focus::Panel(sec),
+            ViewTab::Overview => self.sync_focus(data),
+        }
+        self.drag = None;
+        self.last_click = None;
+        before != (self.tab, self.focus)
+    }
+
+    pub(crate) fn visible_panels(&self, data: &GlobalData) -> Vec<Section> {
+        match self.tab {
+            ViewTab::Overview => visible_sections(&data.view),
+            ViewTab::Section(sec) => vec![sec],
         }
     }
 
@@ -603,8 +630,8 @@ impl GlobalState {
     }
 
     /// The panel under the pointer takes the wheel: the two tables move their selection and every
-    /// other section (Messages included) scrolls. A border, the command line and the footer do
-    /// nothing.
+    /// other section (Messages included) scrolls. Borders, tabs, the command line and the footer
+    /// do nothing.
     fn on_wheel(&mut self, target: Option<Hit>, delta: i32, data: &GlobalData) -> bool {
         let Some(target) = target else {
             return false;
@@ -616,7 +643,10 @@ impl GlobalState {
             Hit::Row(RowTarget::Message(_)) => Section::Messages,
             // The board's row targets never appear on the overview map.
             Hit::Row(RowTarget::Agent(_) | RowTarget::Project(_)) => return false,
-            Hit::Panel(HitPanel::Output | HitPanel::CmdLine) | Hit::Border(_) => return false,
+            Hit::Panel(HitPanel::Output | HitPanel::CmdLine | HitPanel::Tab(_))
+            | Hit::Border(_) => {
+                return false;
+            }
         };
         match sec {
             Section::Terminals => {
@@ -673,6 +703,7 @@ impl GlobalState {
             return self.on_double_click(target, data);
         }
         match target {
+            Hit::Panel(HitPanel::Tab(tab)) => (self.set_tab(tab, data), GEffect::None),
             Hit::Panel(HitPanel::Section(sec)) => {
                 self.drag = None;
                 (self.set_focus(Focus::Panel(sec)), GEffect::None)
@@ -950,8 +981,12 @@ impl GlobalState {
             self.prev_inbox_idx = None;
         }
 
+        self.sync_focus(data);
+    }
+
+    fn sync_focus(&mut self, data: &GlobalData) {
         if let Focus::Panel(sec) = self.focus
-            && !visible_panels(data).contains(&sec)
+            && !self.visible_panels(data).contains(&sec)
         {
             self.focus = Focus::CmdLine;
         }
@@ -998,7 +1033,29 @@ impl GlobalState {
         }
     }
 
+    fn tab_for_key(&self, key: KeyEvent) -> Option<ViewTab> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('[') => Some(self.tab.prev()),
+            KeyCode::Char(']') => Some(self.tab.next()),
+            KeyCode::Char(c) => ViewTab::from_digit(c),
+            _ => None,
+        }
+    }
+
     fn on_key_cmdline(&mut self, key: KeyEvent, data: &GlobalData) -> GEffect {
+        if self.cmd.text.is_empty()
+            && matches!(key.code, KeyCode::Char('[' | ']'))
+            && let Some(tab) = self.tab_for_key(key)
+        {
+            self.set_tab(tab, data);
+            return GEffect::None;
+        }
         match self.cmd.on_key(key) {
             CmdKey::Submit(text) => GEffect::Run(text),
             CmdKey::Edited | CmdKey::SubmitEmpty | CmdKey::Esc => GEffect::None,
@@ -1016,14 +1073,14 @@ impl GlobalState {
                     GEffect::None
                 }
                 KeyCode::Tab => {
-                    let panels = visible_panels(data);
+                    let panels = self.visible_panels(data);
                     if let Some(first) = panels.first().copied() {
                         self.focus = Focus::Panel(first);
                     }
                     GEffect::None
                 }
                 KeyCode::BackTab => {
-                    let panels = visible_panels(data);
+                    let panels = self.visible_panels(data);
                     if let Some(last) = panels.last().copied() {
                         self.focus = Focus::Panel(last);
                     }
@@ -1035,9 +1092,13 @@ impl GlobalState {
     }
 
     fn on_key_panel(&mut self, key: KeyEvent, data: &GlobalData, sec: Section) -> GEffect {
+        if let Some(tab) = self.tab_for_key(key) {
+            self.set_tab(tab, data);
+            return GEffect::None;
+        }
         match key.code {
             KeyCode::Tab => {
-                let panels = visible_panels(data);
+                let panels = self.visible_panels(data);
                 if let Some(pos) = panels.iter().position(|p| *p == sec) {
                     if pos + 1 < panels.len() {
                         self.focus = Focus::Panel(panels[pos + 1]);
@@ -1050,7 +1111,7 @@ impl GlobalState {
                 GEffect::None
             }
             KeyCode::BackTab => {
-                let panels = visible_panels(data);
+                let panels = self.visible_panels(data);
                 if let Some(pos) = panels.iter().position(|p| *p == sec) {
                     if pos > 0 {
                         self.focus = Focus::Panel(panels[pos - 1]);
@@ -1070,16 +1131,16 @@ impl GlobalState {
                 self.panel_down(data, sec);
                 GEffect::None
             }
-            KeyCode::PageUp => {
-                if data.output.is_some() {
-                    self.output_scroll = self.output_scroll.saturating_sub(5);
-                }
-                GEffect::None
-            }
-            KeyCode::PageDown => {
-                if data.output.is_some() {
-                    self.output_scroll = self.output_scroll.saturating_add(5);
-                }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let scroll = if data.output.is_some() {
+                    &mut self.output_scroll
+                } else if self.tab == ViewTab::Section(sec) {
+                    self.scroll.entry(sec).or_default()
+                } else {
+                    return GEffect::None;
+                };
+                let delta = if key.code == KeyCode::PageUp { -5 } else { 5 };
+                *scroll = scroll.saturating_add_signed(delta);
                 GEffect::None
             }
             KeyCode::Enter => match sec {
@@ -1245,10 +1306,6 @@ impl GlobalState {
             }
         }
     }
-}
-
-fn visible_panels(data: &GlobalData) -> Vec<Section> {
-    visible_sections(&data.view)
 }
 
 /// The panels the global screen shows: the chosen sections in `view` (dropping `Messages`, which
@@ -1646,6 +1703,127 @@ mod tests {
     }
 
     #[test]
+    fn brackets_switch_tabs_from_a_panel_and_an_empty_command_line() {
+        let data = data_with(vec![Section::Quota], vec![], vec![]);
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+
+        assert_eq!(st.on_key(ctrl(']'), &data), GEffect::None);
+        assert_eq!(st.tab, ViewTab::Overview);
+        assert_eq!(st.focus, Focus::CmdLine);
+        assert!(st.cmd.text.is_empty());
+
+        assert_eq!(st.on_key(char_key(']'), &data), GEffect::None);
+        assert_eq!(st.tab, ViewTab::Section(Section::Quota));
+        assert_eq!(st.focus, Focus::Panel(Section::Quota));
+        assert!(st.cmd.text.is_empty());
+        assert_eq!(st.on_key(ctrl(']'), &data), GEffect::None);
+        assert_eq!(st.tab, ViewTab::Section(Section::Quota));
+        assert_eq!(st.on_key(char_key('['), &data), GEffect::None);
+        assert_eq!(st.tab, ViewTab::Overview);
+        assert_eq!(st.focus, Focus::Panel(Section::Quota));
+
+        st.focus_cmdline_with("ab".into());
+        assert_eq!(st.on_key(char_key(']'), &data), GEffect::None);
+        assert_eq!(st.cmd.text, "ab]");
+        assert_eq!(st.tab, ViewTab::Overview);
+        assert_eq!(st.focus, Focus::CmdLine);
+    }
+
+    #[test]
+    fn digits_jump_from_a_panel() {
+        let data = data_with(vec![Section::Terminals], vec![], vec![]);
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        st.focus = Focus::Panel(Section::Terminals);
+
+        assert_eq!(st.on_key(char_key('5'), &data), GEffect::None);
+        assert_eq!(st.tab, ViewTab::Section(Section::Budgets));
+        assert_eq!(st.focus, Focus::Panel(Section::Budgets));
+        assert!(st.cmd.text.is_empty());
+        assert_eq!(st.on_key(char_key('6'), &data), GEffect::None);
+        assert_eq!(st.tab, ViewTab::Section(Section::Inbox));
+        assert_eq!(st.focus, Focus::Panel(Section::Inbox));
+        assert_eq!(st.on_key(char_key('0'), &data), GEffect::None);
+        assert_eq!(st.focus, Focus::CmdLine);
+        assert_eq!(st.cmd.text, "0");
+        assert_eq!(st.tab, ViewTab::Section(Section::Inbox));
+    }
+
+    #[test]
+    fn single_tab_tab_key_cycles_panel_and_cmdline() {
+        let data = data_with(vec![Section::Quota, Section::Workflows], vec![], vec![]);
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        st.tab = ViewTab::Section(Section::Workflows);
+        st.focus = Focus::Panel(Section::Workflows);
+
+        for code in [KeyCode::Tab, KeyCode::BackTab] {
+            assert_eq!(st.on_key(key(code), &data), GEffect::None);
+            assert_eq!(st.focus, Focus::CmdLine);
+            assert_eq!(st.on_key(key(code), &data), GEffect::None);
+            assert_eq!(st.focus, Focus::Panel(Section::Workflows));
+        }
+    }
+
+    #[test]
+    fn sync_keeps_focus_on_the_single_tab_panel() {
+        let data = data_with(vec![Section::Quota], vec![], vec![]);
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        st.tab = ViewTab::Section(Section::Workflows);
+        st.focus = Focus::Panel(Section::Workflows);
+
+        st.sync(&data);
+        assert_eq!(st.focus, Focus::Panel(Section::Workflows));
+    }
+
+    #[test]
+    fn sync_moves_focus_off_a_panel_not_on_the_tab() {
+        let data = data_with(vec![Section::Quota], vec![], vec![]);
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        st.tab = ViewTab::Section(Section::Workflows);
+        st.focus = Focus::Panel(Section::Quota);
+
+        st.sync(&data);
+        assert_eq!(st.focus, Focus::CmdLine);
+    }
+
+    #[test]
+    fn pgup_pgdn_scroll_a_single_tab_section() {
+        let mut data = GlobalData::default();
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        st.tab = ViewTab::Section(Section::Usage);
+        st.focus = Focus::Panel(Section::Usage);
+
+        st.on_key(key(KeyCode::PageDown), &data);
+        st.on_key(key(KeyCode::PageDown), &data);
+        assert_eq!(st.scroll.get(&Section::Usage), Some(&10));
+        st.on_key(key(KeyCode::PageUp), &data);
+        assert_eq!(st.scroll.get(&Section::Usage), Some(&5));
+
+        data.output = Some("Output".into());
+        st.on_key(key(KeyCode::PageDown), &data);
+        assert_eq!(st.output_scroll, 5);
+        assert_eq!(st.scroll.get(&Section::Usage), Some(&5));
+        st.on_key(key(KeyCode::PageUp), &data);
+        assert_eq!(st.output_scroll, 0);
+        assert_eq!(st.scroll.get(&Section::Usage), Some(&5));
+    }
+
+    #[test]
+    fn set_tab_returns_false_when_unchanged() {
+        let data = data_with(vec![Section::Quota], vec![], vec![]);
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        let tab = ViewTab::Section(Section::Workflows);
+
+        assert!(!st.set_tab(ViewTab::Overview, &data));
+        assert!(st.set_tab(tab, &data));
+        assert!(!st.set_tab(tab, &data));
+        st.focus = Focus::CmdLine;
+        assert!(st.set_tab(tab, &data));
+        assert_eq!(st.focus, Focus::Panel(Section::Workflows));
+        assert!(st.set_tab(ViewTab::Overview, &data));
+        assert_eq!(st.focus, Focus::CmdLine);
+    }
+
+    #[test]
     fn tab_cycles_visible_panels_and_back() {
         let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
         let data = data_with(vec![Section::Quota, Section::Inbox], vec![], vec![]);
@@ -1862,6 +2040,56 @@ mod tests {
         st.sync(&data);
         overview_map(&st);
         (st, data)
+    }
+
+    #[test]
+    fn click_on_a_tab_switches_and_is_navigation_only() {
+        let data = GlobalData::default();
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        let tab = ViewTab::Section(Section::System);
+        st.push_panel(Rect::new(0, 0, 8, 1), HitPanel::Tab(tab));
+        st.drag = Some(DragState {
+            border: BorderId::Horizontal(2),
+            area: Rect::new(0, 1, 60, 20),
+            start: 1,
+            changed: true,
+        });
+
+        assert_eq!(st.on_mouse(down(2, 0), &data, 100), (true, GEffect::None));
+        assert_eq!(st.tab, tab);
+        assert_eq!(st.focus, Focus::Panel(Section::System));
+        assert!(st.last_click.is_none());
+        assert_eq!(st.on_mouse(up(2, 0), &data, 150), (false, GEffect::None));
+        assert_eq!(st.on_mouse(down(2, 0), &data, 200), (false, GEffect::None));
+        assert_eq!(
+            st.on_mouse(mouse(MouseEventKind::ScrollDown, 2, 0), &data, 300),
+            (false, GEffect::None)
+        );
+        assert!(st.scroll.is_empty());
+    }
+
+    #[test]
+    fn tab_clicks_are_blocked_by_popup_and_output() {
+        let mut data = GlobalData::default();
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        st.push_panel(
+            Rect::new(0, 0, 8, 1),
+            HitPanel::Tab(ViewTab::Section(Section::System)),
+        );
+
+        st.popup = Some(Popup::Confirm {
+            prompt: "Confirm?".into(),
+            input: String::new(),
+        });
+        assert_eq!(st.on_mouse(down(2, 0), &data, 100), (false, GEffect::None));
+        assert_eq!(st.tab, ViewTab::Overview);
+        assert!(st.popup.is_some());
+
+        st.popup = None;
+        data.output = Some("Output".into());
+        assert_eq!(st.on_mouse(down(2, 0), &data, 200), (false, GEffect::None));
+        assert_eq!(st.tab, ViewTab::Overview);
+        assert_eq!(st.focus, Focus::CmdLine);
     }
 
     #[test]

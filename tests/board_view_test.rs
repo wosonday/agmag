@@ -1520,7 +1520,7 @@ fn help_popup_mouse_lines_fit_without_wrapping() {
     let buf = render((100, 24), &state, &d, false);
 
     let first = "mouse: click focus/select · wheel scroll · double-click open/reply prefill";
-    let second = "Shift+drag selects text · set AGM_MOUSE=0 to disable mouse capture";
+    let second = "Shift+drag selects text · AGM_MOUSE=0 or `mouse off` disables capture";
     assert!(
         (0..buf.area.height).any(|y| row_text(&buf, y).contains(first)),
         "the mouse help line is wrapped or clipped:\n{}",

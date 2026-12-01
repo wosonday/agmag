@@ -15,11 +15,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::ansi::ansi_to_text;
 use super::cmd::NoteKind;
+use super::dirlabel::short_dir;
 use super::global::{
     BorderId, CmdLine, Focus, GlobalData, GlobalState, HitPanel, LayoutOverride, Popup, RowTarget,
     is_plain_shell, ordered_terminals, visible_sections,
 };
+use super::sysline::{Tone, spans_width, sys_line, sys_widths};
 use super::theme::Theme;
+use super::topbar::{ViewTab, plan_top_bar, slot_text};
 use crate::actions::kind_to_english;
 use crate::dashboard::{Section, Snapshot, TermView, render_section_body, sanitize_one_line};
 use crate::project_render::age_label;
@@ -33,6 +36,14 @@ pub(crate) const MIN_SECTION_H: u16 = 3;
 pub(crate) const MIN_PANEL_W: u16 = 20;
 /// Below this width the sections are stacked instead of the two top panels sharing a row.
 pub(crate) const WIDE_MIN_COLS: u16 = 120;
+pub(crate) const TOP_BAR_MIN_ROWS: u16 = 12;
+pub(crate) const TOP_BAR_MIN_COLS: u16 = 20;
+/// Cap of the Terminals `dir` column on the Overview (the tab shows longer paths).
+pub(crate) const DIR_CAP_OVERVIEW: usize = 28;
+/// Cap of the `dir` column on the full-screen Terminals tab.
+pub(crate) const DIR_CAP_TAB: usize = 60;
+/// A `dir` column narrower than this is not worth taking from `task`.
+const DIR_MIN: usize = 8;
 /// The top pair may never take more than this share of the sections area.
 const PAIR_CAP_PERCENT: u32 = 60;
 const PROMPT: &str = "agm> ";
@@ -56,23 +67,35 @@ pub fn draw_global(
         theme,
         ascii,
         now_ms: data.now_ms,
+        dir_cap: DIR_CAP_OVERVIEW,
     };
-    let (main, cmd, footer) = split_bottom(area);
-    let (sections, messages, layout) = split_messages(main, data, ctx, &state.layout);
-    draw_sections(frame, sections, &layout, state, data, ctx);
-    draw_messages(frame, messages, state, data, ctx);
-    if messages.height > 0 {
-        state.push_panel(messages, Section::Messages);
-        state.push_border(
-            Rect {
-                x: messages.x,
-                y: messages.y,
-                width: messages.width,
-                height: 1,
-            },
-            BorderId::Horizontal(visible_sections(&data.view).len().saturating_sub(1)),
-        );
+    let (bar, rest) = split_top(area);
+    let (main, cmd, footer) = split_bottom(rest);
+    if let Some(bar) = bar {
+        draw_top_bar(frame, bar, state, data, ctx);
     }
+    let sections = match state.tab {
+        ViewTab::Overview => {
+            let (sections, messages, layout) = split_messages(main, data, ctx, &state.layout);
+            draw_sections(frame, sections, &layout, state, data, ctx);
+            draw_messages(frame, messages, state, data, ctx);
+            if messages.height > 0 {
+                state.push_panel(messages, Section::Messages);
+                state.push_border(
+                    Rect {
+                        height: 1,
+                        ..messages
+                    },
+                    BorderId::Horizontal(visible_sections(&data.view).len().saturating_sub(1)),
+                );
+            }
+            sections
+        }
+        ViewTab::Section(sec) => {
+            draw_single(frame, main, sec, state, data, ctx);
+            main
+        }
+    };
     if let (Some(output), Some(rect)) = (data.output.as_deref(), output_rect(sections)) {
         draw_output(frame, rect, output, state.output_scroll, ctx);
         // The overlay was drawn last: nothing it covers may remain clickable in the hit map.
@@ -113,6 +136,74 @@ struct Ctx<'a> {
     theme: &'a Theme,
     ascii: bool,
     now_ms: i64,
+    dir_cap: usize,
+}
+
+fn split_top(area: Rect) -> (Option<Rect>, Rect) {
+    if area.height < TOP_BAR_MIN_ROWS || area.width < TOP_BAR_MIN_COLS {
+        return (None, area);
+    }
+    (
+        Some(Rect { height: 1, ..area }),
+        Rect {
+            y: area.y + 1,
+            height: area.height - 1,
+            ..area
+        },
+    )
+}
+
+fn draw_top_bar(frame: &mut Frame, bar: Rect, state: &GlobalState, data: &GlobalData, ctx: Ctx) {
+    let sys = data.snap.as_ref().and_then(|snap| snap.system.as_ref());
+    let plan = plan_top_bar(bar.width, state.tab, ctx.ascii, sys_widths(sys, ctx.ascii));
+    for slot in plan.slots {
+        let active = slot.tab == state.tab;
+        let style = if active {
+            Style::new()
+                .fg(ctx.theme.accent)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::new().fg(ctx.theme.muted)
+        };
+        let rect = Rect::new(bar.x + slot.x, bar.y, slot.width, 1);
+        let label = slot_text(slot.tab, plan.labels, active, ctx.ascii);
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        state.push_panel(rect, HitPanel::Tab(slot.tab));
+    }
+    if let Some((form, x)) = plan.sys {
+        let spans = sys_line(sys, form, ctx.ascii);
+        let rect = Rect::new(bar.x + x, bar.y, spans_width(&spans), 1);
+        let line = Line::from_iter(spans.into_iter().map(|span| {
+            let color = match span.tone {
+                Tone::Muted => ctx.theme.muted,
+                Tone::Ok => ctx.theme.ok,
+                Tone::Warn => ctx.theme.warn,
+                Tone::Error => ctx.theme.error,
+            };
+            let mut style = Style::new().fg(color);
+            if span.bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            Span::styled(span.text, style)
+        }));
+        frame.render_widget(Paragraph::new(line), rect);
+        state.push_panel(rect, HitPanel::Tab(ViewTab::Section(Section::System)));
+    }
+}
+
+fn draw_single(
+    frame: &mut Frame,
+    main: Rect,
+    sec: Section,
+    state: &GlobalState,
+    data: &GlobalData,
+    mut ctx: Ctx,
+) {
+    if sec == Section::Terminals {
+        ctx.dir_cap = DIR_CAP_TAB;
+    }
+    state.push_panel(main, sec);
+    draw_section(frame, main, sec, state, data, ctx);
 }
 
 /// Main content, command bar and footer. With one row only the footer fits.
@@ -848,6 +939,10 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
         match header {
             "app" => terms.iter().map(|t| dash_value(&t.app)).collect(),
             "model" => terms.iter().map(|t| model_label(t)).collect(),
+            "dir" => terms
+                .iter()
+                .map(|t| short_dir(&t.cwd, state.home.as_deref(), ctx.dir_cap, ctx.ascii))
+                .collect(),
             "st" => terms
                 .iter()
                 .map(|t| status_label(&t.status, ctx).0)
@@ -909,9 +1004,28 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
     if show_task {
         columns.push(("task", 0));
     }
+    if has_data("dir") {
+        // The greedy pass above never gave `dir` room, so it takes only the leftover after
+        // every existing column and the task reserve. Short labels are capped per view.
+        let dir_values = values("dir");
+        let dir_content = content_width(dir_values.iter().map(|v| v.width()), 3, ctx.dir_cap);
+        let widths: Vec<u16> = columns.iter().map(|(_, w)| *w).collect();
+        let left =
+            (width as usize).saturating_sub(columns_width(&widths, HIGHLIGHT_W) + reserve + 1);
+        if left >= DIR_MIN {
+            let dir_w = left.min(dir_content as usize) as u16;
+            let pos = columns
+                .iter()
+                .position(|(h, _)| *h == "model")
+                .or_else(|| columns.iter().position(|(h, _)| *h == "app"))
+                .map_or(2, |i| i + 1);
+            columns.insert(pos, ("dir", dir_w));
+        }
+    }
 
     let show_app = columns.iter().any(|(h, _)| *h == "app");
     let show_model = columns.iter().any(|(h, _)| *h == "model");
+    let show_dir = columns.iter().any(|(h, _)| *h == "dir");
     let show_status = columns.iter().any(|(h, _)| *h == "st");
     let show_ctx = columns.iter().any(|(h, _)| *h == "ctx");
     let show_tokens = columns.iter().any(|(h, _)| *h == "tok");
@@ -925,6 +1039,14 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
         }
         if show_model {
             cells.push(Cell::from(model_label(t)));
+        }
+        if show_dir {
+            cells.push(Cell::from(short_dir(
+                &t.cwd,
+                state.home.as_deref(),
+                ctx.dir_cap,
+                ctx.ascii,
+            )));
         }
         if show_status {
             let (text, color) = status_label(&t.status, ctx);
@@ -1395,6 +1517,7 @@ pub(crate) fn draw_output_overlay(
                 theme,
                 ascii,
                 now_ms: 0,
+                dir_cap: DIR_CAP_OVERVIEW,
             },
         );
     }
@@ -1565,6 +1688,7 @@ pub(crate) fn draw_confirm_popup(
             theme,
             ascii,
             now_ms: 0,
+            dir_cap: DIR_CAP_OVERVIEW,
         },
     )
 }
@@ -1620,8 +1744,8 @@ fn draw_popup(frame: &mut Frame, area: Rect, state: &GlobalState, ctx: Ctx) -> O
 #[cfg(test)]
 mod tests {
     use super::{
-        Ctx, MESSAGES_MIN, MIN_SECTION_H, apply_height_overrides, fit_heights, message_row_count,
-        pair_column_widths,
+        Ctx, DIR_CAP_OVERVIEW, MESSAGES_MIN, MIN_SECTION_H, apply_height_overrides, fit_heights,
+        message_row_count, pair_column_widths,
     };
     use crate::board::global::{GlobalData, LayoutOverride};
     use crate::dashboard::Section;
@@ -1706,6 +1830,7 @@ mod tests {
             theme,
             ascii: false,
             now_ms: 0,
+            dir_cap: DIR_CAP_OVERVIEW,
         }
     }
 

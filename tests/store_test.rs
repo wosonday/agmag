@@ -307,6 +307,7 @@ fn dedupe_is_scoped_to_session_and_no_future_tables_exist() -> anyhow::Result<()
             "approval_grants",
             "budgets",
             "cursors",
+            "headless_runs",
             "inbox",
             "messages",
             "messages_fts",

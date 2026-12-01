@@ -1,6 +1,11 @@
 //! View tabs and the pure layout of the one-row top bar.
 
-use crate::dashboard::Section;
+use unicode_width::UnicodeWidthStr;
+
+use super::global::is_plain_shell;
+use crate::actions::kind_to_english;
+use crate::dashboard::{Section, Snapshot};
+use crate::workflow::FINAL_STATES;
 
 /// One tab of the full-screen app's top bar: today's Overview plus one per section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,6 +129,67 @@ pub enum LabelSet {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabForm {
+    FullHints,
+    Full,
+    CompactHints,
+    Compact,
+    Icons,
+    Numbered,
+}
+
+impl TabForm {
+    fn gap(self) -> u16 {
+        match self {
+            Self::FullHints | Self::Full | Self::CompactHints => 2,
+            Self::Compact | Self::Icons | Self::Numbered => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabCounts {
+    pub terminals: u16,
+    pub inbox: u16,
+    pub inbox_urgent: bool,
+    pub workflows: u16,
+}
+
+impl TabCounts {
+    pub fn from_snapshot(snapshot: Option<&Snapshot>) -> Self {
+        let Some(snap) = snapshot else {
+            return Self::default();
+        };
+        let mut counts = Self {
+            // The snapshot only loads live terminals, including plain shells.
+            terminals: u16::try_from(snap.terminals.iter().filter(|t| !is_plain_shell(t)).count())
+                .unwrap_or(u16::MAX),
+            workflows: u16::try_from(
+                snap.workflows
+                    .iter()
+                    .filter(|run| !FINAL_STATES.contains(&run.state.as_str()))
+                    .count(),
+            )
+            .unwrap_or(u16::MAX),
+            ..Self::default()
+        };
+        for item in snap.inbox.iter().filter(|item| item.resolved_ms.is_none()) {
+            counts.inbox = counts.inbox.saturating_add(1);
+            counts.inbox_urgent |= item.source == "blocked"
+                || item
+                    .kind
+                    .as_deref()
+                    .map(kind_to_english)
+                    .is_some_and(|kind| {
+                        kind.eq_ignore_ascii_case("BLOCKED")
+                            || kind.eq_ignore_ascii_case("QUESTION")
+                    });
+        }
+        counts
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysForm {
     Full,
     NoDisk,
@@ -138,96 +204,180 @@ pub struct SysWidths {
     pub badge: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotParts {
+    pub hint: &'static str,
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub count: String,
+    left: &'static str,
+    right: &'static str,
+}
+
+impl SlotParts {
+    pub fn segments(&self) -> [&str; 8] {
+        let before_label =
+            if !self.label.is_empty() && (!self.icon.is_empty() || !self.hint.is_empty()) {
+                " "
+            } else {
+                ""
+            };
+        let before_count = if self.count.is_empty() { "" } else { " " };
+        [
+            self.left,
+            self.hint,
+            self.icon,
+            before_label,
+            self.label,
+            before_count,
+            &self.count,
+            self.right,
+        ]
+    }
+
+    pub fn width(&self) -> u16 {
+        self.segments().iter().map(|part| part.width() as u16).sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabSlot {
     pub tab: ViewTab,
     pub x: u16,
     pub width: u16,
-    /// The label without padding.
-    pub text_label: &'static str,
+    pub parts: SlotParts,
 }
 
 /// A fully planned top bar: slots share their x/width with the hit map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopBar {
-    pub labels: LabelSet,
+    pub form: TabForm,
     pub slots: Vec<TabSlot>,
     /// `(form, x)` of the right-aligned sys summary.
     pub sys: Option<(SysForm, u16)>,
 }
 
-pub fn slot_text(tab: ViewTab, set: LabelSet, active: bool, ascii: bool) -> String {
-    if !active {
-        return tab.label(set).to_string();
+pub fn slot_parts(
+    tab: ViewTab,
+    form: TabForm,
+    active: bool,
+    ascii: bool,
+    counts: TabCounts,
+) -> SlotParts {
+    if form == TabForm::Numbered {
+        let digit = tab.label(LabelSet::Numbered);
+        let (left, right) = match (active, ascii) {
+            (true, true) => ("[", "]"),
+            (true, false) => (" ", " "),
+            (false, _) => ("", ""),
+        };
+        return SlotParts {
+            hint: if active { digit } else { "" },
+            icon: "",
+            label: if active {
+                tab.label(LabelSet::Compact)
+            } else {
+                digit
+            },
+            count: String::new(),
+            left,
+            right,
+        };
     }
-    let base = match set {
-        LabelSet::Numbered => format!(
-            "{} {}",
-            tab.label(LabelSet::Numbered),
-            tab.label(LabelSet::Compact)
-        ),
-        _ => tab.label(set).to_string(),
+
+    const ICONS: [&str; 9] = ["⌂", "◔", "∑", "▣", "$", "✉", "⚙", "⇄", "≡"];
+    const HINTS: [&str; 9] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
+    const ASCII_HINTS: [&str; 9] = ["1:", "2:", "3:", "4:", "5:", "6:", "7:", "8:", "9:"];
+    let index = tab.index();
+    let hint = match (form, ascii) {
+        (TabForm::FullHints | TabForm::CompactHints, true) => ASCII_HINTS[index],
+        (TabForm::FullHints | TabForm::CompactHints, false) => HINTS[index],
+        _ => "",
     };
-    if ascii {
-        format!("[{base}]")
-    } else {
-        format!(" {base} ")
+    let label = match form {
+        TabForm::FullHints | TabForm::Full => tab.label(LabelSet::Full),
+        TabForm::Icons if !active && !ascii => "",
+        _ => tab.label(LabelSet::Compact),
+    };
+    let count = match tab {
+        _ if form == TabForm::Icons && active && !ascii => 0,
+        ViewTab::Section(Section::Terminals) => counts.terminals,
+        ViewTab::Section(Section::Inbox) => counts.inbox,
+        ViewTab::Section(Section::Workflows) => counts.workflows,
+        _ => 0,
+    };
+    SlotParts {
+        hint,
+        icon: if ascii { "" } else { ICONS[index] },
+        label,
+        count: if count > 0 {
+            count.to_string()
+        } else {
+            String::new()
+        },
+        left: " ",
+        right: " ",
     }
 }
 
-/// Picks the widest label/sys combination that fits, degrading along the design ladder.
-pub fn plan_top_bar(width: u16, active: ViewTab, ascii: bool, sys: SysWidths) -> TopBar {
+/// Picks the first tab and sys summary combination that fits in display cells.
+pub fn plan_top_bar(
+    width: u16,
+    active: ViewTab,
+    ascii: bool,
+    sys: SysWidths,
+    counts: TabCounts,
+) -> TopBar {
     let ladder = [
-        (LabelSet::Full, Some((SysForm::Full, sys.full))),
-        (LabelSet::Full, Some((SysForm::NoDisk, sys.no_disk))),
-        (LabelSet::Compact, Some((SysForm::Full, sys.full))),
-        (LabelSet::Compact, Some((SysForm::NoDisk, sys.no_disk))),
-        (LabelSet::Compact, Some((SysForm::Badge, sys.badge))),
-        (LabelSet::Numbered, Some((SysForm::Badge, sys.badge))),
-        (LabelSet::Numbered, None),
+        (TabForm::FullHints, Some((SysForm::Full, sys.full))),
+        (TabForm::FullHints, Some((SysForm::NoDisk, sys.no_disk))),
+        (TabForm::Full, Some((SysForm::NoDisk, sys.no_disk))),
+        (TabForm::CompactHints, Some((SysForm::NoDisk, sys.no_disk))),
+        (TabForm::Compact, Some((SysForm::NoDisk, sys.no_disk))),
+        (TabForm::Compact, Some((SysForm::Badge, sys.badge))),
+        (TabForm::Icons, Some((SysForm::Badge, sys.badge))),
+        (TabForm::Numbered, Some((SysForm::Badge, sys.badge))),
+        (TabForm::Numbered, None),
     ];
-    for (labels, choice) in ladder {
+    for (form, summary) in ladder {
+        if ascii && form == TabForm::Icons {
+            continue;
+        }
         let mut slots = Vec::with_capacity(ViewTab::ALL.len());
-        let mut x = 1u16;
+        let mut x = u16::from(form == TabForm::Numbered);
         for tab in ViewTab::ALL {
-            let slot_width = slot_text(tab, labels, tab == active, ascii).len() as u16;
+            let parts = slot_parts(tab, form, tab == active, ascii, counts);
+            let slot_width = parts.width();
             slots.push(TabSlot {
                 tab,
                 x,
                 width: slot_width,
-                text_label: tab.label(labels),
+                parts,
             });
-            x = x.saturating_add(slot_width).saturating_add(1);
+            x += slot_width + form.gap();
         }
-        let last_end = slots.last().map(|slot| slot.x + slot.width).unwrap_or(0);
-        match choice {
-            Some((form, sys_width)) => {
-                // One trailing space after the summary.
-                let sys_x = width.saturating_sub(1).saturating_sub(sys_width);
-                if sys_x >= last_end.saturating_add(2) {
-                    return TopBar {
-                        labels,
-                        slots,
-                        sys: Some((form, sys_x)),
-                    };
-                }
-            }
-            None => {
-                let kept: Vec<TabSlot> = slots
-                    .into_iter()
-                    .take_while(|slot| slot.x + slot.width <= width)
-                    .collect();
-                return TopBar {
-                    labels,
-                    slots: kept,
-                    sys: None,
-                };
-            }
+        let Some((sys_form, sys_width)) = summary else {
+            slots.retain(|slot| slot.x + slot.width <= width);
+            return TopBar {
+                form,
+                slots,
+                sys: None,
+            };
+        };
+        let last_end = x - form.gap();
+        // Keep two cells before the summary and one trailing cell after it.
+        let sys_x = width.saturating_sub(1).saturating_sub(sys_width);
+        if sys_x >= last_end + 2 {
+            return TopBar {
+                form,
+                slots,
+                sys: Some((sys_form, sys_x)),
+            };
         }
     }
     // The last rung always returns.
     TopBar {
-        labels: LabelSet::Numbered,
+        form: TabForm::Numbered,
         slots: Vec::new(),
         sys: None,
     }
@@ -321,116 +471,148 @@ mod tests {
         );
     }
 
+    const SYS: SysWidths = SysWidths {
+        full: 30,
+        no_disk: 22,
+        badge: 4,
+    };
+    const COUNTS: TabCounts = TabCounts {
+        terminals: 5,
+        inbox: 3,
+        inbox_urgent: true,
+        workflows: 1,
+    };
+
     #[test]
-    fn plan_110_full_everything() {
-        let bar = plan_top_bar(
-            110,
-            ViewTab::Overview,
-            false,
-            SysWidths {
-                full: 30,
-                no_disk: 22,
-                badge: 4,
-            },
-        );
-        assert_eq!(bar.labels, LabelSet::Full);
-        assert_eq!(bar.sys, Some((SysForm::Full, 79)));
-        assert_eq!(bar.slots.len(), 9);
-        assert_eq!(bar.slots[0].x, 1);
-        assert_eq!(bar.slots[0].width, 10);
-        assert_eq!(bar.slots[8].x + bar.slots[8].width, 73);
+    fn each_tab_has_a_single_cell_icon_and_key_hint() {
+        let expected = [
+            ("¹", "⌂", "Overview"),
+            ("²", "◔", "Quota"),
+            ("³", "∑", "Usage"),
+            ("⁴", "▣", "Terminals"),
+            ("⁵", "$", "Budgets"),
+            ("⁶", "✉", "Inbox"),
+            ("⁷", "⚙", "System"),
+            ("⁸", "⇄", "Workflows"),
+            ("⁹", "≡", "Messages"),
+        ];
+        for (tab, (hint, icon, label)) in ViewTab::ALL.into_iter().zip(expected) {
+            let parts = slot_parts(tab, TabForm::FullHints, false, false, COUNTS);
+            assert_eq!((parts.hint, parts.icon, parts.label), (hint, icon, label));
+            assert_eq!(parts.icon.width(), 1);
+            assert_eq!(parts.hint.width(), 1);
+        }
     }
 
     #[test]
-    fn plan_110_high_load_drops_disk() {
-        let bar = plan_top_bar(
-            110,
-            ViewTab::Overview,
-            false,
-            SysWidths {
-                full: 40,
-                no_disk: 31,
-                badge: 11,
-            },
-        );
-        assert_eq!(bar.labels, LabelSet::Full);
-        assert_eq!(bar.sys.map(|(form, _)| form), Some(SysForm::NoDisk));
+    fn counts_are_shown_only_on_counted_tabs_with_positive_values() {
+        for (tab, expected) in ViewTab::ALL
+            .into_iter()
+            .zip(["", "", "", "5", "", "3", "", "1", ""])
+        {
+            let parts = slot_parts(tab, TabForm::Full, tab == ViewTab::Overview, false, COUNTS);
+            assert_eq!(parts.count, expected);
+            assert!(
+                slot_parts(tab, TabForm::Full, false, false, TabCounts::default())
+                    .count
+                    .is_empty()
+            );
+        }
+        let terminals = ViewTab::Section(Section::Terminals);
+        let inactive = slot_parts(terminals, TabForm::Icons, false, false, COUNTS);
+        assert_eq!(inactive.segments().concat(), " ▣ 5 ");
+        let active = slot_parts(terminals, TabForm::Icons, true, false, COUNTS);
+        assert_eq!(active.segments().concat(), " ▣ Terms ");
     }
 
     #[test]
-    fn plan_80_compact_no_disk() {
-        let bar = plan_top_bar(
-            80,
-            ViewTab::Overview,
-            false,
-            SysWidths {
-                full: 30,
-                no_disk: 22,
-                badge: 4,
-            },
-        );
-        assert_eq!(bar.labels, LabelSet::Compact);
-        assert_eq!(bar.sys.map(|(form, _)| form), Some(SysForm::NoDisk));
-        assert_eq!(bar.sys.map(|(_, x)| x), Some(57));
+    fn ascii_forms_use_digit_hints_and_the_numbered_fallback_keeps_brackets() {
+        for (tab, hint) in ViewTab::ALL
+            .into_iter()
+            .zip(["1:", "2:", "3:", "4:", "5:", "6:", "7:", "8:", "9:"])
+        {
+            let parts = slot_parts(tab, TabForm::FullHints, false, true, COUNTS);
+            assert_eq!(parts.hint, hint);
+            assert!(parts.icon.is_empty());
+            assert!(parts.segments().concat().is_ascii());
+        }
+        let terminals = ViewTab::Section(Section::Terminals);
+        let active = slot_parts(terminals, TabForm::Numbered, true, true, COUNTS);
+        assert_eq!(active.segments().concat(), "[4 Terms]");
+        let inactive = slot_parts(terminals, TabForm::Numbered, false, true, COUNTS);
+        assert_eq!(inactive.segments().concat(), "4");
     }
 
     #[test]
-    fn plan_40_numbered_badge() {
-        let active = ViewTab::Section(Section::Terminals);
-        let bar = plan_top_bar(
-            40,
-            active,
-            false,
-            SysWidths {
-                full: 30,
-                no_disk: 22,
-                badge: 4,
-            },
-        );
-        assert_eq!(bar.labels, LabelSet::Numbered);
-        assert_eq!(bar.sys.map(|(form, _)| form), Some(SysForm::Badge));
-        assert_eq!(
-            slot_text(active, LabelSet::Numbered, true, false),
-            " 4 Terms "
-        );
+    fn slot_width_is_measured_in_display_cells() {
+        let parts = slot_parts(ViewTab::Overview, TabForm::FullHints, true, false, COUNTS);
+        assert_eq!(parts.segments().concat(), " ¹⌂ Overview ");
+        assert_eq!(parts.width(), 13);
+    }
+
+    #[test]
+    fn plan_chooses_the_first_fitting_rung() {
+        let cases = [
+            (156, TabForm::FullHints, Some(SysForm::Full)),
+            (155, TabForm::FullHints, Some(SysForm::NoDisk)),
+            (147, TabForm::Full, Some(SysForm::NoDisk)),
+            (138, TabForm::CompactHints, Some(SysForm::NoDisk)),
+            (125, TabForm::Compact, Some(SysForm::NoDisk)),
+            (108, TabForm::Compact, Some(SysForm::Badge)),
+            (90, TabForm::Icons, Some(SysForm::Badge)),
+            (46, TabForm::Numbered, Some(SysForm::Badge)),
+            (31, TabForm::Numbered, None),
+        ];
+        for (width, form, sys) in cases {
+            let bar = plan_top_bar(width, ViewTab::Overview, false, SYS, TabCounts::default());
+            assert_eq!(
+                (bar.form, bar.sys.map(|(f, _)| f)),
+                (form, sys),
+                "width {width}"
+            );
+        }
     }
 
     #[test]
     fn plan_never_overlaps() {
         let sys_sets = [
-            SysWidths {
-                full: 30,
-                no_disk: 22,
-                badge: 4,
-            },
+            SYS,
             SysWidths {
                 full: 40,
                 no_disk: 31,
                 badge: 11,
             },
         ];
-        for width in 1..=200u16 {
+        for width in 0..=220u16 {
             for active in ViewTab::ALL {
-                for sys in sys_sets {
-                    let bar = plan_top_bar(width, active, false, sys);
+                for (ascii, sys) in [false, true]
+                    .into_iter()
+                    .flat_map(|ascii| sys_sets.into_iter().map(move |sys| (ascii, sys)))
+                {
+                    let bar = plan_top_bar(width, active, ascii, sys, COUNTS);
                     for pair in bar.slots.windows(2) {
-                        assert!(
-                            pair[0].x + pair[0].width <= pair[1].x,
-                            "overlap at width {width}, active {active:?}, sys {sys:?}"
-                        );
+                        assert_eq!(pair[0].x + pair[0].width + bar.form.gap(), pair[1].x);
                     }
                     for slot in &bar.slots {
-                        assert!(
-                            slot.x + slot.width <= width,
-                            "slot past right edge at width {width}, active {active:?}, sys {sys:?}"
-                        );
+                        let text = slot.parts.segments().concat();
+                        assert!(slot.x + slot.width <= width, "width {width}, {slot:?}");
+                        assert_eq!(usize::from(slot.width), text.width());
+                        assert!(!text.trim().is_empty());
+                        if ascii {
+                            assert!(text.is_ascii());
+                            assert_ne!(bar.form, TabForm::Icons);
+                        }
                     }
-                    if let Some((_, sys_x)) = bar.sys {
-                        let last_end = bar.slots.last().map(|s| s.x + s.width).unwrap_or(0);
-                        assert!(
-                            sys_x >= last_end + 2,
-                            "sys too close at width {width}, active {active:?}, sys {sys:?}"
-                        );
+                    if let Some((form, sys_x)) = bar.sys {
+                        let last = bar.slots.last().unwrap();
+                        assert!(sys_x >= last.x + last.width + 2);
+                        let sys_width = match form {
+                            SysForm::Full => sys.full,
+                            SysForm::NoDisk => sys.no_disk,
+                            SysForm::Badge => sys.badge,
+                        };
+                        assert_eq!(sys_x + sys_width + 1, width);
+                        assert_eq!(bar.slots.len(), ViewTab::ALL.len());
                     }
                 }
             }
@@ -438,52 +620,42 @@ mod tests {
     }
 
     #[test]
-    fn ascii_active_slot_uses_brackets() {
-        assert_eq!(
-            slot_text(ViewTab::Overview, LabelSet::Full, true, true),
-            "[Overview]"
-        );
-    }
-
-    #[test]
     fn mockups_match_the_design() {
-        // The three tab rows in the design §Top bar layout (110/80/40 columns):
-        //  " [Overview] Quota Usage Terminals Budgets Inbox System Workflows Messages      ● OK  cpu 23%  ram 61%  C: 78%"
-        //  " [Over] Quota Usage Terms Budg Inbox Sys Flows Msgs      ● OK  cpu 23%  ram 61%"
-        //  " 1 2 3 [4 Terms] 5 6 7 8 9         ● OK"
         let cases = [
+            (
+                200,
+                ViewTab::Overview,
+                " ¹⌂ Overview    ²◔ Quota    ³∑ Usage    ⁴▣ Terminals 5    ⁵$ Budgets    ⁶✉ Inbox 3    ⁷⚙ System    ⁸⇄ Workflows 1    ⁹≡ Messages ",
+                Some((SysForm::Full, 169)),
+            ),
             (
                 110,
                 ViewTab::Overview,
-                " [Overview] Quota Usage Terminals Budgets Inbox System Workflows Messages",
+                " ⌂ Over   ◔ Quota   ∑ Usage   ▣ Terms 5   $ Budg   ✉ Inbox 3   ⚙ Sys   ⇄ Flows 1   ≡ Msgs ",
+                Some((SysForm::Badge, 105)),
             ),
             (
                 80,
                 ViewTab::Overview,
-                " [Over] Quota Usage Terms Budg Inbox Sys Flows Msgs",
+                " ⌂ Over   ◔   ∑   ▣ 5   $   ✉ 3   ⚙   ⇄ 1   ≡ ",
+                Some((SysForm::Badge, 75)),
             ),
             (
                 40,
                 ViewTab::Section(Section::Terminals),
-                " 1 2 3 [4 Terms] 5 6 7 8 9",
+                " 1 2 3  4 Terms  5 6 7 8 9",
+                Some((SysForm::Badge, 35)),
             ),
         ];
-        let sys = SysWidths {
-            full: 30,
-            no_disk: 22,
-            badge: 4,
-        };
-        for (width, active, expected) in cases {
-            let bar = plan_top_bar(width, active, true, sys);
-            let joined = format!(
-                " {}",
-                bar.slots
-                    .iter()
-                    .map(|slot| slot_text(slot.tab, bar.labels, slot.tab == active, true))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            assert_eq!(joined, expected, "mockup at width {width}");
+        for (width, active, expected_tabs, expected_sys) in cases {
+            let bar = plan_top_bar(width, active, false, SYS, COUNTS);
+            let mut tabs = String::new();
+            for slot in &bar.slots {
+                tabs.push_str(&" ".repeat(usize::from(slot.x) - tabs.width()));
+                tabs.push_str(&slot.parts.segments().concat());
+            }
+            assert_eq!(tabs, expected_tabs, "mockup at width {width}");
+            assert_eq!(bar.sys, expected_sys);
         }
     }
 }

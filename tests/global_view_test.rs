@@ -7,7 +7,7 @@ use agmag::board::global::{
 };
 use agmag::board::global_view::draw_global;
 use agmag::board::theme::{ThemeName, theme};
-use agmag::board::topbar::ViewTab;
+use agmag::board::topbar::{TabCounts, ViewTab};
 use agmag::config::Config;
 use agmag::dashboard::{Section, Snapshot, TermView, WorkflowView, snapshot};
 use agmag::report::QuotaRow;
@@ -959,7 +959,7 @@ fn hit_map_records_what_the_overview_drew() {
         .iter()
         .filter_map(|(_, p)| match p {
             HitPanel::Section(s) => Some(*s),
-            HitPanel::Output | HitPanel::CmdLine | HitPanel::Tab(_) => None,
+            HitPanel::Output | HitPanel::CmdLine | HitPanel::Tab(_) | HitPanel::SysSummary => None,
         })
         .collect();
     assert_eq!(
@@ -2046,44 +2046,252 @@ fn data_with_system() -> GlobalData {
     d
 }
 
+fn top_bar_x(buf: &Buffer, text: &str) -> u16 {
+    let line = row_text(buf, 0);
+    let byte = line
+        .find(text)
+        .unwrap_or_else(|| panic!("missing {text:?}: {line}"));
+    line[..byte].chars().count() as u16
+}
+
 #[test]
-fn top_bar_at_110_shows_full_tabs_and_sys() {
+fn top_bar_styles_active_padding_inactive_parts_and_hovered_label() {
+    let d = data_with_system();
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let palette = theme(state.theme);
+    let buf = render((160, 30), &state, &d, false);
+    let active = top_bar_x(&buf, " ¹⌂ Overview ");
+    for x in active..active + 13 {
+        let cell = &buf[(x, 0)];
+        assert_eq!(cell.fg, palette.accent);
+        assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
+    }
+
+    let hint = top_bar_x(&buf, "²◔ Quota");
+    let label = hint + 3;
+    let ev = MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: hint - 1,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    state.on_mouse(ev, &d, NOW);
+    let hovered = render((160, 30), &state, &d, false);
+    for x in label..label + 5 {
+        assert!(hovered[(x, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(hovered[(x, 0)].fg, palette.selected);
+    }
+    assert_eq!(buf[(label, 0)].fg, palette.muted);
+    assert_eq!(hovered[(hint, 0)].fg, palette.muted);
+    assert!(hovered[(hint, 0)].modifier.contains(Modifier::DIM));
+    assert_eq!(hovered[(hint + 1, 0)].fg, palette.accent);
+    for x in [hint - 1, hint, hint + 1, hint + 2, label + 5] {
+        assert!(!hovered[(x, 0)].modifier.contains(Modifier::UNDERLINED));
+    }
+}
+
+#[test]
+fn top_bar_hover_is_suppressed_by_popup_and_output() {
+    for popup in [true, false] {
+        let mut d = data_with_system();
+        let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+        // Hover works on a single-section view as well as on Overview.
+        state.set_tab(ViewTab::Section(Section::Usage), &d);
+        let buf = render((160, 30), &state, &d, false);
+        let quota = top_bar_x(&buf, "Quota");
+        let ev = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: quota,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(state.on_mouse(ev, &d, NOW), (true, GEffect::None));
+
+        if popup {
+            state.popup = Some(Popup::Confirm {
+                prompt: "Confirm?".into(),
+                input: String::new(),
+            });
+        } else {
+            d.output = Some("Output".into());
+        }
+        let buf = render((160, 30), &state, &d, false);
+        assert!(!buf[(quota, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(state.on_mouse(ev, &d, NOW), (false, GEffect::None));
+
+        state.popup = None;
+        d.output = None;
+        let buf = render((160, 30), &state, &d, false);
+        assert!(!buf[(quota, 0)].modifier.contains(Modifier::UNDERLINED));
+    }
+}
+
+#[test]
+fn top_bar_count_colors_follow_inbox_urgency_and_active_workflows() {
+    let mut d = data_with_system();
+    let snap = d.snap.as_mut().unwrap();
+    snap.terminals.push(terminal("agent", "worker"));
+    snap.inbox.push(InboxRow {
+        source: "message".into(),
+        kind: Some("REPORT".into()),
+        ..InboxRow::default()
+    });
+    snap.workflows.push(WorkflowView {
+        task_id: "task".into(),
+        tier: "1".into(),
+        attempt: 1,
+        state: "working".into(),
+        terminal: "-".into(),
+        age_s: 0,
+        last_error: None,
+    });
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let palette = theme(state.theme);
+    let buf = render((160, 30), &state, &d, false);
+    for (name, color) in [
+        ("Terminals 1", palette.muted),
+        ("Inbox 1", palette.muted),
+        ("Workflows 1", palette.warn),
+    ] {
+        let x = top_bar_x(&buf, name) + name.len() as u16 - 1;
+        assert_eq!(buf[(x, 0)].fg, color, "{name}");
+        assert!(!buf[(x, 0)].modifier.contains(Modifier::BOLD));
+    }
+
+    d.snap.as_mut().unwrap().inbox[0].kind = Some("QUESTION".into());
+    let buf = render((160, 30), &state, &d, false);
+    let x = top_bar_x(&buf, "Inbox 1") + 6;
+    assert_eq!(buf[(x, 0)].fg, palette.error);
+    assert!(buf[(x, 0)].modifier.contains(Modifier::BOLD));
+
+    state.set_tab(ViewTab::Section(Section::Inbox), &d);
+    let buf = render((160, 30), &state, &d, false);
+    let x = top_bar_x(&buf, "Inbox 1") + 6;
+    assert_eq!(buf[(x, 0)].fg, palette.error);
+    assert_eq!(buf[(x, 0)].bg, palette.accent);
+    assert!(buf[(x, 0)].modifier.contains(Modifier::BOLD));
+    assert!(!buf[(x, 0)].modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_unfinished_runs() {
+    let mut data = data_with_system();
+    let snap = data.snap.as_mut().unwrap();
+    snap.terminals = vec![
+        terminal("agent", "worker"),
+        TermView {
+            app: "pwsh".into(),
+            ..empty_terminal("shell", "shell")
+        },
+    ];
+    snap.workflows = [
+        "working",
+        "queued",
+        "paused",
+        "needs_attention",
+        "ready",
+        "cancelled",
+    ]
+    .into_iter()
+    .map(|state| WorkflowView {
+        task_id: state.into(),
+        tier: "1".into(),
+        attempt: 1,
+        state: state.into(),
+        terminal: "-".into(),
+        age_s: 0,
+        last_error: None,
+    })
+    .collect();
+    snap.inbox = vec![
+        InboxRow {
+            source: "message".into(),
+            kind: Some("REPORT".into()),
+            ..InboxRow::default()
+        },
+        InboxRow {
+            source: "message".into(),
+            kind: Some("QUESTION".into()),
+            resolved_ms: Some(NOW),
+            ..InboxRow::default()
+        },
+    ];
+    let counts = TabCounts {
+        terminals: 1,
+        inbox: 1,
+        inbox_urgent: false,
+        // paused and needs_attention runs are unfinished and need the user most.
+        workflows: 4,
+    };
+    assert_eq!(TabCounts::from_snapshot(Some(snap)), counts);
+    for (source, kind) in [
+        ("message", "HỎI"),
+        ("message", "blocked"),
+        ("blocked", "permission"),
+    ] {
+        snap.inbox.push(InboxRow {
+            source: source.into(),
+            kind: Some(kind.into()),
+            ..InboxRow::default()
+        });
+        assert_eq!(
+            TabCounts::from_snapshot(Some(snap)),
+            TabCounts {
+                inbox: 2,
+                inbox_urgent: true,
+                ..counts
+            }
+        );
+        snap.inbox.pop();
+    }
+    assert_eq!(TabCounts::from_snapshot(None), TabCounts::default());
+
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let top = row_text(&render((200, 30), &state, &data, false), 0);
+    for badge in ["⁴▣ Terminals 1", "⁶✉ Inbox 1", "⁸⇄ Workflows 4"] {
+        assert!(top.contains(badge), "{top}");
+    }
+}
+
+#[test]
+fn top_bar_at_110_shows_compact_labels_and_badge() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((110, 30), &state, &data_with_system(), false);
-    assert_eq!(
-        row_text(&buf, 0),
-        "  Overview  Quota Usage Terminals Budgets Inbox System Workflows Messages    ● BUSY  cpu 23%  ram 61%  C: 78% "
-    );
+    let top = row_text(&buf, 0);
+    assert!(top.starts_with(" ⌂ Over   ◔ Quota   ∑ Usage"), "{top}");
+    assert!(top.ends_with("● BUSY "), "{top}");
     let palette = theme(state.theme);
-    for x in 1..11 {
+    for x in 0..8 {
         let cell = &buf[(x, 0)];
         assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
         assert_eq!(cell.fg, palette.accent);
     }
     assert_eq!(buf[(12, 0)].fg, palette.muted);
-    assert_eq!(buf[(77, 0)].fg, palette.warn);
-    assert!(buf[(77, 0)].modifier.contains(Modifier::BOLD));
-    assert_eq!(buf[(89, 0)].fg, palette.ok);
+    assert_eq!(buf[(103, 0)].fg, palette.warn);
+    assert!(buf[(103, 0)].modifier.contains(Modifier::BOLD));
     assert_eq!(buf[(0, 1)].symbol(), "╭");
 }
 
 #[test]
-fn top_bar_at_80_is_compact() {
+fn top_bar_at_80_keeps_icons_and_the_active_label() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((80, 24), &state, &data_with_system(), false);
-    assert_eq!(
-        row_text(&buf, 0),
-        "  Over  Quota Usage Terms Budg Inbox Sys Flows Msgs    ● BUSY  cpu 23%  ram 61% "
+    let top = row_text(&buf, 0);
+    assert!(
+        top.starts_with(" ⌂ Over   ◔   ∑   ▣   $   ✉   ⚙   ⇄   ≡ "),
+        "{top}"
     );
+    assert!(top.ends_with("● BUSY "), "{top}");
 }
 
 #[test]
-fn top_bar_ascii_brackets() {
+fn top_bar_ascii_uses_digit_hints_and_no_icons() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
-    let buf = render((110, 30), &state, &data_with_system(), true);
+    let buf = render((200, 30), &state, &data_with_system(), true);
     let top = row_text(&buf, 0);
-    assert!(top.contains("[Overview]"), "{top}");
+    assert!(top.starts_with(" 1: Overview    2: Quota"), "{top}");
     assert!(top.contains("[BUSY]"), "{top}");
+    assert!(top.is_ascii(), "{top}");
     assert!(
         !text(&buf)
             .chars()
@@ -2104,24 +2312,49 @@ fn no_top_bar_below_twelve_rows() {
 
 #[test]
 fn tab_slots_and_sys_are_hit_targets() {
-    let state = GlobalState::new(ThemeName::CatppuccinMocha);
-    render((110, 30), &state, &data_with_system(), false);
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let d = data_with_system();
+    render((110, 30), &state, &d, false);
     let map = state.hit_map();
-    for (x, tab) in [4, 14, 20, 27, 37, 45, 51, 59, 68]
-        .into_iter()
-        .zip(ViewTab::ALL)
+    for ((start, end), tab) in [
+        (0, 7),
+        (9, 17),
+        (19, 27),
+        (29, 37),
+        (39, 46),
+        (48, 56),
+        (58, 64),
+        (66, 74),
+        (76, 83),
+    ]
+    .into_iter()
+    .zip(ViewTab::ALL)
     {
-        assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::Tab(tab))));
+        for x in [start, end] {
+            assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::Tab(tab))));
+        }
     }
-    for x in [77, 89, 108] {
-        assert_eq!(
-            hit(&map, x, 0),
-            Some(Hit::Panel(HitPanel::Tab(ViewTab::Section(Section::System))))
-        );
+    for x in [103, 108] {
+        assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::SysSummary)));
     }
-    for x in [0, 11, 76, 109] {
-        assert_eq!(hit(&map, x, 0), None, "padding at {x} is not clickable");
+    for x in [8, 18, 28, 38, 47, 57, 65, 75, 84, 102, 109] {
+        assert_eq!(hit(&map, x, 0), None, "gap at {x} is not clickable");
     }
+
+    let mut ev = MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 58,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(state.on_mouse(ev, &d, NOW), (true, GEffect::None));
+    assert_eq!(state.hover_tab, Some(ViewTab::Section(Section::System)));
+    ev.column = 103;
+    assert_eq!(state.on_mouse(ev, &d, NOW), (true, GEffect::None));
+    assert_eq!(state.hover_tab, None);
+    ev.kind = MouseEventKind::Down(MouseButton::Left);
+    assert_eq!(state.on_mouse(ev, &d, NOW), (true, GEffect::None));
+    assert_eq!(state.tab, ViewTab::Section(Section::System));
 }
 
 #[test]

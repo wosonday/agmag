@@ -209,8 +209,8 @@ pub fn revoke_grant(store: &Store, lane: &str, task: &str, action: &str, now: i6
     Ok(())
 }
 
-/// English message types shown in `agm tui`, paired with the stored code (SQLite, forwarded text, `agm send --type`).
-pub const KINDS_EN: [(&str, &str); 7] = [
+/// Canonical English message kinds paired with their legacy Vietnamese codes.
+pub const LEGACY_KINDS: [(&str, &str); 7] = [
     ("ASSIGN", "GIAO"),
     ("REPORT", "BÁO CÁO"),
     ("ERROR", "LỖI"),
@@ -220,12 +220,29 @@ pub const KINDS_EN: [(&str, &str); 7] = [
     ("FAIL", "CHƯA ĐẠT"),
 ];
 
+/// English message types shown in `agm tui`, paired with the stored code (SQLite, forwarded text, `agm send --type`).
+pub const KINDS_EN: [(&str, &str); 7] = LEGACY_KINDS;
+
+/// Resolve an English or Vietnamese message kind to its canonical English name.
+pub fn canonical_kind(input: &str) -> Option<&'static str> {
+    let input = input.trim();
+    let uppercase = input.to_uppercase();
+    LEGACY_KINDS.into_iter().find_map(|(en, vi)| {
+        (en.eq_ignore_ascii_case(input) || vi == input || vi == uppercase).then_some(en)
+    })
+}
+
+/// Stored spellings for a canonical kind, English first.
+pub fn kind_aliases(canonical: &str) -> Vec<&'static str> {
+    LEGACY_KINDS
+        .into_iter()
+        .find_map(|(en, vi)| (en == canonical).then(|| vec![en, vi]))
+        .unwrap_or_default()
+}
+
 /// English name of a stored code for display; unknown codes are returned unchanged.
 pub fn kind_to_english(stored: &str) -> &str {
-    KINDS_EN
-        .iter()
-        .find(|(_, vi)| *vi == stored)
-        .map_or(stored, |(en, _)| en)
+    canonical_kind(stored).unwrap_or(stored)
 }
 
 /// Stored code for an English type (any letter case). Whole word only: `REPORTING` is not `REPORT`.
@@ -467,10 +484,12 @@ pub fn normalize_done_source(input: &str) -> Option<String> {
 
 fn done_item_matches_filters(item: &crate::store::InboxRow, filters: &DoneFilters) -> bool {
     if let Some(ref kind) = filters.kind {
+        let expected = kind_to_english(kind);
         let ok = item
             .kind
             .as_deref()
-            .is_some_and(|k| k == kind.as_str() || k.eq_ignore_ascii_case(kind.as_str()));
+            .map(kind_to_english)
+            .is_some_and(|k| k.eq_ignore_ascii_case(expected));
         if !ok {
             return false;
         }

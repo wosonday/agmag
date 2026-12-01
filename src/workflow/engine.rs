@@ -332,18 +332,21 @@ fn advance_stage(
     let seen = run.msg_seen_id;
     for message in store.messages_from_since(&senders, seen)? {
         run.msg_seen_id = message.id;
-        match (stage.as_str(), message.kind.as_str()) {
-            (_, "HỎI" | "CHẶN") => {
+        match (
+            stage.as_str(),
+            actions::canonical_kind(&message.kind).unwrap_or(""),
+        ) {
+            (_, "QUESTION" | "BLOCKED") => {
                 return pause(store, run, &format!("{role} asked: {}", message.text), now);
             }
-            ("working", "BÁO CÁO" | "ĐẠT" | "LỖI") => {
+            ("working", "REPORT" | "PASS" | "ERROR") => {
                 return worker_to_gate(store, run, now);
             }
-            ("reviewing", "ĐẠT") => return review_pass(store, cfg, hc, git, run, now),
-            ("reviewing", "CHƯA ĐẠT") => {
+            ("reviewing", "PASS") => return review_pass(store, cfg, hc, git, run, now),
+            ("reviewing", "FAIL") => {
                 return review_fail(store, cfg, hc, run, &message.text, now);
             }
-            ("docs_updating", "BÁO CÁO" | "ĐẠT") => {
+            ("docs_updating", "REPORT" | "PASS") => {
                 return finish_docs(store, cfg, hc, git, run, now);
             }
             _ => {}
@@ -829,7 +832,7 @@ fn is_queued_review_verdict(store: &Store, run: &TaskRun, verdict: &str) -> Resu
     // retained an earlier error, so check the message that queued the run.
     Ok(store.conn().query_row(
         "SELECT EXISTS (
-             SELECT 1 FROM messages WHERE id = ?1 AND kind = 'CHƯA ĐẠT' AND text = ?2
+             SELECT 1 FROM messages WHERE id = ?1 AND kind IN ('FAIL', 'CHƯA ĐẠT') AND text = ?2
                AND (from_t = ?3 OR from_t = (SELECT name FROM terminals WHERE address = ?3))
          )",
         rusqlite::params![run.msg_seen_id, verdict, run.stage_terminal],

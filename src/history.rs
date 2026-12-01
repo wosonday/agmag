@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{Row, params_from_iter, types::Value};
 
-use crate::actions::kind_from_english;
+use crate::actions::{canonical_kind, kind_aliases};
 use crate::store::Store;
 use crate::workflow::WORKFLOW_ACTOR;
 
@@ -93,16 +93,6 @@ pub fn search(store: &Store, q: &LogQuery) -> Result<Vec<LogHit>> {
         binds.push(Value::Text(t.clone()));
         i
     });
-    let kind_idx = q.kind.as_ref().map(|k| {
-        let i = next;
-        next += 1;
-        // English aliases map to the stored code; other kinds compare case-insensitively.
-        binds.push(Value::Text(kind_from_english(k).unwrap_or(k).to_string()));
-        i
-    });
-    let limit_idx = next;
-    binds.push(Value::Integer(q.limit as i64));
-
     let mut actions = Vec::new();
     let mut messages = Vec::new();
     let mut workflow = vec!["last_error IS NOT NULL".to_string()];
@@ -130,11 +120,31 @@ pub fn search(store: &Store, q: &LogQuery) -> Result<Vec<LogHit>> {
         messages.push(format!("task = ?{i}"));
         workflow.push(format!("task_id = ?{i}"));
     }
-    if let Some(i) = kind_idx {
-        actions.push(format!("UPPER(kind) = UPPER(?{i})"));
-        messages.push(format!("UPPER(kind) = UPPER(?{i})"));
-        workflow.push(format!("UPPER(state) = UPPER(?{i})"));
+    if let Some(kind) = &q.kind {
+        let (kind_filter, state_filter) = if let Some(canonical) = canonical_kind(kind) {
+            let legacy_idx = next + 1;
+            binds.extend(
+                kind_aliases(canonical)
+                    .into_iter()
+                    .map(|alias| Value::Text(alias.to_owned())),
+            );
+            (
+                format!("kind IN (?{next}, ?{legacy_idx})"),
+                format!("state IN (?{next}, ?{legacy_idx})"),
+            )
+        } else {
+            binds.push(Value::Text(kind.clone()));
+            (
+                format!("UPPER(kind) = UPPER(?{next})"),
+                format!("UPPER(state) = UPPER(?{next})"),
+            )
+        };
+        actions.push(kind_filter.clone());
+        messages.push(kind_filter);
+        workflow.push(state_filter);
     }
+    let limit_idx = binds.len() + 1;
+    binds.push(Value::Integer(q.limit as i64));
 
     let sql = format!(
         "SELECT ts_ms, source, kind, actor, target, task, text, ok FROM (

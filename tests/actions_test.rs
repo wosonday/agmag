@@ -1578,6 +1578,45 @@ fn done_source_accepts_workflow() {
 }
 
 #[test]
+fn canonical_kind_accepts_both_spellings() {
+    use agmag::actions::{LEGACY_KINDS, canonical_kind, kind_aliases, kind_to_english};
+
+    for (en, vi) in LEGACY_KINDS {
+        assert_eq!(canonical_kind(en), Some(en));
+        assert_eq!(canonical_kind(&en.to_lowercase()), Some(en));
+        assert_eq!(canonical_kind(vi), Some(en));
+        assert_eq!(canonical_kind(&vi.to_lowercase()), Some(en));
+        assert_eq!(canonical_kind(&format!("  {vi} ")), Some(en));
+    }
+    for unknown in ["REPORTING", "", "BÁO"] {
+        assert_eq!(canonical_kind(unknown), None);
+    }
+    assert_eq!(kind_aliases("FAIL"), ["FAIL", "CHƯA ĐẠT"]);
+    assert!(kind_aliases("other").is_empty());
+    assert_eq!(kind_to_english("CHƯA ĐẠT"), "FAIL");
+    assert_eq!(kind_to_english("other"), "other");
+}
+
+#[test]
+fn done_kind_filter_matches_either_spelling() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let vi = store
+        .open_inbox(Some("t1"), "message", Some("BÁO CÁO"), "legacy report", 1)?
+        .unwrap();
+    let en = store
+        .open_inbox(Some("t1"), "message", Some("REPORT"), "English report", 2)?
+        .unwrap();
+    let filters = actions::DoneFilters {
+        kind: actions::normalize_done_kind("report"),
+        ..Default::default()
+    };
+    let mut done = actions::dismiss_done(&store, vec![], filters, false, false, 10)?.done;
+    done.sort_unstable();
+    assert_eq!(done, [vi, en]);
+    Ok(())
+}
+
+#[test]
 fn dismiss_done_filters_kind_terminal_source_and_blocked_rules() -> anyhow::Result<()> {
     use agmag::actions::{DoneFilters, dismiss_done, normalize_done_kind};
     use agmag::store::Store;

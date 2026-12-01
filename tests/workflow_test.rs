@@ -1442,6 +1442,26 @@ fn report_moves_to_gate_and_pass_spawns_reviewer() -> Result<()> {
 }
 
 #[test]
+fn worker_report_in_english_moves_to_gate() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    report(&f.store, "t1", "REPORT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    *f.git.head.borrow_mut() = "abcdef0123456789abcdef0123456789abcdef01".into();
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.attempt, 1);
+    assert_eq!(row.head_sha.as_ref(), Some(&*f.git.head.borrow()));
+    assert_eq!(row.state, "reviewing");
+    assert_eq!(row.stage_terminal.as_deref(), Some("t2"));
+    let runs = f.hc.runs.borrow();
+    assert_eq!(runs[1].name.as_deref(), Some("wf-abc-r2"));
+    assert_eq!(runs[1].labels["agm.role"], "reviewer");
+    Ok(())
+}
+
+#[test]
 fn finished_worker_goes_to_gate() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.store.finish_terminal("t1", None, f.now)?;
@@ -1964,6 +1984,28 @@ fn second_round_review_record_number() -> Result<()> {
         .replace("abcdef0123456789abcdef0123456789abcdef01".into());
     f.pass_gate()?;
     report(&f.store, "t3", "ĐẠT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(
+        row.review_ref.as_deref(),
+        Some(".agents/reviews/abc-2.md@abcdef0123456789abcdef0123456789abcdef01")
+    );
+    Ok(())
+}
+
+#[test]
+fn reviewer_fail_in_english_requeues_worker() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "FAIL", "fix first")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.pass_gate()?;
+    report(&f.store, "t3", "PASS")?;
     f.tick()?;
     let row = f.row()?;
     assert_eq!(row.state, "ready");
@@ -2605,6 +2647,33 @@ fn queued_review_feedback_survives_an_earlier_reviewer_pause() -> Result<()> {
     // Resuming a paused reviewer leaves its last_error on the run.
     row.last_error = Some("reviewer asked: confirm the scope".into());
     assert!(f.store.cas_task_run(&row, "queued")?);
+
+    f.tick()?;
+    assert_eq!(f.row()?.terminal.as_deref(), Some("t1"));
+    assert_eq!(f.row()?.brief_extra, None);
+    let calls = f.hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send t1 "));
+    Ok(())
+}
+
+#[test]
+fn queued_review_verdict_accepts_english_fail() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    let verdict_id = stage_message(&f.store, "t2", "FAIL", "fix review issue")?;
+    let mut row = f.row()?;
+    row.state = "queued".into();
+    row.review_rounds = 1;
+    row.brief_extra = Some("fix review issue".into());
+    row.msg_seen_id = verdict_id;
+    // A previous reviewer pause forces the queued verdict check to read the message.
+    row.last_error = Some("reviewer asked: confirm the scope".into());
+    assert!(f.store.cas_task_run(&row, "reviewing")?);
+    f.store.finish_terminal("t2", None, f.now)?;
+    f.hc.terminals.borrow_mut()[1]["state"] = json!("finished");
+    f.hc.calls.borrow_mut().clear();
+    f.engine = engine();
 
     f.tick()?;
     assert_eq!(f.row()?.terminal.as_deref(), Some("t1"));

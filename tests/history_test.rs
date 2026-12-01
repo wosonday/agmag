@@ -282,6 +282,28 @@ fn kind_filter_maps_english_message_kinds() {
 }
 
 #[test]
+fn kind_filter_matches_both_spellings() {
+    let store = Store::open_in_memory().unwrap();
+    message(&store, 100, "BÁO CÁO", None, "legacy report");
+    message(&store, 200, "REPORT", None, "English report");
+    message(&store, 300, "PASS", None, "unrelated");
+
+    for kind in ["REPORT", "report", "BÁO CÁO"] {
+        let hits = search(
+            &store,
+            &LogQuery {
+                kind: Some(kind.into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let kinds: Vec<_> = hits.iter().map(|hit| hit.kind.as_str()).collect();
+        assert_eq!(kinds, ["REPORT", "BÁO CÁO"], "kind={kind}");
+    }
+}
+
+#[test]
 fn filters_combine_with_and() {
     let store = Store::open_in_memory().unwrap();
     action(

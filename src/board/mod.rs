@@ -5,13 +5,18 @@
 
 pub mod ansi;
 pub mod app;
+pub mod appcmd;
 pub mod cmd;
+pub mod dirlabel;
 pub mod flows;
 pub mod global;
 pub mod global_view;
 pub mod layout;
+pub(crate) mod mouse;
 pub mod state;
+pub mod sysline;
 pub mod theme;
+pub mod topbar;
 pub mod view;
 
 use std::io::{self, IsTerminal};

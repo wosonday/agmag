@@ -11,7 +11,7 @@ use agmag::board::topbar::ViewTab;
 use agmag::config::Config;
 use agmag::dashboard::{MessagesWindow, Section, Snapshot, TermView, WorkflowView, snapshot};
 use agmag::report::QuotaRow;
-use agmag::store::{InboxRow, MessageRow, Store};
+use agmag::store::{InboxRow, MessageRow, NewRun, Store};
 use agmag::sysmon::{CpuStats, DiskStats, MemStats, SysStats};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -685,6 +685,32 @@ fn workflows_panel_renders_at_110() {
     let (_, _, _, _) = panel_rect(&buf, "Workflows");
     assert!(has(&buf, "abc"), "missing task id:\n{}", text(&buf));
     assert!(has(&buf, "gate_checking"), "missing state:\n{}", text(&buf));
+}
+
+#[test]
+fn workflows_panel_shows_headless_runs() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    store.insert_run(
+        &NewRun {
+            tool: "codex".into(),
+            task: Some("10".into()),
+            ..Default::default()
+        },
+        NOW - 60_000,
+    )?;
+    let mut d = data(&[Section::Workflows]);
+    d.snap = Some(snapshot(&store, &Config::builtin(), NOW)?);
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, false);
+    for needle in [
+        "Workflows (0 flows · 1 run)",
+        "RUNS",
+        "run:1 #10",
+        "running",
+    ] {
+        assert!(has(&buf, needle), "missing {needle:?}:\n{}", text(&buf));
+    }
+    Ok(())
 }
 
 #[test]

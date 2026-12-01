@@ -12,7 +12,8 @@ use agmag::dashboard::{Section, Snapshot, TuiCmd, one_line, parse_command, parse
 use agmag::hc::Hc;
 use agmag::project::{self, CdMatch, ProjectKey, RootCache};
 use agmag::project_render;
-use agmag::store::Store;
+use agmag::runs;
+use agmag::store::{RunFilter, Store};
 
 use crate::tui::pane_width;
 
@@ -311,6 +312,28 @@ fn outcome(line: &str, st: &mut CmdState, ctx: &Ctx, front: Front) -> Outcome {
             Ok(None) => Outcome::Note(NoteKind::Err, format!("no inbox item #{id}")),
             Err(e) => Outcome::Note(NoteKind::Err, format!("error: {e:#}")),
         },
+        Ok(TuiCmd::Run(id)) => {
+            let result = match id {
+                Some(id) => runs::show_text(ctx.store, id, ctx.now_ms),
+                None => ctx
+                    .store
+                    .runs(&RunFilter {
+                        now_ms: ctx.now_ms,
+                        ..RunFilter::default()
+                    })
+                    .map(|rows| runs::ls_text(&rows, ctx.now_ms)),
+            };
+            match result {
+                Ok(text) => {
+                    let mut output = String::with_capacity(text.len());
+                    for line in text.lines() {
+                        let _ = writeln!(output, "{}", one_line(line, usize::MAX));
+                    }
+                    Outcome::Shown(output)
+                }
+                Err(e) => Outcome::Note(NoteKind::Err, format!("error: {e:#}")),
+            }
+        }
         Err(e) => Outcome::Note(NoteKind::Err, e),
     }
 }
@@ -879,6 +902,50 @@ mod tests {
             d.outcome,
             Outcome::Note(NoteKind::Ok, "already at all projects".into())
         );
+    }
+
+    #[test]
+    fn tui_command_run_shows_run() -> anyhow::Result<()> {
+        use agmag::store::NewRun;
+
+        assert_eq!(parse_command("run 2"), Ok(TuiCmd::Run(Some(2))));
+        assert_eq!(parse_command("run"), Ok(TuiCmd::Run(None)));
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let hc = FakeHc::default();
+        let who = user();
+        store.insert_run(&NewRun::default(), 0)?;
+        let prompt = "Read the task and report the outcome.";
+        let id = store.insert_run(
+            &NewRun {
+                tool: "codex".into(),
+                prompt: format!("{prompt}\x07"),
+                ..Default::default()
+            },
+            0,
+        )?;
+        assert_eq!(id, 2);
+        for front in [Front::Plain, Front::App] {
+            let mut st = CmdState::new(&store);
+            let shown = run("run 2", &mut st, &store, &cfg, &hc, &who, front);
+            assert!(
+                matches!(&shown.outcome, Outcome::Shown(text) if text.contains(prompt) && !text.contains('\x07')),
+                "{:?}",
+                shown.outcome
+            );
+            let listed = run("run", &mut st, &store, &cfg, &hc, &who, front);
+            assert!(
+                matches!(&listed.outcome, Outcome::Shown(text) if text.contains("run:2 · running · codex") && text.contains("run:1 · running")),
+                "{:?}",
+                listed.outcome
+            );
+            let invalid = run("run x", &mut st, &store, &cfg, &hc, &who, front);
+            assert_eq!(
+                invalid.outcome,
+                Outcome::Note(NoteKind::Err, "usage: run [id]".into())
+            );
+        }
+        Ok(())
     }
 
     #[test]

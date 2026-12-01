@@ -5,7 +5,7 @@ use agmag::dashboard::{
 };
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
 use agmag::report::QuotaRow;
-use agmag::store::{BudgetRow, Store, TaskRun, TerminalRow};
+use agmag::store::{BudgetRow, NewRun, RunFinish, Store, TaskRun, TerminalRow};
 use unicode_width::UnicodeWidthStr;
 
 fn strip_ansi(s: &str) -> String {
@@ -1258,6 +1258,151 @@ fn workflows_section_renders_rows_at_110() -> anyhow::Result<()> {
             line.width()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn workflows_section_lists_runs() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let run = NewRun {
+        tool: "codex".into(),
+        model: Some("gpt-6.2-sol".into()),
+        task: Some("4".into()),
+        ..Default::default()
+    };
+    let minute = 60_000;
+    let running = store.insert_run(&run, WF_NOW - 3 * minute)?;
+    let done = store.insert_run(&run, WF_NOW - 30 * minute)?;
+    let failed = store.insert_run(&run, WF_NOW - 60 * minute)?;
+    let old = store.insert_run(&run, WF_NOW - 3 * 86_400_000)?;
+    for (id, finish, at) in [
+        (
+            done,
+            RunFinish {
+                status: "done".into(),
+                commit_sha: Some("3f2a9c1d".into()),
+                ..Default::default()
+            },
+            WF_NOW - 25 * minute,
+        ),
+        (
+            failed,
+            RunFinish {
+                status: "failed".into(),
+                reason: Some("gates".into()),
+                ..Default::default()
+            },
+            WF_NOW - 57 * minute,
+        ),
+        (
+            old,
+            RunFinish {
+                status: "done".into(),
+                ..Default::default()
+            },
+            WF_NOW - 2 * 86_400_000,
+        ),
+    ] {
+        assert!(store.finish_run(id, &finish, at)?);
+    }
+
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render(&snap, 120));
+    let header = plain
+        .lines()
+        .find(|line| line.contains("WORKFLOWS"))
+        .unwrap();
+    assert!(
+        header.contains("2 flows") && header.contains("3 runs"),
+        "{header}"
+    );
+    let rows = plain
+        .lines()
+        .skip_while(|line| line.trim() != "RUNS")
+        .skip(1);
+    for (line, (id, state, age)) in rows.zip([
+        (running, "running", "3m"),
+        (done, "done 3f2a9c1", "25m"),
+        (failed, "failed gates", "57m"),
+    ]) {
+        assert!(
+            line.contains(&format!("run:{id} #4")) && line.contains(state),
+            "{line}"
+        );
+        assert!(
+            line.contains("codex") && line.contains("gpt-6.2-sol"),
+            "{line}"
+        );
+        assert!(line.ends_with(age), "{line}");
+    }
+    assert_eq!(
+        plain.lines().filter(|line| line.contains("run:")).count(),
+        3,
+        "{plain}"
+    );
+    assert!(!plain.contains(&format!("run:{old}")), "{plain}");
+    assert!(!plain.contains("3f2a9c1d"), "{plain}");
+    assert!(
+        plain.find("wf-working").unwrap() < plain.find("\n  RUNS").unwrap(),
+        "{plain}"
+    );
+    Ok(())
+}
+
+#[test]
+fn workflows_section_without_runs_is_unchanged() -> anyhow::Result<()> {
+    let store = workflow_store()?;
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 120, &[Section::Workflows], None));
+    let section: Vec<_> = plain
+        .lines()
+        .skip_while(|line| !line.contains("WORKFLOWS"))
+        .take_while(|line| !line.contains("RECENT MESSAGES"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        &section[1..],
+        [
+            "task tier att state terminal age",
+            "wf-attention mid 2 needs_attention w-login-7-1 2m",
+            "└ gate failed",
+            "wf-working mid 2 working w-login-7-1 1m",
+        ]
+    );
+    assert!(!section[0].contains("runs"), "{plain}");
+    Ok(())
+}
+
+#[test]
+fn workflows_section_caps_runs_with_running_first() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let run = NewRun {
+        tool: "opencode".into(),
+        ..Default::default()
+    };
+    let stale = store.insert_run(&run, WF_NOW - 3 * 86_400_000)?;
+    let finished = RunFinish {
+        status: "abandoned".into(),
+        ..Default::default()
+    };
+    for i in 1..=11 {
+        let id = store.insert_run(&run, WF_NOW - i * 60_000)?;
+        assert!(store.finish_run(id, &finished, WF_NOW - i * 30_000)?);
+    }
+    let snap = snapshot(&store, &Config::builtin(), WF_NOW)?;
+    let plain = strip_ansi(&render_view(&snap, 120, &[Section::Workflows], None));
+    let rows: Vec<_> = plain.lines().filter(|line| line.contains("run:")).collect();
+    assert_eq!(rows.len(), 10, "{plain}");
+    assert!(
+        rows[0].contains(&format!("run:{stale} ")) && rows[0].contains("running (stale?)"),
+        "{plain}"
+    );
+    assert!(
+        rows[1].contains("run:2 ") && rows[1].contains("abandoned"),
+        "{plain}"
+    );
+    assert!(rows[9].contains("run:10 "), "{plain}");
+    assert!(!plain.contains("no workflow runs"), "{plain}");
     Ok(())
 }
 

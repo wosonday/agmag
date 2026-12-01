@@ -1446,6 +1446,7 @@ mod tests {
             live_rotation_pairs: Vec::new(),
             budgets: Vec::<BudgetView>::new(),
             workflows: Vec::new(),
+            runs: Vec::new(),
             inbox: inbox_items,
             messages: Vec::<MessageRow>::new(),
             messages_window: Default::default(),

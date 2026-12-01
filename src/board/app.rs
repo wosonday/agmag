@@ -2160,6 +2160,7 @@ mod tests {
             live_rotation_pairs: Vec::new(),
             budgets: Vec::new(),
             workflows: Vec::new(),
+            runs: Vec::new(),
             inbox: vec![ov_inbox(7), ov_inbox(8)],
             messages: vec![MessageRow {
                 id: 1,

@@ -11,6 +11,7 @@ use crate::actions::{KINDS, LEGACY_KINDS, canonical_kind, kind_to_english};
 use crate::config::Config;
 use crate::policy::{budget_value, enabled, session_context_pct};
 use crate::report::{QuotaRow, UsageBucket, UsageSummary, spark_bar, usage_summary};
+use crate::runs::{STALE_AFTER_MS, run_party};
 use crate::store::{InboxRow, MessageRow, Store, TaskRun};
 use crate::sysmon::{CpuStats, Load, SysStats, human_bytes, load_level, load_verdict, mount_label};
 use crate::workflow::FINAL_STATES;
@@ -80,6 +81,17 @@ pub struct WorkflowView {
     pub last_error: Option<String>,
 }
 
+/// One headless run in the Workflows section.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunView {
+    pub id: i64,
+    pub task: String,
+    pub tool: String,
+    pub model: String,
+    pub state: String,
+    pub age_s: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub now_s: i64,
@@ -90,6 +102,7 @@ pub struct Snapshot {
     pub live_rotation_pairs: Vec<(String, String, String)>,
     pub budgets: Vec<BudgetView>,
     pub workflows: Vec<WorkflowView>,
+    pub runs: Vec<RunView>,
     pub inbox: Vec<InboxRow>,
     pub messages: Vec<MessageRow>,
     /// Age window of the Messages panel; the loaded rows are filtered at render time.
@@ -283,6 +296,46 @@ fn workflow_views(store: &Store, now_ms: i64) -> Result<Vec<WorkflowView>> {
     Ok(out)
 }
 
+fn run_views(store: &Store, now_ms: i64) -> Result<Vec<RunView>> {
+    let mut stmt = store.conn().prepare(
+        "SELECT id, task, tool, model, status, reason, commit_sha,
+                COALESCE(finished_ms, started_ms) AS activity_ms
+         FROM headless_runs
+         WHERE status = 'running' OR finished_ms >= ?1
+         ORDER BY (status = 'running') DESC, activity_ms DESC, id DESC
+         LIMIT 10",
+    )?;
+    let cutoff = now_ms.saturating_sub(86_400_000);
+    Ok(stmt
+        .query_map([cutoff], |row| {
+            let mut state: String = row.get(4)?;
+            let age_ms = now_ms.saturating_sub(row.get(7)?);
+            let label: Option<String> = match state.as_str() {
+                "running" if age_ms > STALE_AFTER_MS => Some("(stale?)".into()),
+                "done" => row
+                    .get::<_, Option<String>>(6)?
+                    .map(|commit| commit.chars().take(7).collect()),
+                "failed" => row.get(5)?,
+                _ => None,
+            };
+            if let Some(label) = label.filter(|label| !label.is_empty()) {
+                state.push(' ');
+                state.push_str(&label);
+            }
+            Ok(RunView {
+                id: row.get(0)?,
+                task: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                tool: row.get(2)?,
+                model: row
+                    .get::<_, Option<String>>(3)?
+                    .unwrap_or_else(|| "-".into()),
+                state,
+                age_s: age_ms / 1000,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
     let mut terminals = Vec::new();
     for t in store.terminals(true)? {
@@ -378,6 +431,7 @@ pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
         live_rotation_pairs,
         budgets,
         workflows: workflow_views(store, now_ms)?,
+        runs: run_views(store, now_ms)?,
         inbox: store.inbox(true)?,
         // The full-screen app's Messages panel grows with free space; `--plain` still shows the newest 5.
         messages: store.messages(SNAPSHOT_MESSAGES)?,
@@ -1429,6 +1483,17 @@ pub fn render_section_body(s: &Snapshot, sec: Section, width: usize) -> String {
     }
 }
 
+pub(crate) fn workflows_title(s: &Snapshot, name: &str, separator: &str) -> String {
+    if s.runs.is_empty() {
+        return name.into();
+    }
+    let flows = s.workflows.len();
+    let runs = s.runs.len();
+    let flow_label = if flows == 1 { "flow" } else { "flows" };
+    let run_label = if runs == 1 { "run" } else { "runs" };
+    format!("{name} ({flows} {flow_label}{separator}{runs} {run_label})")
+}
+
 fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
     let max_w = width.saturating_sub(1);
     let mut out = String::new();
@@ -1764,8 +1829,8 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
             out += &render_system(s.system.as_ref(), max_w);
         }
         Section::Workflows => {
-            out += &section("◇", "WORKFLOWS", width);
-            if s.workflows.is_empty() {
+            out += &section("◇", &workflows_title(s, "WORKFLOWS", " · "), width);
+            if s.workflows.is_empty() && s.runs.is_empty() {
                 for l in wrap_plain_words(
                     "(no workflow runs — agm workflow submit <ID> --repo <PATH>)",
                     "  ",
@@ -1776,7 +1841,9 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                 }
             } else {
                 // Fixed columns: 2 indent + 5 gaps + attempt 3 + age 6 + the four padded cells.
-                let (task_w, tier_w, state_w, term_w) = if max_w >= 75 {
+                let (task_w, tier_w, state_w, term_w) = if max_w >= 75 && !s.runs.is_empty() {
+                    (20, 8, 16, 15)
+                } else if max_w >= 75 {
                     (24, 6, 15, 14)
                 } else if max_w >= 52 {
                     (14, 5, 10, 9)
@@ -1792,6 +1859,17 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                     paint(GRAY, &pad_cells(&one_line("terminal", term_w), term_w)),
                     paint(GRAY, "age"),
                 );
+                let row = |[task, tier, attempt, state, terminal]: [&str; 5], age_s, col| {
+                    format!(
+                        "  {} {} {} {} {} {}\n",
+                        paint(WHITE, &pad_cells(&one_line(task, task_w), task_w)),
+                        paint(CYAN, &pad_cells(&one_line(tier, tier_w), tier_w)),
+                        paint(GRAY, &format!("{attempt:>3}")),
+                        paint(col, &pad_cells(&one_line(state, state_w), state_w)),
+                        paint(WHITE, &pad_cells(&one_line(terminal, term_w), term_w)),
+                        paint(GRAY, &format!("{:>6}", format_age_s(age_s))),
+                    )
+                };
                 for v in s.workflows.iter().take(20) {
                     let col = match v.state.as_str() {
                         "needs_attention" => BRIGHT_RED,
@@ -1800,14 +1878,16 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         "cancelled" => GRAY,
                         _ => BRIGHT_CYAN,
                     };
-                    out += &format!(
-                        "  {} {} {} {} {} {}\n",
-                        paint(WHITE, &pad_cells(&one_line(&v.task_id, task_w), task_w)),
-                        paint(CYAN, &pad_cells(&one_line(&v.tier, tier_w), tier_w)),
-                        paint(GRAY, &format!("{:>3}", v.attempt)),
-                        paint(col, &pad_cells(&one_line(&v.state, state_w), state_w)),
-                        paint(WHITE, &pad_cells(&one_line(&v.terminal, term_w), term_w)),
-                        paint(GRAY, &format!("{:>6}", format_age_s(v.age_s))),
+                    out += &row(
+                        [
+                            &v.task_id,
+                            &v.tier,
+                            &v.attempt.to_string(),
+                            &v.state,
+                            &v.terminal,
+                        ],
+                        v.age_s,
+                        col,
                     );
                     if let Some(err) = &v.last_error {
                         out += &format!(
@@ -1824,6 +1904,21 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         "{}\n",
                         paint(GRAY, &format!("  … {} more", s.workflows.len() - 20))
                     );
+                }
+                if !s.runs.is_empty() {
+                    out += &format!("  {}\n", paint(GRAY, "RUNS"));
+                    for v in &s.runs {
+                        let mut task = run_party(v.id);
+                        if !v.task.is_empty() {
+                            task.push_str(" #");
+                            task.push_str(&v.task);
+                        }
+                        out += &row(
+                            [&task, &v.tool, "-", &v.state, &v.model],
+                            v.age_s,
+                            BRIGHT_CYAN,
+                        );
+                    }
                 }
             }
         }
@@ -2008,11 +2103,12 @@ pub enum TuiCmd {
     CdText(String),
     /// `show <#>` prints one inbox item in full.
     Show(i64),
+    /// `run` lists recent headless runs; `run <id>` shows one in full.
+    Run(Option<i64>),
 }
 
 /// TUI commands: full name shown in the `cmd:` bar, single-letter alias still accepted.
-/// `cd`/`show` take no alias (`c` is cleanup, `s` is send): their alias field is empty.
-pub const TUI_COMMANDS: [(&str, &str, &str); 11] = [
+pub const TUI_COMMANDS: [(&str, &str, &str); 12] = [
     ("reply", "r", "<#> <text>"),
     ("done", "d", "<#|a-b|kind:K|term:T>"),
     ("send", "s", "<terminal> <TYPE> <message>"),
@@ -2023,6 +2119,7 @@ pub const TUI_COMMANDS: [(&str, &str, &str); 11] = [
     ("view", "v", "<up to 3 sections>"),
     ("cd", "", "[project|..] (text: -t <project>)"),
     ("show", "", "<#>"),
+    ("run", "", "[id]"),
     ("quit", "q", ""),
 ];
 
@@ -2225,6 +2322,13 @@ pub fn parse_command(line: &str) -> std::result::Result<TuiCmd, String> {
             .parse::<i64>()
             .map(TuiCmd::Show)
             .map_err(|_| usage("show"))?,
+        "run" if rest.is_empty() => TuiCmd::Run(None),
+        "run" => TuiCmd::Run(Some(
+            rest.parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| usage("run"))?,
+        )),
         other => return Err(usage(other)),
     })
 }

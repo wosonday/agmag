@@ -26,7 +26,7 @@ use super::topbar::{ViewTab, plan_top_bar, slot_text};
 use crate::actions::kind_to_english;
 use crate::dashboard::{
     Section, Snapshot, TermView, messages_notice, render_section_body, sanitize_one_line,
-    visible_messages,
+    visible_messages, workflows_title,
 };
 use crate::project_render::age_label;
 use crate::report::QuotaRow;
@@ -1517,7 +1517,15 @@ fn draw_bridged(
     data: &GlobalData,
     ctx: Ctx,
 ) {
-    let block = panel(format!(" {} ", section_title(sec)), ctx.theme.border, ctx);
+    let name = section_title(sec);
+    let title = if sec == Section::Workflows
+        && let Some(snap) = &data.snap
+    {
+        workflows_title(snap, name, if ctx.ascii { " - " } else { " · " })
+    } else {
+        name.into()
+    };
+    let block = panel(format!(" {title} "), ctx.theme.border, ctx);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

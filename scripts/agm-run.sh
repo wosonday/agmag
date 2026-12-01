@@ -6,6 +6,7 @@ set -u
 
 AGM_BIN="${AGM_BIN:-agm}"
 AGM_RUN_TIMEOUT="${AGM_RUN_TIMEOUT:-3000}"
+CODEX_MODEL="${AGM_RUN_CODEX_MODEL:-gpt-6.2-sol}"
 STUB="${AGM_RUN_TOOL_OVERRIDE:-}"
 SKIP_HEALTH="${AGM_RUN_SKIP_HEALTH:-0}"
 GATE_CMD="${GATE_CMD:-}"
@@ -17,12 +18,13 @@ BATCH=""
 PREFIX=""
 NOTEST=""
 CURRENT_RUN=""
-LAST_RID=""
-LAST_REASON=""
 DONE_OK=0
-STOP_REASON=""
 RETAKE_OF=""
 RETAKE_NOTE=""
+TOOL_ARGS=()
+# Set by split_model.
+M_TOOL=""
+M_MODEL=""
 
 mkdir -p "${LOG_DIR}"
 STATUS_FILE="${LOG_DIR}/STATUS.txt"
@@ -47,39 +49,60 @@ wait_health() {
 }
 
 gates() { # $1 = log file
-  if [ -n "$GATE_CMD" ]; then bash -c "$GATE_CMD" >"$1" 2>&1; return; fi
+  if [ -n "$GATE_CMD" ]; then ( cd "$WT" && bash -c "$GATE_CMD" ) >"$1" 2>&1; return; fi
   ( cd "$WT" && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --offline --no-fail-fast ) >"$1" 2>&1
 }
 
-run_worker() { # $1 = model, $2 = prompt, $3 = logfile, $4 = run id
-  local m="$1" p="$2" lf="$3" rid="$4"
+# MODEL → M_TOOL + M_MODEL: `codex`, `codex:<model>`, `copilot[:<model>]`, or an OpenCode provider/model.
+split_model() {
+  case "$1" in
+    codex) M_TOOL=codex; M_MODEL="$CODEX_MODEL" ;;
+    codex:* | codex/*) M_TOOL=codex; M_MODEL="${1#codex?}" ;;
+    copilot) M_TOOL=copilot; M_MODEL="" ;;
+    copilot:* | copilot/*) M_TOOL=copilot; M_MODEL="${1#copilot?}" ;;
+    *) M_TOOL=opencode; M_MODEL="$1" ;;
+  esac
+}
+
+run_worker() { # $1 = tool, $2 = model, $3 = prompt, $4 = logfile, $5 = run id
+  local t="$1" m="$2" p="$3" lf="$4" rid="$5"
   if [ -n "$STUB" ]; then
     ( cd "$WT" && AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" "$STUB" "$p" </dev/null >"$lf" 2>&1 )
     return $?
   fi
-  if [ "$m" = "codex" ]; then
-    AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -C "$WT" "$p" </dev/null >"$lf" 2>&1
-  elif [ "$m" = "copilot" ]; then
-    AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" copilot -p "$p" --model "$m" --allow-tool shell </dev/null >"$lf" 2>&1
-  else
-    local extra=""
-    case "$m" in openai/*) extra="--standalone";; esac
-    ( cd "$WT" && AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" opencode run $extra --model "$m" "$p" </dev/null >"$lf" 2>&1 )
-  fi
+  case "$t" in
+    codex)
+      AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" codex exec --dangerously-bypass-approvals-and-sandbox \
+        -m "$m" -C "$WT" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} "$p" </dev/null >"$lf" 2>&1 ;;
+    copilot)
+      local margs=()
+      [ -n "$m" ] && margs=(--model "$m")
+      ( cd "$WT" && AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" copilot -p "$p" \
+        ${margs[@]+"${margs[@]}"} ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} </dev/null >"$lf" 2>&1 ) ;;
+    *)
+      local extra=()
+      case "$m" in openai/*) extra=(--standalone) ;; esac
+      ( cd "$WT" && AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" opencode run \
+        ${extra[@]+"${extra[@]}"} --model "$m" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} "$p" </dev/null >"$lf" 2>&1 ) ;;
+  esac
 }
 
-tool_of() {
-  case "$1" in
-    codex | copilot) echo "$1" ;;
-    */*) echo "${1%%/*}" ;;
-    *) echo "other" ;;
-  esac
+prompt_tail() {
+  cat <<'EOF'
+
+You run headless as $AGM_RUN_ID; nobody reads your terminal. When you finish, run:
+  agm send parent --type REPORT "<1-2 lines: files changed, tests added>"
+If you cannot continue without a decision, run:
+  agm send user --type QUESTION "<question>"
+and stop. Use no other agm command.
+EOF
 }
 
 task_prompt() { # $1 = task number, $2 = title
   cat <<EOF
-You are implementing ONE task of the plan $PLAN in the Rust repo at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test --offline --no-fail-fast. Keep each file's existing line endings. Do NOT commit, push, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
+You are implementing ONE task of the plan $PLAN in the Rust repo at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test --offline --no-fail-fast. Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
 EOF
+  prompt_tail
 }
 
 commit_message() { # $1 = title, $2 = model, $3 = run id
@@ -96,93 +119,111 @@ ${AGM_RUN_TRAILER}"
   printf '%s\n' "$msg"
 }
 
+# Start a run and print its id. Retakes copy the worktree, plan, task, title and prompt from RETAKE_OF.
+start_run() { # $1 = tool, $2 = model, $3 = task, $4 = title, $5 = prompt
+  local args=(run start --tool "$1" --batch "${BATCH:-}" --json)
+  [ -n "$2" ] && args+=(--model "$2")
+  if [ -n "$RETAKE_OF" ]; then
+    args+=(--retake-of "$RETAKE_OF")
+    [ -n "$RETAKE_NOTE" ] && args+=(--note "$RETAKE_NOTE")
+  else
+    args+=(--worktree "$WT" --prompt "$5")
+    [ -n "$3" ] && args+=(--task "$3")
+    [ -n "$4" ] && args+=(--title "$4")
+    [ -n "$PLAN" ] && args+=(--plan "$PLAN")
+  fi
+  agm "${args[@]}" | sed -n 's/^  "id": *\([0-9]*\).*/\1/p' | head -n1
+}
+
+# Finish a failed attempt; on the last model `--stop` also puts one BLOCKED item in the user's inbox.
+fail_run() { # $1 = run id, $2 = is last (0/1), rest = finish args
+  local rid="$1" last="$2"
+  shift 2
+  local stop=()
+  [ "$last" -eq 1 ] && stop=(--stop)
+  agm run finish "$rid" --status failed "$@" ${stop[@]+"${stop[@]}"}
+  CURRENT_RUN=""
+}
+
 task_loop() { # $1 = task number, $2 = models comma list
   local N="$1" MODELS="$2"
   local base title
   base=$(count_tests HEAD)
-  title=$(grep -m1 -E "^#+ +Task ${N}\b" "$WT/$PLAN" | sed -E 's/^#+ +//')
+  local plan_file="$WT/$PLAN"
+  case "$PLAN" in /* | [A-Za-z]:*) plan_file="$PLAN" ;; esac
+  title=$(grep -m1 -E "^#+ +Task ${N}\b" "$plan_file" 2>/dev/null | sed -E 's/^#+ +//')
   [ -z "$title" ] && title="Task ${N}"
   note "== ${title} (base tests ${base}) models=${MODELS}"
-  local fail_tail=""
   DONE_OK=0
-  STOP_REASON=""
-  LAST_RID=""
-  LAST_REASON=""
   local ML
   IFS=, read -ra ML <<<"$MODELS"
-  local m rid safe prompt rc now check_out idx
-  local stop_args
-  idx=0
+  local m rid safe prompt rc now head_before head_after last idx=0 commit_out sha reason
   for m in "${ML[@]}"; do
     idx=$((idx + 1))
+    last=0; [ "$idx" -eq "${#ML[@]}" ] && last=1
     wait_health
-    check_out=$(agm run check --batch "${BATCH:-}")
-    case "$check_out" in
+    case "$(agm run check --batch "${BATCH:-}")" in
       *cancelled*) note "batch ${BATCH:-} cancelled"; return 1 ;;
     esac
-    safe=$(echo "$m" | tr '/' '_')
+    split_model "$m"
+    safe=$(echo "$m" | tr '/:' '__')
     prompt="$(task_prompt "$N" "$title")"
-    note "worker ${m} start"
-    rid=$(agm run start --tool "$(tool_of "$m")" --model "$m" --worktree "$WT" --task "$N" --title "$title" --plan "$PLAN" --batch "${BATCH:-}" --prompt "$prompt" --json | sed -n 's/.*"id": *\([0-9]*\).*/\1/p')
+    rid=$(start_run "$M_TOOL" "$M_MODEL" "$N" "$title" "$prompt")
+    if [ -z "$rid" ]; then note "agm run start failed for ${m}"; return 1; fi
     CURRENT_RUN="$rid"
-    note "run ${rid} started (worker ${m})"
-    run_worker "$m" "$prompt" "$LOG_DIR/task${N}-${safe}.log" "$rid"
+    [ -n "$RETAKE_OF" ] && prompt="$(agm run prompt "$rid")"
+    note "run ${rid} start: ${m}"
+    head_before=$(git -C "$WT" rev-parse HEAD)
+    run_worker "$M_TOOL" "$M_MODEL" "$prompt" "$LOG_DIR/task${N}-${safe}.log" "$rid"
     rc=$?
-    note "worker ${m} exit $rc"
-    stop_args=()
+    note "run ${rid} worker exit $rc"
+    head_after=$(git -C "$WT" rev-parse HEAD)
+    if [ "$head_after" != "$head_before" ]; then
+      note "run ${rid}: worker moved HEAD ${head_before:0:7} -> ${head_after:0:7}; stopping"
+      fail_run "$rid" 1 --reason gates --detail "worker moved HEAD from ${head_before} to ${head_after}; check the branch history"
+      return 1
+    fi
     if [ "$rc" -ne 0 ]; then
-      local reason="exit"
-      [ "$rc" -eq 124 ] && reason="timeout"
-      if [ "$idx" -eq "${#ML[@]}" ]; then stop_args+=(--stop); fi
-      agm run finish "$rid" --status failed --reason "$reason" --exit "$rc" ${stop_args[@]+"${stop_args[@]}"}
-      LAST_RID="$rid"
-      LAST_REASON="$reason"
+      reason=exit
+      [ "$rc" -eq 124 ] && reason=timeout
+      fail_run "$rid" "$last" --reason "$reason" --exit "$rc"
       continue
     fi
     if agm run show "$rid" --json | grep -qE '"asked"[[:space:]]*:[[:space:]]*true'; then
       agm run finish "$rid" --status failed --reason question
       CURRENT_RUN=""
       note "task ${N} stopped: run ${rid} asked the user"
-      STOP_REASON="question"
       return 0
     fi
     if [ -z "$(git -C "$WT" status --porcelain)" ]; then
-      note "worker ${m}: no changes"
-      fail_tail="(no changes were made)"
-      if [ "$idx" -eq "${#ML[@]}" ]; then stop_args+=(--stop); fi
-      agm run finish "$rid" --status failed --reason no_changes ${stop_args[@]+"${stop_args[@]}"}
-      LAST_RID="$rid"
-      LAST_REASON="no_changes"
+      note "run ${rid}: no changes"
+      fail_run "$rid" "$last" --reason no_changes
       continue
     fi
-    note "gates..."
-    if gates "$LOG_DIR/task${N}-${safe}-gates.log"; then
-      now=$(count_tests_wt)
-      if ! [[ " ${NOTEST:-} " == *" $N "* ]] && [ "$now" -le "$base" ]; then
-        note "gates green but #[test] $base -> $now (no new tests)"
-        fail_tail="Gates pass but no new #[test] was added; the task requires tests."
-        continue
-      fi
-      git -C "$WT" add -A && git -C "$WT" commit -q -m "$(commit_message "$title" "$m" "$rid")"
-      note "COMMIT $(git -C "$WT" rev-parse --short HEAD) tests $base -> $now"
-      agm run finish "$rid" --status done --commit "$(git -C "$WT" rev-parse --short HEAD)" --tests "${base}:${now}"
-      DONE_OK=1
-      return 0
+    note "run ${rid} gates..."
+    if ! gates "$LOG_DIR/task${N}-${safe}-gates.log"; then
+      note "run ${rid} gates FAIL"
+      fail_run "$rid" "$last" --reason gates --detail "$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")"
+      continue
     fi
-    fail_tail=$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")
-    note "gates FAIL (${m})"
-    if [ "$idx" -eq "${#ML[@]}" ]; then stop_args+=(--stop); fi
-    agm run finish "$rid" --status failed --reason gates --detail "$fail_tail" ${stop_args[@]+"${stop_args[@]}"}
-    LAST_RID="$rid"
-    LAST_REASON="gates"
+    now=$(count_tests_wt)
+    if ! [[ " ${NOTEST:-} " == *" $N "* ]] && [ "$now" -le "$base" ]; then
+      note "run ${rid}: gates green but #[test] $base -> $now (no new tests)"
+      fail_run "$rid" "$last" --reason no_tests --tests "${base}:${now}"
+      continue
+    fi
+    if ! commit_out=$(git -C "$WT" add -A 2>&1 && git -C "$WT" commit -q -m "$(commit_message "$title" "$m" "$rid")" 2>&1); then
+      note "run ${rid}: git commit failed"
+      fail_run "$rid" 1 --reason gates --detail "git commit failed: ${commit_out}"
+      return 1
+    fi
+    sha=$(git -C "$WT" rev-parse --short HEAD)
+    note "run ${rid} COMMIT ${sha} tests $base -> $now"
+    agm run finish "$rid" --status done --commit "$sha" --tests "${base}:${now}"
+    CURRENT_RUN=""
+    DONE_OK=1
+    return 0
   done
-  if [ "$DONE_OK" -eq 1 ]; then
-    note "ALL DONE"
-    return 0
-  fi
-  if [ "${STOP_REASON}" = "question" ]; then
-    return 0
-  fi
   note "STOP: all models failed on ${title}"
   return 1
 }
@@ -202,111 +243,147 @@ usage() {
   cat <<'EOF'
 Usage: scripts/agm-run.sh one   --tool opencode|codex|copilot --model M --worktree DIR --title TEXT [--task ID] [--plan PATH] [--batch B] (--prompt TEXT | --prompt-file F) [-- TOOL-ARGS...]
        scripts/agm-run.sh tasks --worktree DIR --plan PATH [--batch B] [--prefix "feat(x)"] [--no-test-growth "0 14"] [--gates "CMD"] "N:MODEL[,MODEL…]" …
-       scripts/agm-run.sh retake RUN_ID [--models "MODEL[,MODEL…]"] [--note TEXT]
+       scripts/agm-run.sh retake RUN_ID [--models "MODEL[,MODEL…]"] [--note TEXT] [--gates "CMD"]
+
+MODEL is `codex` (model gpt-6.2-sol, or AGM_RUN_CODEX_MODEL), `codex:<model>`, `copilot[:<model>]`,
+or an OpenCode provider/model (`--standalone` is added for openai/*).
 
 Examples:
   scripts/agm-run.sh one --tool codex --model gpt-6.2-sol --worktree . --title "Task 1: x" --task 1 --batch b1 --prompt-file p.txt
-  scripts/agm-run.sh tasks --worktree . --plan docs/plans/2026-12-01-agm-runs-messages.md --batch 20261201-1015-agm-runs-messages "1:codex/gpt-6.2-sol,2:opencode/deepseek-v4-pro"
-  scripts/agm-run.sh retake 41 --models "codex/gpt-6.2-sol,opencode/deepseek-v4-pro" --note "remove it"
+  scripts/agm-run.sh tasks --worktree . --plan docs/plans/2026-12-01-agm-runs-messages.md --batch 20261201-1015-agm-runs-messages "1:codex" "2:codex:gpt-6.2-sol,opencode/deepseek-v4-pro"
+  scripts/agm-run.sh retake 41 --models "codex,opencode/deepseek-v4-pro" --note "remove it"
 
 Copilot reviews: the --allow-tool list must allow the shell so the worker can run `agm send`.
 EOF
 }
 
+# One worker, finished by its exit code. Used by `one` and by retakes of runs without a plan task.
+one_attempt() { # $1 = tool, $2 = model, $3 = title, $4 = task, $5 = prompt
+  local rid prompt="$5" rc reason
+  rid=$(start_run "$1" "$2" "$4" "$3" "$prompt")
+  if [ -z "$rid" ]; then note "agm run start failed"; return 1; fi
+  CURRENT_RUN="$rid"
+  [ -n "$RETAKE_OF" ] && prompt="$(agm run prompt "$rid")"
+  note "run ${rid} start (one: ${3:-task ${4}})"
+  run_worker "$1" "$2" "$prompt" "$LOG_DIR/one-${rid}.log" "$rid"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    agm run finish "$rid" --status done --commit "$(git -C "$WT" rev-parse --short HEAD 2>/dev/null)"
+    CURRENT_RUN=""
+    note "run ${rid} done"
+    return 0
+  fi
+  reason=exit
+  [ "$rc" -eq 124 ] && reason=timeout
+  agm run finish "$rid" --status failed --reason "$reason" --exit "$rc"
+  CURRENT_RUN=""
+  note "run ${rid} failed (${reason})"
+  return 1
+}
+
 cmd_one() {
-  local tool="" model="" wt="" title="" task="" plan="" batch="" prompt="" prompt_file=""
+  local tool="" model="" title="" task="" prompt="" prompt_file=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --tool) tool="$2"; shift 2 ;;
       --model) model="$2"; shift 2 ;;
-      --worktree) wt="$2"; shift 2 ;;
+      --worktree) WT="$2"; shift 2 ;;
       --title) title="$2"; shift 2 ;;
       --task) task="$2"; shift 2 ;;
-      --plan) plan="$2"; shift 2 ;;
-      --batch) batch="$2"; shift 2 ;;
+      --plan) PLAN="$2"; shift 2 ;;
+      --batch) BATCH="$2"; shift 2 ;;
       --prompt) prompt="$2"; shift 2 ;;
       --prompt-file) prompt_file="$2"; shift 2 ;;
-      --) shift; break ;;
-      *) break ;;
+      --) shift; TOOL_ARGS=("$@"); break ;;
+      *) echo "scripts/agm-run.sh one: unknown argument $1" >&2; exit 2 ;;
     esac
   done
   if [ -n "$prompt_file" ]; then prompt="$(cat "$prompt_file")"; fi
-  if [ -z "$prompt" ]; then
-    echo "scripts/agm-run.sh one: one of --prompt or --prompt-file is required" >&2
+  if [ -z "$prompt" ] || [ -z "$tool" ] || [ -z "$WT" ]; then
+    echo "scripts/agm-run.sh one: --tool, --worktree and one of --prompt/--prompt-file are required" >&2
     exit 2
   fi
-  local rid
-  rid=$(agm run start --tool "$tool" --model "$model" --worktree "$wt" --task "$task" --title "$title" --plan "$plan" --batch "${batch:-}" --prompt "$prompt" --json | sed -n 's/.*"id": *\([0-9]*\).*/\1/p')
-  CURRENT_RUN="$rid"
-  note "run ${rid} started (one: ${title:-task ${task}})"
-  local rc=0
-  run_worker "$model" "$prompt" "$LOG_DIR/one-${rid}.log" "$rid"
-  rc=$?
-  if [ "$rc" -eq 0 ]; then
-    agm run finish "$rid" --status done --commit "$(git -C "$WT" rev-parse --short HEAD)"
-    CURRENT_RUN=""
-    note "run ${rid} done"
-  else
-    local reason="exit"
-    [ "$rc" -eq 124 ] && reason="timeout"
-    agm run finish "$rid" --status failed --reason "$reason" --exit "$rc"
-    CURRENT_RUN=""
-    note "run ${rid} failed (${reason})"
-    exit 1
+  if [ "$tool" = codex ] && [ -z "$model" ]; then model="$CODEX_MODEL"; fi
+  if [ "$tool" = opencode ] && [ -z "$model" ]; then
+    echo "scripts/agm-run.sh one: --model is required for opencode" >&2
+    exit 2
   fi
+  one_attempt "$tool" "$model" "$title" "$task" "${prompt}$(prompt_tail)" || exit 1
 }
 
 cmd_tasks() {
-  local wt="" plan="" batch="" prefix="" notest="" gates_log=""
-  local specs=()
+  local specs=() spec
   while [ $# -gt 0 ]; do
     case "$1" in
-      --worktree) wt="$2"; shift 2 ;;
-      --plan) plan="$2"; shift 2 ;;
-      --batch) batch="$2"; shift 2 ;;
-      --prefix) prefix="$2"; shift 2 ;;
-      --no-test-growth) notest="$2"; shift 2 ;;
+      --worktree) WT="$2"; shift 2 ;;
+      --plan) PLAN="$2"; shift 2 ;;
+      --batch) BATCH="$2"; shift 2 ;;
+      --prefix) PREFIX="$2"; shift 2 ;;
+      --no-test-growth) NOTEST="$2"; shift 2 ;;
       --gates) GATE_CMD="$2"; shift 2 ;;
       *) specs+=("$1"); shift ;;
     esac
   done
-  WT="$wt"
-  PLAN="$plan"
-  BATCH="${batch:-$(date +%Y%m%d-%H%M%S)-$(basename "$PLAN" .md)}"
-  PREFIX="${prefix:-feat($(basename "$PLAN" .md))}"
-  NOTEST="${notest:-}"
-  local spec rc
-  for spec in "${specs[@]}"; do
-    task_loop "${spec%%:*}" "${spec#*:}"
-    rc=$?
-    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+  BATCH="${BATCH:-$(date +%Y%m%d-%H%M%S)-$(basename "$PLAN" .md)}"
+  PREFIX="${PREFIX:-feat($(basename "$PLAN" .md))}"
+  for spec in ${specs[@]+"${specs[@]}"}; do
+    task_loop "${spec%%:*}" "${spec#*:}" || exit 1
   done
+  if [ "$DONE_OK" -eq 1 ]; then note "ALL DONE"; fi
+}
+
+# Top-level string field of `agm run show --json` (pretty-printed, run fields first), JSON-unescaped.
+json_field() { # $1 = json, $2 = field
+  printf '%s\n' "$1" | sed -n "s/^  \"$2\": *\"\\(.*\\)\",\\{0,1\\}\$/\\1/p" | head -n1 \
+    | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g'
 }
 
 cmd_retake() {
-  local rid="$1"
+  local old="${1:-}"
+  if [ -z "$old" ]; then usage; exit 2; fi
   shift
-  local models="" note_text=""
+  local models=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --models) models="$2"; shift 2 ;;
-      --note) note_text="$2"; shift 2 ;;
-      *) break ;;
+      --note) RETAKE_NOTE="$2"; shift 2 ;;
+      --gates) GATE_CMD="$2"; shift 2 ;;
+      *) echo "scripts/agm-run.sh retake: unknown argument $1" >&2; exit 2 ;;
     esac
   done
   local old_json tool model task title
-  old_json=$(agm run show "$rid" --json)
-  tool=$(printf '%s' "$old_json" | sed -n 's/.*"tool": *"\([^"]*\)".*/\1/p')
-  model=$(printf '%s' "$old_json" | sed -n 's/.*"model": *"\([^"]*\)".*/\1/p')
-  task=$(printf '%s' "$old_json" | sed -n 's/.*"task": *"\([^"]*\)".*/\1/p')
-  title=$(printf '%s' "$old_json" | sed -n 's/.*"title": *"\([^"]*\)".*/\1/p')
+  old_json=$(agm run show "$old" --json) || exit 1
+  tool=$(json_field "$old_json" tool)
+  model=$(json_field "$old_json" model)
+  task=$(json_field "$old_json" task)
+  title=$(json_field "$old_json" title)
+  WT=$(json_field "$old_json" worktree)
+  PLAN=$(json_field "$old_json" plan)
+  BATCH=$(json_field "$old_json" batch)
+  RETAKE_OF="$old"
   if [ -z "$models" ]; then
-    if [ -n "$tool" ] && [ -n "$model" ]; then models="${tool}/${model}"; fi
+    case "$tool" in
+      codex) models="codex:${model:-$CODEX_MODEL}" ;;
+      copilot) models="copilot${model:+:$model}" ;;
+      *) models="$model" ;;
+    esac
   fi
-  if [ -z "$models" ]; then models="codex/gpt-6.2-sol"; fi
-  RETAKE_OF="$rid"
-  RETAKE_NOTE="$note_text"
-  task_loop "$task" "$models"
+  if [ -z "$models" ]; then
+    echo "scripts/agm-run.sh retake: run:${old} has no model; pass --models" >&2
+    exit 2
+  fi
+  if [ -n "$PLAN" ] && [ -n "$task" ]; then
+    PREFIX="feat($(basename "$PLAN" .md))"
+    task_loop "$task" "$models" || exit 1
+    return 0
+  fi
+  local ML m
+  IFS=, read -ra ML <<<"$models"
+  for m in "${ML[@]}"; do
+    split_model "$m"
+    one_attempt "$M_TOOL" "$M_MODEL" "$title" "$task" "" && return 0
+  done
+  exit 1
 }
 
 cmd="${1:-}"

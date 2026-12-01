@@ -1,7 +1,9 @@
 use std::fs;
 
 #[cfg(unix)]
-use std::process::Command;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Command, Output};
 
 fn repo_root() -> &'static std::path::Path {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,6 +30,10 @@ fn script_has_required_calls() {
         "cargo clippy --all-targets -- -D warnings",
         "cargo test --offline --no-fail-fast",
         "retake",
+        "--retake-of",
+        "--reason no_tests",
+        "agm send parent --type REPORT",
+        "agm send user --type QUESTION",
     ] {
         assert!(
             s.contains(needle),
@@ -61,7 +67,7 @@ fn script_parses() {
 }
 
 #[cfg(unix)]
-fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+fn git(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -70,97 +76,93 @@ fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 }
 
 #[cfg(unix)]
-fn agm_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_agm")
-}
-
-#[cfg(unix)]
-fn run_script(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
-    let mut c = Command::new("bash");
-    c.arg(repo_root().join("scripts/agm-run.sh")).args(args);
-    c.env("AGM_BIN", agm_bin())
-        .env("AGM_HOME", cwd.join("home"))
+fn agm_env(c: &mut Command, cwd: &Path) {
+    c.env("AGM_HOME", cwd.join("home"))
         .env("AGM_CODEX_DIR", cwd.join("codex"))
         .env("AGM_CLAUDE_DIR", cwd.join("claude"))
         .env("AGM_OPENCODE_DB", cwd.join("opencode.db"))
         .env("AGM_AGY_DIR", cwd.join("agy"))
         .env("AGM_HC_BIN", cwd.join("khong-co-hc"))
-        .env("AGM_RUN_SKIP_HEALTH", "1")
         .env_remove("HC_TERMINAL_ID")
         .env_remove("AGM_RUN_ID");
+}
+
+/// Runs the script with the stub at `<cwd>/stub.sh` in place of every tool.
+#[cfg(unix)]
+fn run_script(args: &[&str], cwd: &Path) -> Output {
+    let mut c = Command::new("bash");
+    c.arg(repo_root().join("scripts/agm-run.sh")).args(args);
+    agm_env(&mut c, cwd);
+    c.env("AGM_BIN", env!("CARGO_BIN_EXE_agm"))
+        .env("AGM_RUN_TOOL_OVERRIDE", cwd.join("stub.sh"))
+        .env("AGM_RUN_LOG_DIR", cwd.join("logs"))
+        .env("AGM_RUN_SKIP_HEALTH", "1");
     c.current_dir(cwd)
         .output()
         .expect("spawn scripts/agm-run.sh")
 }
 
 #[cfg(unix)]
-fn run_agm(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let mut c = Command::new(agm_bin());
-    c.args(args)
-        .env("AGM_HOME", cwd.join("home"))
-        .env("AGM_CODEX_DIR", cwd.join("codex"))
-        .env("AGM_CLAUDE_DIR", cwd.join("claude"))
-        .env("AGM_OPENCODE_DB", cwd.join("opencode.db"))
-        .env("AGM_AGY_DIR", cwd.join("agy"))
-        .env("AGM_HC_BIN", cwd.join("khong-co-hc"))
-        .env_remove("HC_TERMINAL_ID")
-        .env_remove("AGM_RUN_ID");
+fn run_agm(cwd: &Path, args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_agm"));
+    c.args(args);
+    agm_env(&mut c, cwd);
     c.current_dir(cwd).output().unwrap()
 }
 
 #[cfg(unix)]
-fn write_stub(dir: &std::path::Path, append: bool, send: &str) -> std::path::PathBuf {
-    let stub = dir.join("stub.sh");
-    let body = if send.is_empty() {
-        "#!/usr/bin/env bash\nexit 0\n".to_string()
-    } else if append {
-        format!(
-            "#!/usr/bin/env bash\nprintf '#[test] fn t() {{}} \\n' >> src/a.rs\n\"${{AGM_BIN:-agm}}\" send {send}\n"
+fn agm_json(cwd: &Path, args: &[&str]) -> serde_json::Value {
+    let out = run_agm(cwd, args);
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "agm {args:?} --json: {e}; stdout {} stderr {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         )
-    } else {
-        format!("#!/usr/bin/env bash\n\"${{AGM_BIN:-agm}}\" send {send}\n")
-    };
-    fs::write(&stub, body).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    stub
+    })
 }
 
 #[cfg(unix)]
-fn new_repo(tmp: &std::path::Path) -> std::path::PathBuf {
+fn runs(cwd: &Path) -> Vec<serde_json::Value> {
+    agm_json(cwd, &["run", "ls", "--json"])
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Worker stub: runs in the worktree with the prompt as `$1`.
+#[cfg(unix)]
+fn write_stub(dir: &Path, body: &str) {
+    let stub = dir.join("stub.sh");
+    fs::write(&stub, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+const ADD_TEST: &str = "printf '#[test] fn t() {}\\n' >> src/a.rs";
+
+#[cfg(unix)]
+fn new_repo(tmp: &Path) -> PathBuf {
     let repo = tmp.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("src/a.rs"), "").unwrap();
-    assert!(git(&repo, &["init", "-q"]).status.success());
-    assert!(git(&repo, &["add", "-A"]).status.success());
-    assert!(
-        git(
-            &repo,
-            &[
-                "-c",
-                "user.email=t@example.com",
-                "-c",
-                "user.name=t",
-                "commit",
-                "-q",
-                "-m",
-                "init"
-            ]
-        )
-        .status
-        .success()
-    );
-    let plan = tmp.join("plan.md");
-    fs::write(&plan, "### Task 1: Add a test\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "t"],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(git(&repo, args).status.success(), "git {args:?}");
+    }
+    fs::write(tmp.join("plan.md"), "### Task 1: Add a test\n").unwrap();
     repo
 }
 
 #[cfg(unix)]
-fn tasks_done_path() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = new_repo(&tmp);
-    write_stub(&tmp, true, "parent --type REPORT \"added t\"");
-    let out = run_script(
+fn tasks(tmp: &Path, repo: &Path, models: &str) -> Output {
+    run_script(
         &[
             "tasks",
             "--worktree",
@@ -171,121 +173,204 @@ fn tasks_done_path() {
             "b1",
             "--gates",
             "true",
-            "1:stub/model",
+            models,
         ],
-        &tmp,
-    );
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&git(&repo, &["rev-list", "--count", "HEAD"]).stdout).trim(),
-        "2"
-    );
-
-    let v = serde_json::from_slice::<serde_json::Value>(
-        &run_agm(&tmp, &["run", "ls", "--json"]).stdout,
+        tmp,
     )
-    .unwrap();
-    let runs = v.as_array().unwrap();
+}
+
+#[cfg(unix)]
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[cfg(unix)]
+fn commits(repo: &Path) -> String {
+    String::from_utf8_lossy(&git(repo, &["rev-list", "--count", "HEAD"]).stdout)
+        .trim()
+        .to_owned()
+}
+
+#[cfg(unix)]
+fn blocked_items(tmp: &Path) -> usize {
+    agm_json(tmp, &["inbox", "--json"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "BLOCKED")
+        .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn tasks_done_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(
+        tmp,
+        &format!("{ADD_TEST}\n\"$AGM_BIN\" send parent --type REPORT \"added t\""),
+    );
+    let out = tasks(tmp, &repo, "1:stub/model");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+
+    let runs = runs(tmp);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["status"], "done");
-    assert_eq!(runs[0]["id"], 1);
+    assert_eq!(runs[0]["tool"], "opencode");
+    assert_eq!(runs[0]["model"], "stub/model");
     assert_eq!(runs[0]["tests_before"], 0);
     assert_eq!(runs[0]["tests_after"], 1);
 
-    let v = serde_json::from_slice::<serde_json::Value>(
-        &run_agm(&tmp, &["run", "show", "1", "--json"]).stdout,
-    )
-    .unwrap();
-    let messages = v["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3);
-    assert_eq!(messages[0]["kind"], "ASSIGN");
-    assert_eq!(messages[1]["kind"], "REPORT");
-    assert_eq!(messages[2]["kind"], "REPORT");
+    let v = agm_json(tmp, &["run", "show", "1", "--json"]);
+    assert!(
+        v["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("agm send parent --type REPORT"),
+        "the worker prompt must tell it how to report"
+    );
+    let kinds: Vec<_> = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["ASSIGN", "REPORT", "REPORT"]);
 }
 
 #[cfg(unix)]
 #[test]
 fn tasks_stop_path() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = new_repo(&tmp);
-    write_stub(&tmp, false, "");
-    let out = run_script(
-        &[
-            "tasks",
-            "--worktree",
-            repo.to_str().unwrap(),
-            "--plan",
-            tmp.join("plan.md").to_str().unwrap(),
-            "--batch",
-            "b1",
-            "--gates",
-            "true",
-            "1:stub/model,stub/model",
-        ],
-        &tmp,
-    );
-    assert!(
-        !out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(tmp, "exit 0");
+    let out = tasks(tmp, &repo, "1:stub/model,stub/model");
+    assert!(!out.status.success());
 
-    let v = serde_json::from_slice::<serde_json::Value>(
-        &run_agm(&tmp, &["run", "ls", "--json"]).stdout,
-    )
-    .unwrap();
-    let runs = v.as_array().unwrap();
+    let runs = runs(tmp);
     assert_eq!(runs.len(), 2);
-    for run in runs {
+    for run in &runs {
         assert_eq!(run["status"], "failed");
         assert_eq!(run["reason"], "no_changes");
     }
+    assert_eq!(blocked_items(tmp), 1, "only the last model's failure stops");
+}
 
-    let inbox =
-        serde_json::from_slice::<serde_json::Value>(&run_agm(&tmp, &["inbox", "--json"]).stdout)
-            .unwrap();
-    let items = inbox.as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["kind"], "BLOCKED");
-    assert!(items[0]["text"].as_str().unwrap().contains("STOP"));
+#[cfg(unix)]
+#[test]
+fn tasks_without_new_tests_finish_as_no_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(tmp, "echo 'fn x() {}' >> src/a.rs");
+    let out = tasks(tmp, &repo, "1:stub/a,stub/b");
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 2, "every attempt is recorded");
+    for run in &runs {
+        assert_eq!(run["status"], "failed", "no run is left running");
+        assert_eq!(run["reason"], "no_tests");
+    }
+    assert_eq!(blocked_items(tmp), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_commit_is_not_recorded_as_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    let hook = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\necho hook says no >&2\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    write_stub(tmp, ADD_TEST);
+    let out = tasks(tmp, &repo, "1:stub/a,stub/b");
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1, "a failed commit stops the task");
+    assert_eq!(runs[0]["status"], "failed");
+    assert!(runs[0]["commit_sha"].is_null());
+    let v = agm_json(tmp, &["run", "show", "1", "--json"]);
+    assert!(v["detail"].as_str().unwrap().contains("git commit failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_that_moves_head_stops_the_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(
+        tmp,
+        &format!("{ADD_TEST}\ngit add -A && git commit -q -m sneaky"),
+    );
+    let out = tasks(tmp, &repo, "1:stub/a,stub/b");
+    assert!(!out.status.success());
+
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1, "the second model is not tried");
+    assert_eq!(runs[0]["status"], "failed");
+    assert_eq!(blocked_items(tmp), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn model_specs_choose_the_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(tmp, "exit 0");
+    let out = tasks(
+        tmp,
+        &repo,
+        "1:codex,codex:gpt-x,copilot:claude-y,openai/gpt-z",
+    );
+    assert!(!out.status.success());
+
+    let got: Vec<(String, String)> = runs(tmp)
+        .iter()
+        .map(|r| {
+            (
+                r["tool"].as_str().unwrap().to_owned(),
+                r["model"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    for want in [
+        ("codex", "gpt-6.2-sol"),
+        ("codex", "gpt-x"),
+        ("copilot", "claude-y"),
+        ("opencode", "openai/gpt-z"),
+    ] {
+        assert!(
+            got.contains(&(want.0.to_owned(), want.1.to_owned())),
+            "{want:?} missing from {got:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn tasks_question_path() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = new_repo(&tmp);
-    write_stub(&tmp, false, "user --type QUESTION \"need a decision\"");
-    let out = run_script(
-        &[
-            "tasks",
-            "--worktree",
-            repo.to_str().unwrap(),
-            "--plan",
-            tmp.join("plan.md").to_str().unwrap(),
-            "--batch",
-            "b1",
-            "--gates",
-            "true",
-            "1:stub/model,stub/model",
-        ],
-        &tmp,
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(
+        tmp,
+        "\"$AGM_BIN\" send user --type QUESTION \"need a decision\"",
     );
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = tasks(tmp, &repo, "1:stub/model,stub/model");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
 
-    let v = serde_json::from_slice::<serde_json::Value>(
-        &run_agm(&tmp, &["run", "ls", "--json"]).stdout,
-    )
-    .unwrap();
-    let runs = v.as_array().unwrap();
+    let runs = runs(tmp);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["status"], "failed");
     assert_eq!(runs[0]["reason"], "question");
@@ -293,35 +378,77 @@ fn tasks_question_path() {
 
 #[cfg(unix)]
 #[test]
-fn cancelled_batch_starts_nothing() {
+fn retake_links_the_new_run_and_carries_the_note() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = new_repo(&tmp);
-    write_stub(&tmp, false, "");
-    let out = run_agm(&tmp, &["run", "cancel", "--batch", "b1"]);
-    assert!(out.status.success());
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(
+        tmp,
+        "\"$AGM_BIN\" send user --type QUESTION \"keep the alias?\"",
+    );
+    assert!(tasks(tmp, &repo, "1:stub/model").status.success());
+
+    write_stub(tmp, &format!("{ADD_TEST}\ngrep -q 'remove it' <<<\"$1\""));
+    let out = run_script(
+        &["retake", "1", "--note", "remove it", "--gates", "true"],
+        tmp,
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+
+    let v = agm_json(tmp, &["run", "show", "2", "--json"]);
+    assert_eq!(v["retake_of"], 1);
+    assert_eq!(v["status"], "done");
+    assert_eq!(v["model"], "stub/model");
+    assert_eq!(v["task"], "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn one_runs_in_the_worktree_and_finishes_by_exit_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(tmp, "test -d .git");
     let out = run_script(
         &[
-            "tasks",
+            "one",
+            "--tool",
+            "codex",
             "--worktree",
             repo.to_str().unwrap(),
-            "--plan",
-            tmp.join("plan.md").to_str().unwrap(),
-            "--batch",
-            "b1",
-            "--gates",
-            "true",
-            "1:stub/model",
+            "--title",
+            "review",
+            "--prompt",
+            "review it",
         ],
-        &tmp,
+        tmp,
     );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["status"], "done");
+    assert_eq!(runs[0]["model"], "gpt-6.2-sol");
+    let v = agm_json(tmp, &["run", "show", "1", "--json"]);
+    let prompt = v["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("review it"));
+    assert!(prompt.contains("agm send parent --type REPORT"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_batch_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    write_stub(tmp, "exit 0");
     assert!(
-        !out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        run_agm(tmp, &["run", "cancel", "--batch", "b1"])
+            .status
+            .success()
     );
-    let v = serde_json::from_slice::<serde_json::Value>(
-        &run_agm(&tmp, &["run", "ls", "--json"]).stdout,
-    )
-    .unwrap();
-    assert_eq!(v.as_array().unwrap().len(), 0);
+    let out = tasks(tmp, &repo, "1:stub/model");
+    assert!(!out.status.success());
+    assert!(runs(tmp).is_empty());
 }

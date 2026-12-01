@@ -700,6 +700,31 @@ fn tools_list_has_schema_for_each_tool() {
 }
 
 #[test]
+fn send_schema_lists_english_kinds_and_vietnamese_aliases() {
+    with_ctx(|ctx| {
+        let r =
+            handle_message(ctx, &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).unwrap();
+        let send = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "agm_send")
+            .unwrap()
+            .clone();
+        let kinds: Vec<&str> = send["inputSchema"]["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(kinds[0], "ASSIGN", "English names come first");
+        for k in ["REPORT", "QUESTION", "BÁO CÁO", "HỎI", "CHƯA ĐẠT"] {
+            assert!(kinds.contains(&k), "{k} missing from {kinds:?}");
+        }
+    });
+}
+
+#[test]
 fn approval_check_tool_returns_decision_json_and_reads_global_and_grants() {
     let store = Store::open_in_memory().unwrap();
     let hc = FakeHc::default();

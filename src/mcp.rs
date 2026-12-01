@@ -53,6 +53,13 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
+/// Kinds `agm_send` accepts: English first, then the legacy Vietnamese aliases, so schema-validating
+/// clients do not reject the aliases the description promises.
+fn send_kind_enum() -> Vec<&'static str> {
+    let legacy = crate::actions::LEGACY_KINDS.map(|(_, vi)| vi);
+    crate::actions::KINDS.into_iter().chain(legacy).collect()
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
@@ -60,7 +67,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Send a message to a terminal or address the user with to=\"user\". Inside a headless run, to=\"parent\" records a message to the orchestrator, and only QUESTION or BLOCKED messages to the user open inbox items. Kinds: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL (Vietnamese codes of agm < 0.9 are also accepted).",
             json!({
                 "to": {"type": "string"},
-                "kind": {"type": "string", "enum": crate::actions::KINDS},
+                "kind": {"type": "string", "enum": send_kind_enum()},
                 "task": {"type": "string"},
                 "text": {"type": "string"},
             }),

@@ -18,6 +18,7 @@ use super::global::{
     CmdKey, Focus, GEffect, GlobalData, GlobalState, LAYOUT_SETTING_KEY, LayoutOverride, Popup,
 };
 use super::global_view;
+use super::mouse::{self, Reassert};
 use super::state::{Mode, Panel};
 use super::{BoardKeyResult, BoardScreen, theme};
 use crate::config::Config;
@@ -142,6 +143,7 @@ pub fn run_app(
             {
                 board.refresh(store, cfg, super::clock_ms());
             }
+            mouse::reassert(Reassert::Tick);
             draw(
                 &mut terminal,
                 &mut screen,
@@ -189,6 +191,7 @@ pub fn run_app(
                                         &mut data,
                                         super::clock_ms(),
                                     );
+                                    mouse::reassert(Reassert::Command);
                                     Next::Redraw
                                 }
                                 AppAction::Quit => Next::Quit,
@@ -208,7 +211,10 @@ pub fn run_app(
                                     ascii,
                                 )?;
                             }
-                            Next::Restart => break,
+                            Next::Restart => {
+                                mouse::reassert(Reassert::Command);
+                                break;
+                            }
                             Next::Global(board_theme) => {
                                 // `q` / `esc` in the board returns to the global screen, never out
                                 // of the app (builder-check answer 5). `t` in the board applies to
@@ -219,6 +225,7 @@ pub fn run_app(
                                 board_cmd_focus = false;
                                 data.output = None;
                                 state.output_scroll = 0;
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                             Next::Board(key) => {
@@ -229,6 +236,7 @@ pub fn run_app(
                                     Some(key),
                                     state.theme,
                                 )));
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                         }
@@ -257,7 +265,10 @@ pub fn run_app(
                                     ascii,
                                 )?;
                             }
-                            Next::Restart => break,
+                            Next::Restart => {
+                                mouse::reassert(Reassert::Command);
+                                break;
+                            }
                             Next::Global(board_theme) => {
                                 screen = Screen::Global;
                                 state.theme = board_theme;
@@ -265,6 +276,7 @@ pub fn run_app(
                                 board_cmd_focus = false;
                                 data.output = None;
                                 state.output_scroll = 0;
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                             Next::Board(key) => {
@@ -275,18 +287,22 @@ pub fn run_app(
                                     Some(key),
                                     state.theme,
                                 )));
+                                mouse::reassert(Reassert::ScreenSwitch);
                                 break;
                             }
                         }
                     }
-                    Event::Resize(_, _) => draw(
-                        &mut terminal,
-                        &mut screen,
-                        &state,
-                        &data,
-                        board_cmd_focus,
-                        ascii,
-                    )?,
+                    Event::Resize(_, _) => {
+                        mouse::reassert(Reassert::Resize);
+                        draw(
+                            &mut terminal,
+                            &mut screen,
+                            &state,
+                            &data,
+                            board_cmd_focus,
+                            ascii,
+                        )?;
+                    }
                     _ => {}
                 }
             }

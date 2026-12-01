@@ -29,12 +29,13 @@ use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use ratatui::crossterm::event::{self, Event};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
+use self::mouse::Reassert;
 use self::state::Effect;
 use crate::actions::DoneFilters;
 use crate::config::Config;
@@ -320,27 +321,18 @@ pub fn mouse_enabled(env_value: Option<&str>) -> bool {
 }
 
 fn enter_console() -> io::Result<()> {
+    mouse::init_from_env(std::env::var("AGM_MOUSE").ok().as_deref());
     enable_raw_mode()?;
-    if mouse_enabled(std::env::var("AGM_MOUSE").ok().as_deref()) {
-        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, Hide)
-    } else {
-        execute!(io::stdout(), EnterAlternateScreen, Hide)
-    }
+    execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+    mouse::enable_on_enter()
 }
 
 fn leave_console() -> io::Result<()> {
-    let shown = if mouse_enabled(std::env::var("AGM_MOUSE").ok().as_deref()) {
-        execute!(
-            io::stdout(),
-            Show,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        )
-    } else {
-        execute!(io::stdout(), Show, LeaveAlternateScreen)
-    };
+    let shown = execute!(io::stdout(), Show);
+    let mouse = mouse::disable_on_leave();
+    let screen = execute!(io::stdout(), LeaveAlternateScreen);
     let raw = disable_raw_mode();
-    shown.and(raw)
+    shown.and(mouse).and(screen).and(raw)
 }
 
 /// The real console: crossterm raw mode and the alternate screen.
@@ -508,6 +500,7 @@ fn run_loop(
     loop {
         let _ = scan(store);
         screen.refresh(store, cfg, clock_ms());
+        mouse::reassert(Reassert::Tick);
         draw_board(&mut terminal, screen, ascii)?;
 
         let until = Instant::now() + refresh;
@@ -537,7 +530,10 @@ fn run_loop(
                         draw_board(&mut terminal, screen, ascii)?;
                     }
                 }
-                Event::Resize(_, _) => draw_board(&mut terminal, screen, ascii)?,
+                Event::Resize(_, _) => {
+                    mouse::reassert(Reassert::Resize);
+                    draw_board(&mut terminal, screen, ascii)?;
+                }
                 _ => {}
             }
         }

@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::policy::{budget_value, enabled, session_context_pct};
 use crate::report::{QuotaRow, UsageBucket, UsageSummary, spark_bar, usage_summary};
 use crate::store::{InboxRow, MessageRow, Store, TaskRun};
-use crate::sysmon::{CpuStats, SysStats, human_bytes, mount_label};
+use crate::sysmon::{CpuStats, Load, SysStats, human_bytes, load_level, load_verdict, mount_label};
 use crate::workflow::FINAL_STATES;
 
 pub(crate) const RESET: &str = "\x1b[0m";
@@ -295,12 +295,10 @@ pub fn format_age_s(s: i64) -> String {
 }
 
 fn pct_color(pct: f64) -> &'static str {
-    if pct >= 85.0 {
-        BRIGHT_RED
-    } else if pct >= 60.0 {
-        BRIGHT_YELLOW
-    } else {
-        BRIGHT_GREEN
+    match load_level(pct) {
+        Load::High => BRIGHT_RED,
+        Load::Busy => BRIGHT_YELLOW,
+        Load::Ok => BRIGHT_GREEN,
     }
 }
 
@@ -728,15 +726,11 @@ fn rate_label(r: Option<f64>) -> String {
 fn system_verdict(sys: &SysStats) -> String {
     let cpu = sys.cpu.as_ref().map(|c| c.usage_percent);
     let ram = sys.memory.as_ref().and_then(|m| m.used_percent);
-    let worst = cpu
-        .into_iter()
-        .chain(ram)
-        .fold(None, |a: Option<f64>, v| Some(a.map_or(v, |a| a.max(v))));
-    let (style, badge, advice) = match worst {
+    let (style, badge, advice) = match load_verdict(cpu, ram) {
         None => (GRAY, "○ UNKNOWN", "measuring…"),
-        Some(v) if v >= 85.0 => (BOLD_RED, "● HIGH LOAD", "hold off spawning new workers"),
-        Some(v) if v >= 60.0 => (BOLD_YELLOW, "● BUSY", "spawn new workers with care"),
-        Some(_) => (BOLD_GREEN, "● OK", "room for more workers"),
+        Some(Load::High) => (BOLD_RED, "● HIGH LOAD", "hold off spawning new workers"),
+        Some(Load::Busy) => (BOLD_YELLOW, "● BUSY", "spawn new workers with care"),
+        Some(Load::Ok) => (BOLD_GREEN, "● OK", "room for more workers"),
     };
     let figure = |name: &str, p: Option<f64>| match p {
         Some(v) => format!(

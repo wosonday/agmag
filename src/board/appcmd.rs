@@ -1,5 +1,7 @@
 //! Commands handled by the full-screen app itself, before the shared dispatcher.
 
+use super::topbar::ViewTab;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseArg {
     Rearm,
@@ -10,27 +12,52 @@ pub enum MouseArg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCmd {
     Mouse(MouseArg),
+    Tab(Option<ViewTab>),
 }
 
 /// `None` means the line goes to the shared dispatcher.
 pub fn parse_app_command(line: &str) -> Option<Result<AppCmd, String>> {
-    let mut words = line.split_whitespace();
-    if words.next()? != "mouse" {
-        return None;
+    let line = line.trim();
+    let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    match command {
+        "mouse" => {
+            let mut args = args.split_whitespace();
+            Some(match (args.next(), args.next()) {
+                (None, None) => Ok(AppCmd::Mouse(MouseArg::Rearm)),
+                (Some("on"), None) => Ok(AppCmd::Mouse(MouseArg::On)),
+                (Some("off"), None) => Ok(AppCmd::Mouse(MouseArg::Off)),
+                _ => Err("usage: mouse [on|off]".into()),
+            })
+        }
+        "tab" if args.is_empty() => Some(Ok(AppCmd::Tab(None))),
+        "tab" => Some(ViewTab::parse(args).map(|tab| AppCmd::Tab(Some(tab)))),
+        _ => None,
     }
-
-    let arg = match (words.next(), words.next()) {
-        (None, None) => MouseArg::Rearm,
-        (Some("on"), None) => MouseArg::On,
-        (Some("off"), None) => MouseArg::Off,
-        _ => return Some(Err("usage: mouse [on|off]".into())),
-    };
-    Some(Ok(AppCmd::Mouse(arg)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_tab_variants() {
+        use crate::dashboard::Section;
+
+        for (line, expected) in [
+            ("tab", Some(Ok(AppCmd::Tab(None)))),
+            (
+                "tab t",
+                Some(Ok(AppCmd::Tab(Some(ViewTab::Section(Section::Terminals))))),
+            ),
+            ("tab 1", Some(Ok(AppCmd::Tab(Some(ViewTab::Overview))))),
+            ("table", None),
+        ] {
+            assert_eq!(parse_app_command(line), expected, "{line:?}");
+        }
+
+        let error = parse_app_command("tab nope").unwrap().unwrap_err();
+        assert!(error.contains("unknown tab"), "{error}");
+    }
 
     #[test]
     fn parse_mouse_variants() {

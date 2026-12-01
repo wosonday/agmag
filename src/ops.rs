@@ -19,8 +19,8 @@ use agmag::hc::{Hc, HcCli, effective_cwd, terminal_row_from};
 use agmag::launch::{
     check_claude_hook_installed, extract_launch_argv, parse_cmd_tokens, parse_launch_spec,
 };
-use agmag::store::{BudgetRow, Store};
-use agmag::{correlate, daemon, policy, report, rotation};
+use agmag::store::{BudgetRow, HeadlessRun, MessageRow, RunFilter, Store};
+use agmag::{correlate, daemon, policy, report, rotation, runs};
 
 pub fn hc_terminal() -> Option<String> {
     std::env::var("HC_TERMINAL_ID")
@@ -57,6 +57,133 @@ pub fn caller(store: &Store, yes: bool, needs_confirm: Option<&str>) -> Result<C
 
 pub fn print_json(v: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+// ---------- headless runs ----------
+
+pub fn run_start(
+    store: &Store,
+    mut req: runs::StartReq,
+    prompt_file: Option<&Path>,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    if let Some(file) = prompt_file {
+        req.prompt = Some(
+            std::fs::read_to_string(file)
+                .with_context(|| format!("read run prompt from {}", file.display()))?,
+        );
+    }
+    if let Some(worktree) = req.worktree.as_mut().filter(|path| !path.trim().is_empty()) {
+        let absolute = std::path::absolute(&*worktree)
+            .with_context(|| format!("resolve run worktree {worktree:?}"))?;
+        *worktree = absolute
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("absolute run worktree is not valid UTF-8"))?;
+    }
+    let parent = hc_terminal().unwrap_or_else(|| {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            "user".into()
+        } else {
+            "agent".into()
+        }
+    });
+    let run = runs::start(store, req, &parent, now)?;
+    if json_out {
+        return print_json(&json!({"id": run.id, "run": runs::run_party(run.id)}));
+    }
+    println!("{}", run.id);
+    Ok(())
+}
+
+pub fn run_finish(
+    store: &Store,
+    id: i64,
+    mut req: runs::FinishReq,
+    detail_file: Option<&Path>,
+    json_out: bool,
+    now: i64,
+) -> Result<()> {
+    if let Some(file) = detail_file {
+        req.detail = Some(
+            std::fs::read_to_string(file)
+                .with_context(|| format!("read run detail from {}", file.display()))?,
+        );
+    }
+    let run = runs::finish(store, id, &req, now)?;
+    if json_out {
+        return print_json(&run);
+    }
+    println!("Finished run:{id} ({})", run.status);
+    Ok(())
+}
+
+pub fn run_ls(store: &Store, filter: &RunFilter, json_out: bool) -> Result<()> {
+    let rows = store.runs(filter)?;
+    if json_out {
+        return print_json(&rows);
+    }
+    println!("{}", runs::ls_text(&rows, filter.now_ms).trim_end());
+    Ok(())
+}
+
+pub fn run_show(store: &Store, id: i64, json_out: bool, now: i64) -> Result<()> {
+    if !json_out {
+        print!("{}", runs::show_text(store, id, now)?);
+        return Ok(());
+    }
+
+    #[derive(serde::Serialize)]
+    struct RunView {
+        #[serde(flatten)]
+        run: HeadlessRun,
+        messages: Vec<MessageRow>,
+        asked: bool,
+    }
+
+    let tx = store.conn().unchecked_transaction()?;
+    let view = RunView {
+        run: store
+            .run(id)?
+            .with_context(|| format!("unknown run:{id}"))?,
+        messages: store.messages_for_run(id)?,
+        asked: runs::asked(store, id)?,
+    };
+    tx.commit()?;
+    print_json(&view)
+}
+
+pub fn run_prompt(store: &Store, id: i64, note: Option<&str>) -> Result<()> {
+    let run = store
+        .run(id)?
+        .with_context(|| format!("unknown run:{id}"))?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(run.prompt.as_bytes())?;
+    if let Some(note) = note {
+        write!(out, "\n\nUser note (retake of run:{id}): {note}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+pub fn run_cancel(store: &Store, batch: &str, json_out: bool, now: i64) -> Result<()> {
+    runs::cancel_batch(store, batch, now)?;
+    if json_out {
+        return print_json(&json!({"batch": batch, "cancelled": true}));
+    }
+    println!("Cancelled batch {batch}");
+    Ok(())
+}
+
+pub fn run_check(store: &Store, batch: &str) -> Result<()> {
+    let status = if runs::batch_cancelled(store, batch)? {
+        "cancelled"
+    } else {
+        "active"
+    };
+    println!("{status}");
     Ok(())
 }
 

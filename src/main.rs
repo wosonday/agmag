@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
 use serde::Serialize;
 
@@ -16,7 +16,8 @@ use agmag::report::{
     self, GroupBy, UsageSummary, UsageWindow, compute_local_bounds, coverage_status,
     days_from_civil, render_bar, sqlite_offset_at, window_since_ms,
 };
-use agmag::store::Store;
+use agmag::runs::{FinishReq, StartReq};
+use agmag::store::{RunFilter, Store};
 
 mod ops;
 mod tui;
@@ -316,11 +317,145 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         refresh: u64,
     },
+    /// Record and inspect headless runs
+    ///
+    /// Run output defaults to text even when piped. Use --json with start, finish, ls,
+    /// show, or cancel for structured output.
+    Run {
+        #[command(subcommand)]
+        cmd: RunCmd,
+    },
     /// Manage deterministic workflow runs (submit, list, show, resume, cancel)
     Workflow {
         #[command(subcommand)]
         cmd: WorkflowCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum RunCmd {
+    /// Record a new headless run and print its ID
+    Start(RunStartArgs),
+    /// Record the outcome of a running headless run
+    Finish(RunFinishArgs),
+    /// List running runs and runs finished in the last 24 hours
+    Ls {
+        /// Include older finished runs
+        #[arg(long)]
+        all: bool,
+        /// Filter by batch ID
+        #[arg(long)]
+        batch: Option<String>,
+        /// Filter by task ID
+        #[arg(long)]
+        task: Option<String>,
+        /// Maximum number of runs to list
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show a run with its full prompt and messages
+    Show {
+        /// Run ID
+        id: i64,
+    },
+    /// Print a run's raw prompt for reuse
+    Prompt {
+        /// Run ID
+        id: i64,
+        /// Append a retake note to the printed prompt
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Mark a batch to stop before launching its next worker
+    Cancel {
+        /// Batch ID
+        #[arg(long)]
+        batch: String,
+    },
+    /// Print whether a batch is active or cancelled
+    Check {
+        /// Batch ID
+        #[arg(long)]
+        batch: String,
+    },
+}
+
+// Separate these argument builders to stay within the Windows debug stack budget.
+#[derive(Args)]
+struct RunStartArgs {
+    /// Worker tool (opencode, codex, copilot, other)
+    #[arg(long, required_unless_present = "retake_of")]
+    tool: Option<String>,
+    /// Worker model
+    #[arg(long)]
+    model: Option<String>,
+    /// Worker directory, converted to an absolute path
+    #[arg(long, required_unless_present = "retake_of")]
+    worktree: Option<String>,
+    /// Worker prompt text
+    #[arg(long, conflicts_with = "prompt_file")]
+    prompt: Option<String>,
+    /// Read the prompt from a file
+    #[arg(long)]
+    prompt_file: Option<PathBuf>,
+    /// Task ID
+    #[arg(long)]
+    task: Option<String>,
+    /// Run title
+    #[arg(long)]
+    title: Option<String>,
+    /// Plan path relative to the worktree
+    #[arg(long)]
+    plan: Option<String>,
+    /// Batch ID
+    #[arg(long)]
+    batch: Option<String>,
+    /// Worker log path
+    #[arg(long)]
+    log: Option<String>,
+    /// Copy missing fields and the prompt from this run
+    #[arg(long)]
+    retake_of: Option<i64>,
+    /// Append a note to the retake prompt
+    #[arg(long, requires = "retake_of")]
+    note: Option<String>,
+}
+
+#[derive(Args)]
+struct RunFinishArgs {
+    /// Run ID
+    id: i64,
+    /// Final status (done, failed, abandoned)
+    #[arg(long)]
+    status: String,
+    /// Reason (gates, no_changes, no_tests, exit, timeout, question, cancelled)
+    #[arg(long)]
+    reason: Option<String>,
+    /// Worker exit code
+    #[arg(long, allow_negative_numbers = true)]
+    exit: Option<i64>,
+    /// Commit SHA
+    #[arg(long)]
+    commit: Option<String>,
+    /// Test counts before and after, in B:A form
+    #[arg(long, value_parser = parse_run_tests)]
+    tests: Option<(i64, i64)>,
+    /// Failure detail text
+    #[arg(long, conflicts_with = "detail_file")]
+    detail: Option<String>,
+    /// Read failure detail from a file
+    #[arg(long)]
+    detail_file: Option<PathBuf>,
+    /// Open a BLOCKED inbox item for the stopped task
+    #[arg(long)]
+    stop: bool,
+}
+
+fn parse_run_tests(s: &str) -> Result<(i64, i64), String> {
+    s.split_once(':')
+        .and_then(|(before, after)| Some((before.parse().ok()?, after.parse().ok()?)))
+        .filter(|&(before, after)| before >= 0 && after >= 0)
+        .ok_or_else(|| String::from("expected non-negative test counts in B:A form"))
 }
 
 // clap owns every arg value; boxing just to shrink the variant would complicate parsing.
@@ -1156,6 +1291,87 @@ fn run(cli: Cli) -> Result<()> {
             let rows = report::quota_with_config(&store, &cfg_loaded, now / 1000)?;
             emit(json, &rows, || print_quota(&rows, now / 1000))
         }
+        // Run commands default to text even when piped for use by runner scripts.
+        Cmd::Run { cmd } => match cmd {
+            RunCmd::Start(RunStartArgs {
+                tool,
+                model,
+                worktree,
+                prompt,
+                prompt_file,
+                task,
+                title,
+                plan,
+                batch,
+                log,
+                retake_of,
+                note,
+            }) => ops::run_start(
+                &store,
+                StartReq {
+                    tool: tool.unwrap_or_default(),
+                    model,
+                    worktree,
+                    prompt,
+                    task,
+                    title,
+                    plan,
+                    batch,
+                    log_path: log,
+                    retake_of,
+                    note,
+                },
+                prompt_file.as_deref(),
+                explicit_json,
+                now,
+            ),
+            RunCmd::Finish(RunFinishArgs {
+                id,
+                status,
+                reason,
+                exit,
+                commit,
+                tests,
+                detail,
+                detail_file,
+                stop,
+            }) => ops::run_finish(
+                &store,
+                id,
+                FinishReq {
+                    status,
+                    reason,
+                    exit_code: exit,
+                    commit,
+                    tests,
+                    detail,
+                    stop,
+                },
+                detail_file.as_deref(),
+                explicit_json,
+                now,
+            ),
+            RunCmd::Ls {
+                all,
+                batch,
+                task,
+                limit,
+            } => ops::run_ls(
+                &store,
+                &RunFilter {
+                    all,
+                    batch,
+                    task,
+                    limit,
+                    now_ms: now,
+                },
+                explicit_json,
+            ),
+            RunCmd::Show { id } => ops::run_show(&store, id, explicit_json, now),
+            RunCmd::Prompt { id, note } => ops::run_prompt(&store, id, note.as_deref()),
+            RunCmd::Cancel { batch } => ops::run_cancel(&store, &batch, explicit_json, now),
+            RunCmd::Check { batch } => ops::run_check(&store, &batch),
+        },
         Cmd::Workflow { cmd } => match cmd {
             WorkflowCmd::Submit {
                 task_id,

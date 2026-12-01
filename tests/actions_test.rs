@@ -684,6 +684,41 @@ fn agent_kill_and_interrupt_require_fresh_opencode_app() -> Result<()> {
 }
 
 #[test]
+fn authorize_refuses_run_callers_for_opencode_targets() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc {
+        apps: vec![("w1".into(), "opencode".into())],
+        ..Default::default()
+    };
+    let caller = Caller::Agent(Some("run:1".into()));
+    term(&store, "w1", "opencode", Some("worker"));
+    let kill = actions::kill(&store, &hc, &caller, "w1", 1).unwrap_err();
+    assert_eq!(kill.to_string(), "headless runs may not kill any terminal");
+    let interrupt = actions::interrupt(&store, &hc, &caller, "w1", 2).unwrap_err();
+    assert_eq!(
+        interrupt.to_string(),
+        "headless runs may not interrupt any terminal"
+    );
+    assert!(hc.calls.borrow().is_empty());
+    let logged: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM actions WHERE actor = 'run:1' AND target = 'w1'
+         AND kind IN ('kill', 'interrupt') AND ok = 0 AND detail LIKE 'từ chối:%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(logged, 2);
+    assert_eq!(
+        store
+            .inbox(true)?
+            .iter()
+            .filter(|item| item.source == "request")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
 fn user_kill_requires_confirmation() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = FakeHc::default();

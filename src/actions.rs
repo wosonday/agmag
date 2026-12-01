@@ -1242,14 +1242,14 @@ fn authorize(
     verb: &str,
     now: i64,
 ) -> Result<()> {
-    let fresh = fresh_app(hc, target);
-    let app = fresh.clone().or_else(|| stored_app(store, target));
-    let shown = app.clone().unwrap_or_else(|| "không rõ app".into());
-    let fresh_shown = fresh.clone().unwrap_or_else(|| "không rõ app".into());
+    let is_run = matches!(caller, Caller::Agent(Some(name)) if name.starts_with("run:"));
+    let fresh = if is_run { None } else { fresh_app(hc, target) };
+    let fresh_shown = fresh.as_deref().unwrap_or("không rõ app");
     let who = caller_name(caller);
     let refusal = match caller {
         Caller::User { confirmed: false } => Some("cần xác nhận (trả lời y)".to_string()),
         Caller::User { confirmed: true } => None,
+        Caller::Agent(_) if is_run => Some(format!("headless runs may not {verb} any terminal")),
         // Agent: chỉ dựa vào phân loại mới từ `hc get`; app đã lưu không được cấp quyền.
         Caller::Agent(_) => match fresh.as_deref() {
             Some(a) if AGENT_KILLABLE_APPS.contains(&a) => None,
@@ -1274,6 +1274,12 @@ fn authorize(
             now,
         )?;
         if matches!(caller, Caller::Agent(_)) {
+            let app = if is_run {
+                None
+            } else {
+                fresh.or_else(|| stored_app(store, target))
+            };
+            let shown = app.as_deref().unwrap_or("không rõ app");
             store.open_inbox(
                 Some(target),
                 "request",

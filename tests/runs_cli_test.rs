@@ -40,7 +40,11 @@ fn json_out(out: Output) -> Value {
 }
 
 fn start_run(tmp: &Path) {
-    let output = stdout(agm(
+    start_run_with_env(tmp, &[]);
+}
+
+fn start_run_with_env(tmp: &Path, env: &[(&str, &str)]) {
+    let output = stdout(agm_env(
         tmp,
         &[
             "run",
@@ -56,6 +60,7 @@ fn start_run(tmp: &Path) {
             "--batch",
             "b1",
         ],
+        env,
     ));
     assert_eq!(output.trim(), "1");
 }
@@ -259,4 +264,125 @@ fn retake_cli() {
     assert_eq!(run["tool"], "codex");
     assert_eq!(run["task"], "3");
     assert_eq!(run["prompt"], "do it\n\nUser note (retake of run:1): use X");
+}
+
+#[test]
+fn run_caller_send_is_attributed_to_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    start_run_with_env(path, &[("HC_TERMINAL_ID", "t1q")]);
+    for run_env in ["run:1", "1"] {
+        stdout(agm_env(
+            path,
+            &["send", "parent", "--type", "REPORT", run_env],
+            &[("AGM_RUN_ID", run_env), ("HC_TERMINAL_ID", "t1q")],
+        ));
+    }
+    let run = json_out(agm(path, &["run", "show", "1", "--json"]));
+    let messages = run["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, text) in messages[1..].iter().zip(["run:1", "1"]) {
+        assert_eq!(message["from"], "run:1");
+        assert_eq!(message["to"], "t1q");
+        assert_eq!(message["kind"], "REPORT");
+        assert_eq!(message["text"], text);
+        assert_eq!(message["status"], "recorded");
+    }
+}
+
+#[test]
+fn run_caller_allowlist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    let env = &[("AGM_RUN_ID", "run:1")];
+    let denied: &[(&[&str], &str)] = &[
+        (&["kill", "t1"], "kill"),
+        (&["interrupt", "t1"], "interrupt"),
+        (&["spawn", "x", "--task", "y"], "spawn"),
+        (&["run", "finish", "1", "--status", "done"], "run finish"),
+        (
+            &[
+                "run",
+                "start",
+                "--tool",
+                "codex",
+                "--worktree",
+                ".",
+                "--prompt",
+                "x",
+            ],
+            "run start",
+        ),
+        (&["run", "cancel", "--batch", "b1"], "run cancel"),
+        (&["done", "1"], "done"),
+        (&["reply", "1", "x"], "reply"),
+        (&["policy", "off"], "policy"),
+        (
+            &["approval", "add", "lane", "task", "action"],
+            "approval add",
+        ),
+        (&["cleanup", "--all"], "cleanup"),
+        (&["budget", "ls"], "budget ls"),
+        (&["workflow", "cancel", "x"], "workflow cancel"),
+        (&["branch", "set", "x", "state=ready"], "branch set"),
+    ];
+    for (args, name) in denied {
+        let out = agm_env(path, args, env);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("headless run run:1 may not use '{name}'")),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!path.join("home").exists());
+
+    start_run_with_env(path, &[("AGM_RUN_ID", "")]);
+    let allowed: &[&[&str]] = &[
+        &["inbox"],
+        &["ps"],
+        &["run", "ls"],
+        &["run", "show", "1"],
+        &["run", "prompt", "1"],
+        &["run", "check", "--batch", "b1"],
+    ];
+    for args in allowed {
+        stdout(agm_env(path, args, env));
+    }
+}
+
+#[test]
+fn invalid_run_env_is_still_restricted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = &[("AGM_RUN_ID", "garbage")];
+    let kill = agm_env(tmp.path(), &["kill", "t1"], env);
+    assert!(!kill.status.success());
+    let stderr = String::from_utf8_lossy(&kill.stderr);
+    assert!(
+        stderr.contains("headless run run:? may not use 'kill'"),
+        "{stderr}"
+    );
+    let send = agm_env(tmp.path(), &["send", "user", "--type", "REPORT", "x"], env);
+    assert!(!send.status.success());
+    let stderr = String::from_utf8_lossy(&send.stderr);
+    assert!(
+        stderr.contains("invalid run identity 'garbage'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn finished_run_cannot_send() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    start_run(path);
+    stdout(agm(path, &["run", "finish", "1", "--status", "done"]));
+    let out = agm_env(
+        path,
+        &["send", "parent", "--type", "REPORT", "late"],
+        &[("AGM_RUN_ID", "run:1")],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("run:1 is already done"), "{stderr}");
 }

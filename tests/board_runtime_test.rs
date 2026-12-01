@@ -36,6 +36,7 @@ fn require_human_refuses_non_tty() {
         .env("AGM_OPENCODE_DB", tmp.path().join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.path().join("agy"))
         .env_remove("HC_TERMINAL_ID")
+        .env_remove("AGM_RUN_ID")
         .output()
         .unwrap();
     assert!(!out.status.success(), "board must refuse a piped caller");

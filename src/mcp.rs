@@ -57,7 +57,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "agm_send",
-            "Send a message to a terminal, or to the user's inbox with to=\"user\". The sender is this agent's terminal, never the user. Kinds: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL (Vietnamese codes of agm < 0.9 are also accepted).",
+            "Send a message to a terminal or address the user with to=\"user\". Inside a headless run, to=\"parent\" records a message to the orchestrator, and only QUESTION or BLOCKED messages to the user open inbox items. Kinds: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL (Vietnamese codes of agm < 0.9 are also accepted).",
             json!({
                 "to": {"type": "string"},
                 "kind": {"type": "string", "enum": crate::actions::KINDS},
@@ -591,21 +591,28 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
     let id = msg.get("id")?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let run_caller = ctx
+        .caller_terminal
+        .as_deref()
+        .is_some_and(|party| party.starts_with("run:"));
     Some(match method {
         "initialize" => {
             let want = params.get("protocolVersion").and_then(Value::as_str);
             let ver = want
                 .filter(|v| PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
+            let mut capabilities = json!({
+                "tools": {"listChanged": false},
+                "resources": {"subscribe": false, "listChanged": false},
+            });
+            if !run_caller {
+                capabilities["prompts"] = json!({"listChanged": false});
+            }
             ok(
                 id,
                 json!({
                     "protocolVersion": ver,
-                    "capabilities": {
-                        "tools": {"listChanged": false},
-                        "resources": {"subscribe": false, "listChanged": false},
-                        "prompts": {"listChanged": false},
-                    },
+                    "capabilities": capabilities,
                     "serverInfo": {"name": "agm", "version": env!("CARGO_PKG_VERSION")},
                 }),
             )
@@ -643,8 +650,8 @@ pub fn handle_message(ctx: &McpCtx, msg: &Value) -> Option<Value> {
             )
         }),
         "resources/read" => resources_read(ctx, id, &params),
-        "prompts/list" => prompts_list(ctx, id),
-        "prompts/get" => prompts_get(ctx, id, &params),
+        "prompts/list" if !run_caller => prompts_list(ctx, id),
+        "prompts/get" if !run_caller => prompts_get(ctx, id, &params),
         _ => err(id, -32601, &format!("method not found: {method}")),
     })
 }

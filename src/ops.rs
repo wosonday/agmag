@@ -28,9 +28,22 @@ pub fn hc_terminal() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn run_env() -> Option<String> {
+    std::env::var_os(runs::RUN_ENV)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned())
+}
+
+pub fn run_caller_party(value: &str) -> String {
+    runs::parse_run_env(value).map_or_else(|| "run:?".into(), runs::run_party)
+}
+
 /// Ai đang gọi: người dùng (TTY, terminal gọi không phải agent) hay agent. Hỏi y/N khi cần xác nhận.
 /// Fail-closed (`actions::detect_caller`): không chắc thì là agent.
 pub fn caller(store: &Store, yes: bool, needs_confirm: Option<&str>) -> Result<Caller> {
+    if let Some(value) = run_env() {
+        return Ok(Caller::Agent(Some(run_caller_party(&value))));
+    }
     let term = hc_terminal();
     let tty = std::io::stdin().is_terminal();
     let first = actions::detect_caller(store, &HcCli::default(), term.as_deref(), tty, yes);
@@ -422,7 +435,13 @@ pub fn send(
     json_out: bool,
     now: i64,
 ) -> Result<()> {
-    let from = hc_terminal().unwrap_or_else(|| "user".into());
+    let from = if let Some(value) = run_env() {
+        let id = runs::parse_run_env(&value)
+            .ok_or_else(|| anyhow::anyhow!("invalid run identity '{value}'"))?;
+        runs::run_party(id)
+    } else {
+        hc_terminal().unwrap_or_else(|| "user".into())
+    };
     let m = actions::send(store, &HcCli::default(), &from, to, kind, task, text, now)?;
     if json_out {
         print_json(&m)?;

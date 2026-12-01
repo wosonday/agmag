@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
 use serde::Serialize;
 
@@ -669,7 +669,8 @@ fn roots() -> Roots {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     if let Cmd::Hook {
         cmd: HookCmd::Statusline,
     } = cli.cmd
@@ -739,7 +740,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run(cli) {
+    match run(cli, &matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("agm: error: {e:#}");
@@ -748,7 +749,51 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run_caller_allowed(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Send { .. }
+            | Cmd::Inbox { .. }
+            | Cmd::Ps { .. }
+            | Cmd::Quota { .. }
+            | Cmd::Log { .. }
+            | Cmd::Ls { .. }
+            | Cmd::Cost { .. }
+            | Cmd::Scan { .. }
+            | Cmd::Branch {
+                cmd: BranchCmd::Get { .. }
+            }
+            | Cmd::Skills {
+                cmd: SkillsCmd::Ls | SkillsCmd::Resolve { .. }
+            }
+            | Cmd::Workflow {
+                cmd: WorkflowCmd::Ls { .. } | WorkflowCmd::Show { .. }
+            }
+            | Cmd::Run {
+                cmd: RunCmd::Ls { .. }
+                    | RunCmd::Show { .. }
+                    | RunCmd::Prompt { .. }
+                    | RunCmd::Check { .. }
+            }
+            | Cmd::Mcp { .. }
+            | Cmd::Sys { .. }
+            | Cmd::Hook {
+                cmd: HookCmd::Statusline
+            }
+    )
+}
+
+fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
+    let run_caller = ops::run_env().as_deref().map(ops::run_caller_party);
+    if let Some(party) = &run_caller
+        && !run_caller_allowed(&cli.cmd)
+    {
+        let (name, args) = matches.subcommand().context("missing command")?;
+        let name = args
+            .subcommand_name()
+            .map_or_else(|| name.to_owned(), |sub| format!("{name} {sub}"));
+        anyhow::bail!("headless run {party} may not use '{name}'");
+    }
     let home = agm_home();
     let cfg_path = home.join("providers.toml");
     // Chỉ nạp cấu hình khi lệnh cần: `policy off`, `kill`, `inbox`, `done` phải chạy được cả khi providers.toml hỏng.
@@ -984,6 +1029,10 @@ fn run(cli: Cli) -> Result<()> {
         } => ops::manage(&store, &target, off, cmd.as_deref(), &argv, now),
         Cmd::Cleanup { targets, all, yes } => ops::cleanup(&store, &targets, all, yes, json, now),
         Cmd::Mcp { role } => {
+            let (caller_terminal, role) = match run_caller {
+                Some(party) => (Some(party), Some("worker".into())),
+                None => (ops::hc_terminal(), role),
+            };
             let hc = agmag::hc::HcCli::default();
             let git = agmag::git::GitCli;
             let ctx = agmag::mcp::McpCtx {
@@ -991,7 +1040,7 @@ fn run(cli: Cli) -> Result<()> {
                 hc: &hc,
                 git: &git,
                 cfg_path: cfg_path.clone(),
-                caller_terminal: ops::hc_terminal(),
+                caller_terminal,
                 clock: now_ms,
                 role,
             };

@@ -36,6 +36,7 @@ fn agm(tmp: &Path, args: &[&str]) -> Output {
         .env("AGM_CLAUDE_DIR", tmp.join("claude"))
         .env("AGM_OPENCODE_DB", tmp.join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.join("agy"))
+        .env_remove("AGM_RUN_ID")
         .output()
         .unwrap()
 }
@@ -250,7 +251,8 @@ fn agm_env(tmp: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env("AGM_OPENCODE_DB", tmp.join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.join("agy"))
         .env("AGM_HC_BIN", tmp.join("khong-co-hc"))
-        .env_remove("HC_TERMINAL_ID");
+        .env_remove("HC_TERMINAL_ID")
+        .env_remove("AGM_RUN_ID");
     for (k, v) in env {
         c.env(k, v);
     }
@@ -512,6 +514,7 @@ fn cli_tui_with_piped_stdin_cannot_kill_codex() {
         .env("AGM_OPENCODE_DB", tmp.path().join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.path().join("agy"))
         .env("AGM_HC_BIN", tmp.path().join("khong-co-hc"))
+        .env_remove("AGM_RUN_ID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -1508,6 +1511,7 @@ fn approval_emit_failure_exits_1_not_swallowed() {
         .env("AGM_CLAUDE_DIR", tmp.path().join("claude"))
         .env("AGM_OPENCODE_DB", tmp.path().join("opencode.db"))
         .env("AGM_AGY_DIR", tmp.path().join("agy"))
+        .env_remove("AGM_RUN_ID")
         .stdout(Stdio::from(handle))
         .spawn()
         .unwrap()

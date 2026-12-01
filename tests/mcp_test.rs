@@ -895,6 +895,127 @@ fn worker_flag_lists_only_allowlisted_tools() {
 }
 
 #[test]
+fn run_caller_is_a_restricted_worker() {
+    with_ctx_hc_role_at(
+        PathBuf::from("providers.toml"),
+        Some("run:1"),
+        Some("worker"),
+        |ctx, hc| {
+            let run = agmag::runs::start(
+                ctx.store,
+                agmag::runs::StartReq {
+                    tool: "codex".into(),
+                    worktree: Some(std::env::current_dir().unwrap().display().to_string()),
+                    prompt: Some("do it".into()),
+                    ..Default::default()
+                },
+                "t1q",
+                0,
+            )
+            .unwrap();
+            assert_eq!(run.id, 1);
+            assert_eq!(tool_names(ctx), RESTRICTED);
+            let response = call(
+                ctx,
+                "agm_send",
+                json!({"to":"parent","kind":"REPORT","text":"ok"}),
+            );
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let messages = ctx.store.messages_for_run(1).unwrap();
+            assert_eq!(messages.len(), 2);
+            let report = &messages[1];
+            assert_eq!(report.from, "run:1");
+            assert_eq!(report.to, "t1q");
+            assert_eq!(report.kind, "REPORT");
+            assert_eq!(report.status, "recorded");
+            assert!(hc.calls.borrow().is_empty());
+
+            let init = handle_message(ctx, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}))
+                .unwrap();
+            let capabilities = &init["result"]["capabilities"];
+            assert!(capabilities.get("resources").is_some());
+            assert!(capabilities.get("prompts").is_none());
+            for method in ["prompts/list", "prompts/get"] {
+                let response =
+                    handle_message(ctx, &json!({"jsonrpc":"2.0","id":1,"method":method})).unwrap();
+                assert_eq!(response["error"]["code"], -32601, "{response}");
+            }
+            let response = handle_message(
+                ctx,
+                &json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}),
+            )
+            .unwrap();
+            assert!(response["result"]["resources"].is_array(), "{response}");
+        },
+    );
+}
+
+#[test]
+fn run_env_forces_mcp_worker_role() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    for run_env in ["1", "garbage"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agm"))
+            .args(["mcp", "--role", "manager"])
+            .env("AGM_HOME", tmp.path())
+            .env("AGM_RUN_ID", run_env)
+            .env("HC_TERMINAL_ID", "t1q")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"agm_send","arguments":{"to":"parent","kind":"REPORT","text":"ok"}
+                }
+            })
+        )
+        .unwrap();
+        drop(stdin);
+
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let output = String::from_utf8(out.stdout).unwrap();
+        let mut responses = output
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let tools = responses.next().unwrap();
+        let tools = tools["result"]["tools"].as_array().unwrap();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, RESTRICTED);
+        assert!(
+            tools[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("to=\"parent\"")
+        );
+        let send = responses.next().unwrap();
+        let text = err_text(&send);
+        let expected = if run_env == "1" {
+            "unknown run:1"
+        } else {
+            "invalid run"
+        };
+        assert!(text.contains(expected), "{send}");
+    }
+}
+
+#[test]
 fn worker_flag_blocks_spawn_and_branch_update_and_workflow_submit() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("BRANCHES.md");

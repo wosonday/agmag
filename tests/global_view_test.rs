@@ -951,7 +951,7 @@ fn hit_map_records_what_the_overview_drew() {
         .iter()
         .filter_map(|(_, p)| match p {
             HitPanel::Section(s) => Some(*s),
-            HitPanel::Output | HitPanel::CmdLine => None,
+            HitPanel::Output | HitPanel::CmdLine | HitPanel::Tab(_) => None,
         })
         .collect();
     assert_eq!(

@@ -7,7 +7,7 @@ use agmag::board::global::{
 };
 use agmag::board::global_view::draw_global;
 use agmag::board::theme::{ThemeName, theme};
-use agmag::board::topbar::ViewTab;
+use agmag::board::topbar::{TabCounts, ViewTab};
 use agmag::config::Config;
 use agmag::dashboard::{Section, Snapshot, TermView, WorkflowView, snapshot};
 use agmag::report::QuotaRow;
@@ -2047,43 +2047,123 @@ fn data_with_system() -> GlobalData {
 }
 
 #[test]
-fn top_bar_at_110_shows_full_tabs_and_sys() {
+fn tab_counts_from_snapshot_count_live_agents_open_inbox_and_active_runs() {
+    let mut data = data_with_system();
+    let snap = data.snap.as_mut().unwrap();
+    snap.terminals = vec![
+        terminal("agent", "worker"),
+        TermView {
+            app: "pwsh".into(),
+            ..empty_terminal("shell", "shell")
+        },
+    ];
+    snap.workflows = [
+        "working",
+        "queued",
+        "paused",
+        "needs_attention",
+        "ready",
+        "cancelled",
+    ]
+    .into_iter()
+    .map(|state| WorkflowView {
+        task_id: state.into(),
+        tier: "1".into(),
+        attempt: 1,
+        state: state.into(),
+        terminal: "-".into(),
+        age_s: 0,
+        last_error: None,
+    })
+    .collect();
+    snap.inbox = vec![
+        InboxRow {
+            source: "message".into(),
+            kind: Some("REPORT".into()),
+            ..InboxRow::default()
+        },
+        InboxRow {
+            source: "message".into(),
+            kind: Some("QUESTION".into()),
+            resolved_ms: Some(NOW),
+            ..InboxRow::default()
+        },
+    ];
+    let counts = TabCounts {
+        terminals: 1,
+        inbox: 1,
+        inbox_urgent: false,
+        workflows: 2,
+    };
+    assert_eq!(TabCounts::from_snapshot(Some(snap)), counts);
+    for (source, kind) in [
+        ("message", "HỎI"),
+        ("message", "blocked"),
+        ("blocked", "permission"),
+    ] {
+        snap.inbox.push(InboxRow {
+            source: source.into(),
+            kind: Some(kind.into()),
+            ..InboxRow::default()
+        });
+        assert_eq!(
+            TabCounts::from_snapshot(Some(snap)),
+            TabCounts {
+                inbox: 2,
+                inbox_urgent: true,
+                ..counts
+            }
+        );
+        snap.inbox.pop();
+    }
+    assert_eq!(TabCounts::from_snapshot(None), TabCounts::default());
+
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let top = row_text(&render((200, 30), &state, &data, false), 0);
+    for badge in ["⁴▣ Terminals 1", "⁶✉ Inbox 1", "⁸⇄ Workflows 2"] {
+        assert!(top.contains(badge), "{top}");
+    }
+}
+
+#[test]
+fn top_bar_at_110_shows_compact_labels_and_badge() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((110, 30), &state, &data_with_system(), false);
-    assert_eq!(
-        row_text(&buf, 0),
-        "  Overview  Quota Usage Terminals Budgets Inbox System Workflows Messages    ● BUSY  cpu 23%  ram 61%  C: 78% "
-    );
+    let top = row_text(&buf, 0);
+    assert!(top.starts_with(" ⌂ Over   ◔ Quota   ∑ Usage"), "{top}");
+    assert!(top.ends_with("● BUSY "), "{top}");
     let palette = theme(state.theme);
-    for x in 1..11 {
+    for x in 0..8 {
         let cell = &buf[(x, 0)];
         assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
         assert_eq!(cell.fg, palette.accent);
     }
     assert_eq!(buf[(12, 0)].fg, palette.muted);
-    assert_eq!(buf[(77, 0)].fg, palette.warn);
-    assert!(buf[(77, 0)].modifier.contains(Modifier::BOLD));
-    assert_eq!(buf[(89, 0)].fg, palette.ok);
+    assert_eq!(buf[(103, 0)].fg, palette.warn);
+    assert!(buf[(103, 0)].modifier.contains(Modifier::BOLD));
     assert_eq!(buf[(0, 1)].symbol(), "╭");
 }
 
 #[test]
-fn top_bar_at_80_is_compact() {
+fn top_bar_at_80_keeps_icons_and_the_active_label() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     let buf = render((80, 24), &state, &data_with_system(), false);
-    assert_eq!(
-        row_text(&buf, 0),
-        "  Over  Quota Usage Terms Budg Inbox Sys Flows Msgs    ● BUSY  cpu 23%  ram 61% "
+    let top = row_text(&buf, 0);
+    assert!(
+        top.starts_with(" ⌂ Over   ◔   ∑   ▣   $   ✉   ⚙   ⇄   ≡ "),
+        "{top}"
     );
+    assert!(top.ends_with("● BUSY "), "{top}");
 }
 
 #[test]
-fn top_bar_ascii_brackets() {
+fn top_bar_ascii_uses_digit_hints_and_no_icons() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
-    let buf = render((110, 30), &state, &data_with_system(), true);
+    let buf = render((200, 30), &state, &data_with_system(), true);
     let top = row_text(&buf, 0);
-    assert!(top.contains("[Overview]"), "{top}");
+    assert!(top.starts_with(" 1: Overview    2: Quota"), "{top}");
     assert!(top.contains("[BUSY]"), "{top}");
+    assert!(top.is_ascii(), "{top}");
     assert!(
         !text(&buf)
             .chars()
@@ -2107,20 +2187,32 @@ fn tab_slots_and_sys_are_hit_targets() {
     let state = GlobalState::new(ThemeName::CatppuccinMocha);
     render((110, 30), &state, &data_with_system(), false);
     let map = state.hit_map();
-    for (x, tab) in [4, 14, 20, 27, 37, 45, 51, 59, 68]
-        .into_iter()
-        .zip(ViewTab::ALL)
+    for ((start, end), tab) in [
+        (0, 7),
+        (9, 17),
+        (19, 27),
+        (29, 37),
+        (39, 46),
+        (48, 56),
+        (58, 64),
+        (66, 74),
+        (76, 83),
+    ]
+    .into_iter()
+    .zip(ViewTab::ALL)
     {
-        assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::Tab(tab))));
+        for x in [start, end] {
+            assert_eq!(hit(&map, x, 0), Some(Hit::Panel(HitPanel::Tab(tab))));
+        }
     }
-    for x in [77, 89, 108] {
+    for x in [103, 108] {
         assert_eq!(
             hit(&map, x, 0),
             Some(Hit::Panel(HitPanel::Tab(ViewTab::Section(Section::System))))
         );
     }
-    for x in [0, 11, 76, 109] {
-        assert_eq!(hit(&map, x, 0), None, "padding at {x} is not clickable");
+    for x in [8, 18, 28, 38, 47, 57, 65, 75, 84, 102, 109] {
+        assert_eq!(hit(&map, x, 0), None, "gap at {x} is not clickable");
     }
 }
 

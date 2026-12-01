@@ -22,7 +22,7 @@ use super::global::{
 };
 use super::sysline::{Tone, spans_width, sys_line, sys_widths};
 use super::theme::Theme;
-use super::topbar::{ViewTab, plan_top_bar, slot_text};
+use super::topbar::{TabCounts, ViewTab, plan_top_bar};
 use crate::actions::kind_to_english;
 use crate::dashboard::{Section, Snapshot, TermView, render_section_body, sanitize_one_line};
 use crate::project_render::age_label;
@@ -154,8 +154,15 @@ fn split_top(area: Rect) -> (Option<Rect>, Rect) {
 }
 
 fn draw_top_bar(frame: &mut Frame, bar: Rect, state: &GlobalState, data: &GlobalData, ctx: Ctx) {
-    let sys = data.snap.as_ref().and_then(|snap| snap.system.as_ref());
-    let plan = plan_top_bar(bar.width, state.tab, ctx.ascii, sys_widths(sys, ctx.ascii));
+    let snapshot = data.snap.as_ref();
+    let sys = snapshot.and_then(|snap| snap.system.as_ref());
+    let plan = plan_top_bar(
+        bar.width,
+        state.tab,
+        ctx.ascii,
+        sys_widths(sys, ctx.ascii),
+        TabCounts::from_snapshot(snapshot),
+    );
     for slot in plan.slots {
         let active = slot.tab == state.tab;
         let style = if active {
@@ -166,7 +173,7 @@ fn draw_top_bar(frame: &mut Frame, bar: Rect, state: &GlobalState, data: &Global
             Style::new().fg(ctx.theme.muted)
         };
         let rect = Rect::new(bar.x + slot.x, bar.y, slot.width, 1);
-        let label = slot_text(slot.tab, plan.labels, active, ctx.ascii);
+        let label = slot.parts.segments().concat();
         frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
         state.push_panel(rect, HitPanel::Tab(slot.tab));
     }

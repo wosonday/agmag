@@ -13,7 +13,7 @@ use super::flows::{self, Edge};
 use super::layout::{self, BlockKind};
 use super::state::{BoardState, Mode, Panel};
 use super::theme::Theme;
-use crate::actions::{KINDS_EN, kind_to_english};
+use crate::actions::{KINDS, kind_to_english};
 use crate::dashboard::{format_status, sanitize_one_line};
 use crate::project::AgentView;
 use crate::project_render::age_label;
@@ -1567,10 +1567,7 @@ fn draw_popup(
             5,
         ),
         Mode::Send { to, kind, input } => {
-            let kind = KINDS_EN
-                .get(*kind)
-                .map(|(english, _)| *english)
-                .unwrap_or("-");
+            let kind = KINDS.get(*kind).copied().unwrap_or("-");
             (
                 format!(" Send to {} · {kind} ", sanitize_one_line(to)),
                 vec![

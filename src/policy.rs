@@ -221,7 +221,7 @@ fn notify(
         .is_some();
     if opened && let Some(mgr) = &cfg.policy.manager {
         // Lỗi gửi đã được ghi trong bảng messages; không làm hỏng vòng policy.
-        let _ = actions::send(store, hc, POLICY_ACTOR, mgr, "LỖI", task, text, now);
+        let _ = actions::send(store, hc, POLICY_ACTOR, mgr, "ERROR", task, text, now);
     }
     Ok(opened)
 }

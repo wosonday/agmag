@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 
 use super::theme::ThemeName;
 use super::{BoardData, Note};
-use crate::actions::KINDS_EN;
+use crate::actions::KINDS;
 use crate::project::{AgentView, ProjectKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub enum Mode {
     },
     Send {
         to: String,
-        /// Index into `actions::KINDS_EN`.
+        /// Index into `actions::KINDS`.
         kind: usize,
         input: String,
     },
@@ -136,7 +136,7 @@ pub enum Effect {
     },
     Send {
         to: String,
-        /// Stored code, e.g. `GIAO`.
+        /// Canonical kind, e.g. `ASSIGN`.
         kind: String,
         text: String,
     },
@@ -694,9 +694,7 @@ impl BoardState {
                 Effect::None
             }
             KeyCode::Tab => {
-                if !KINDS_EN.is_empty() {
-                    kind = (kind + 1) % KINDS_EN.len();
-                }
+                kind = (kind + 1) % KINDS.len();
                 self.mode = Mode::Send { to, kind, input };
                 Effect::None
             }
@@ -706,14 +704,11 @@ impl BoardState {
                     self.mode = Mode::Send { to, kind, input };
                     Effect::None
                 } else {
-                    let stored = KINDS_EN
-                        .get(kind)
-                        .map(|(_, code)| (*code).to_string())
-                        .unwrap_or_else(|| "GIAO".to_string());
+                    let kind = KINDS.get(kind).copied().unwrap_or(KINDS[0]);
                     self.mode = Mode::Normal;
                     Effect::Send {
                         to,
-                        kind: stored,
+                        kind: kind.into(),
                         text,
                     }
                 }
@@ -962,7 +957,6 @@ fn sync_popup_no_view(state: &mut BoardState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actions::KINDS_EN;
     use crate::project::{AgentView, ProjectKey, ProjectSummary, ProjectView};
     use crate::store::InboxRow;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -1205,11 +1199,11 @@ mod tests {
             e,
             Effect::Send {
                 to: "t2".into(),
-                kind: KINDS_EN[1].1.to_string(),
+                kind: KINDS[1].to_string(),
                 text: "hi".into(),
             }
         );
-        assert_eq!(KINDS_EN[1].1, "BÁO CÁO");
+        assert_eq!(KINDS[1], "REPORT");
     }
 
     #[test]

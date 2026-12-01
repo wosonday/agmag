@@ -273,8 +273,42 @@ fn cli_send_to_user_and_inbox_json() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v = json(&agm_env(tmp.path(), &["inbox", "--json"], &[]));
-    assert_eq!(v[0]["text"], "[HỎI] [ID a] đổi đặc tả?");
+    assert_eq!(v[0]["text"], "[QUESTION] [ID a] đổi đặc tả?");
     assert_eq!(v[0]["terminal"], "t5");
+}
+
+#[test]
+fn cli_send_accepts_english_and_stores_it() {
+    for kind in ["REPORT", "BÁO CÁO"] {
+        let tmp = sandbox(None);
+        let out = agm_env(
+            tmp.path(),
+            &["send", "user", "--type", kind, "hello"],
+            &[("HC_TERMINAL_ID", "t5")],
+        );
+        assert!(
+            out.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let inbox = json(&agm_env(tmp.path(), &["inbox", "--json"], &[]));
+        assert_eq!(inbox[0]["kind"], "REPORT");
+        assert_eq!(inbox[0]["text"], "[REPORT] hello");
+        assert_eq!(inbox[0]["terminal"], "t5");
+    }
+
+    let tmp = sandbox(None);
+    let out = agm_env(
+        tmp.path(),
+        &["send", "user", "--type", "NOPE", "hello"],
+        &[("HC_TERMINAL_ID", "t5")],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1041,17 +1075,10 @@ fn cli_send_help_explains_existing_message_codes() {
     let out = agm_env(tmp.path(), &["send", "--help"], &[]);
     assert!(out.status.success());
     let help = String::from_utf8(out.stdout).unwrap();
-    for description in [
-        "GIAO (assign)",
-        "\"BÁO CÁO\" (report)",
-        "LỖI (error)",
-        "HỎI (ask)",
-        "CHẶN (blocked)",
-        "ĐẠT (pass)",
-        "\"CHƯA ĐẠT\" (fail)",
-    ] {
-        assert!(help.contains(description), "{help}");
-    }
+    assert!(
+        help.contains("ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL"),
+        "{help}"
+    );
 }
 
 #[test]

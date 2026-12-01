@@ -22,8 +22,8 @@ reviewed commit by at least its first 12 characters. Commit only that file.
 ## Send the verdict
 
 ```sh
-agm send <to> --type "ĐẠT" --task <ID> "<summary>"
-agm send <to> --type "CHƯA ĐẠT" --task <ID> "<what must change>"
+agm send <to> --type PASS --task <ID> "<summary>"
+agm send <to> --type FAIL --task <ID> "<what must change>"
 ```
 
 Over MCP use `agm_send` with kind `PASS` or `FAIL`.

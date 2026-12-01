@@ -1533,7 +1533,7 @@ fn first_failure_sends_error_to_live_worker() -> Result<()> {
     f.tick()?;
     assert!(f.hc.calls.borrow().iter().any(|call| {
         call.starts_with("send t1 ")
-            && call.contains("[CHƯA ĐẠT] [ID abc]")
+            && call.contains("[FAIL] [ID abc]")
             && call.contains("broken check")
     }));
     let feedback = f.store.messages(1)?.pop().unwrap();
@@ -1757,7 +1757,7 @@ fn review_pass_without_docs_goes_ready() -> Result<()> {
     assert!(
         calls
             .iter()
-            .any(|c| c.starts_with("send ceo ") && c.contains("[ĐẠT] [ID abc]"))
+            .any(|c| c.starts_with("send ceo ") && c.contains("[PASS] [ID abc]"))
     );
     assert!(calls.iter().any(|c| c == "kill t2"));
     assert!(calls.iter().any(|c| c == "kill t1"));
@@ -2190,7 +2190,7 @@ fn review_fail_feeds_back_and_caps_rounds() -> Result<()> {
     assert_eq!(row.state, "working");
     assert_eq!(row.review_rounds, 1);
     assert!(f.hc.calls.borrow().iter().any(|c| {
-        c.starts_with("send t1 ") && c.contains("[CHƯA ĐẠT] [ID abc]") && c.contains("fix first")
+        c.starts_with("send t1 ") && c.contains("[FAIL] [ID abc]") && c.contains("fix first")
     }));
     f.pass_gate()?;
     stage_message(&f.store, "t3", "CHƯA ĐẠT", "fix again")?;
@@ -2634,7 +2634,7 @@ fn queued_review_feedback_reaches_live_worker_once_after_restart() -> Result<()>
     assert!(calls[0].starts_with("send t1 "));
     let feedback = f.store.messages(1)?.pop().unwrap();
     assert_eq!(feedback.id, seen + 1);
-    assert_eq!(feedback.kind, "CHƯA ĐẠT");
+    assert_eq!(feedback.kind, "FAIL");
     assert_eq!(feedback.text, "fix review issue");
     assert_eq!(feedback.status, "sent");
     Ok(())

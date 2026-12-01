@@ -7,7 +7,7 @@ use comfy_table::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{KINDS, KINDS_EN, kind_to_english};
+use crate::actions::{KINDS, LEGACY_KINDS, canonical_kind, kind_to_english};
 use crate::config::Config;
 use crate::policy::{budget_value, enabled, session_context_pct};
 use crate::report::{QuotaRow, UsageBucket, UsageSummary, spark_bar, usage_summary};
@@ -1083,9 +1083,9 @@ pub(crate) fn render_footer(width: usize) -> String {
         out += &format!("{prefix} {l}\n");
     }
     // Message types for `send`, one styled item each so they wrap instead of being clipped at narrow widths.
-    let kinds: Vec<(usize, String)> = KINDS_EN
+    let kinds: Vec<(usize, String)> = KINDS
         .iter()
-        .map(|(en, _)| (en.len(), paint(BOLD_CYAN, en)))
+        .map(|kind| (kind.len(), paint(BOLD_CYAN, kind)))
         .collect();
     for (idx, l) in wrap_styled_items(&kinds, " ", 1, 11, width.saturating_sub(1))
         .into_iter()
@@ -1908,43 +1908,34 @@ pub const TUI_COMMANDS: [(&str, &str, &str); 11] = [
     ("quit", "q", ""),
 ];
 
-fn english_kinds() -> String {
-    KINDS_EN
-        .iter()
-        .map(|(en, _)| *en)
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
 fn usage(name: &str) -> String {
     let args = TUI_COMMANDS
         .iter()
         .find(|(n, _, _)| *n == name)
         .map_or("", |(_, _, a)| *a);
     let args = if name == "send" {
-        format!("<terminal> <{}> <message>", english_kinds())
+        format!("<terminal> <{}> <message>", KINDS.join("|"))
     } else {
         args.to_string()
     };
     format!("usage: {name} {args}").trim_end().to_string()
 }
 
-/// Splits `<TYPE> <message>` after `send <terminal>`. Returns the stored code and the untouched message text.
+/// Splits `<TYPE> <message>` after `send <terminal>`. Returns the canonical kind and the untouched message text.
 /// English types are one word, any case; the legacy Vietnamese codes (incl. `BÁO CÁO`, `CHƯA ĐẠT`) stay accepted.
 fn split_kind(after: &str) -> Option<(&'static str, &str)> {
     let (word, text) = after.split_once(' ').unwrap_or((after, ""));
-    if let Some(kind) = crate::actions::kind_from_english(word) {
+    if let Some(kind) = canonical_kind(word) {
         return Some((kind, text));
     }
-    let kind = KINDS
-        .iter()
-        .filter(|k| {
-            after
-                .strip_prefix(**k)
-                .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+    LEGACY_KINDS
+        .into_iter()
+        .filter_map(|(kind, legacy)| {
+            let (prefix, rest) = after.split_at_checked(legacy.len())?;
+            ((rest.is_empty() || rest.starts_with(' ')) && canonical_kind(prefix) == Some(kind))
+                .then_some((kind, rest))
         })
-        .max_by_key(|k| k.len())?;
-    Some((kind, &after[kind.len()..]))
+        .min_by_key(|(_, rest)| rest.len())
 }
 
 fn split_tui_tokens(s: &str) -> Vec<String> {

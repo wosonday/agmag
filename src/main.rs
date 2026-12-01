@@ -119,11 +119,11 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Send a structured message: GIAO (assign), "BÁO CÁO" (report), LỖI (error), HỎI (ask), CHẶN (blocked), ĐẠT (pass), "CHƯA ĐẠT" (fail). English aliases ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL are also accepted. Use destination `user` for the inbox
+    /// Send a structured message: ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL (the Vietnamese codes of agm < 0.9 are still accepted). Use destination `user` for the inbox
     Send {
         /// Destination terminal or `user`
         to: String,
-        /// Message code or English alias (see command help)
+        /// Message kind (see command help)
         #[arg(long = "type")]
         kind: String,
         /// Task ID to attach to the message
@@ -144,7 +144,7 @@ enum Cmd {
         /// Inbox item ID(s) or selector(s): N, N-M, N,M-K
         #[arg(value_name = "IDS", num_args = 0..)]
         ids: Vec<String>,
-        /// Filter by message kind (Vietnamese code or English alias)
+        /// Filter by message kind (English or legacy code)
         #[arg(long)]
         kind: Option<String>,
         /// Filter by terminal address

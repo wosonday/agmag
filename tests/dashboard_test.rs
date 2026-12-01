@@ -410,16 +410,8 @@ fn send_accepts_english_and_legacy_vietnamese_types() {
     let send = |t: &str, k: &str, m: &str| -> Result<TuiCmd, String> {
         Ok(TuiCmd::Send(t.into(), k.into(), m.into()))
     };
-    for (en, vi) in [
-        ("ASSIGN", "GIAO"),
-        ("REPORT", "BÁO CÁO"),
-        ("ERROR", "LỖI"),
-        ("QUESTION", "HỎI"),
-        ("BLOCKED", "CHẶN"),
-        ("PASS", "ĐẠT"),
-        ("FAIL", "CHƯA ĐẠT"),
-    ] {
-        let expected = send("t5", vi, "Nội dung");
+    for (en, vi) in agmag::actions::LEGACY_KINDS {
+        let expected = send("t5", en, "Nội dung");
         assert_eq!(
             parse_command(&format!("send t5 {en} Nội dung")),
             expected,
@@ -437,13 +429,13 @@ fn send_accepts_english_and_legacy_vietnamese_types() {
     );
     assert_eq!(
         parse_command("s t5 report Đã chạy test"),
-        send("t5", "BÁO CÁO", "Đã chạy test")
+        send("t5", "REPORT", "Đã chạy test")
     );
-    assert_eq!(parse_command("send t5 Pass OK"), send("t5", "ĐẠT", "OK"));
+    assert_eq!(parse_command("send t5 Pass OK"), send("t5", "PASS", "OK"));
     // Message text keeps its case and Unicode; extra spaces between fields are ignored.
     assert_eq!(
         parse_command("send t5  REPORT  Đã XONG 界 👩‍💻"),
-        send("t5", "BÁO CÁO", "Đã XONG 界 👩‍💻")
+        send("t5", "REPORT", "Đã XONG 界 👩‍💻")
     );
 }
 

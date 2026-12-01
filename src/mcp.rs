@@ -57,10 +57,10 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "agm_send",
-            "Send a message to a terminal, or to the user's inbox with to=\"user\". The sender is this agent's terminal, never the user.",
+            "Send a message to a terminal, or to the user's inbox with to=\"user\". The sender is this agent's terminal, never the user. Kinds: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL (Vietnamese codes of agm < 0.9 are also accepted).",
             json!({
                 "to": {"type": "string"},
-                "kind": {"type": "string", "enum": ["ASSIGN", "REPORT", "ERROR", "QUESTION", "BLOCKED", "PASS", "FAIL"]},
+                "kind": {"type": "string", "enum": crate::actions::KINDS},
                 "task": {"type": "string"},
                 "text": {"type": "string"},
             }),
@@ -255,17 +255,10 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
             let kind = req_str(args, "kind")?;
             let task = opt_str(args, "task")?;
             let text = req_str(args, "text")?;
-            let stored = crate::actions::kind_from_english(kind)
-                .or_else(|| crate::actions::KINDS.iter().copied().find(|k| *k == kind))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "loại tin '{kind}' không hợp lệ; dùng một trong: ASSIGN, REPORT, ERROR, QUESTION, BLOCKED, PASS, FAIL"
-                    )
-                })?;
             // Người gửi luôn là terminal gọi hoặc "agent"; không bao giờ là "user".
             let from = mcp_actor(ctx);
             let now = (ctx.clock)();
-            let row = crate::actions::send(ctx.store, ctx.hc, from, to, stored, task, text, now)?;
+            let row = crate::actions::send(ctx.store, ctx.hc, from, to, kind, task, text, now)?;
             if row.status == "failed" {
                 // Giống CLI: gửi thất bại thì báo lỗi, không báo thành công.
                 return Err(anyhow::anyhow!(

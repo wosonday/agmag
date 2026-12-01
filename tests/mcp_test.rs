@@ -1092,7 +1092,7 @@ fn send_without_terminal_id_is_from_agent_never_user() {
         assert_eq!(r["result"]["isError"], false, "{r}");
         let sc = &r["result"]["structuredContent"];
         assert_eq!(sc["from"], "agent");
-        assert_eq!(sc["kind"], "BÁO CÁO");
+        assert_eq!(sc["kind"], "REPORT");
         let items = ctx.store.inbox(true).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].terminal.as_deref(), Some("agent"));
@@ -1108,7 +1108,7 @@ fn send_accepts_vietnamese_alias_and_rejects_unknown_kind() {
             json!({"to": "user", "kind": "HỎI", "text": "ok?"}),
         );
         assert_eq!(r["result"]["isError"], false, "{r}");
-        assert_eq!(r["result"]["structuredContent"]["kind"], "HỎI");
+        assert_eq!(r["result"]["structuredContent"]["kind"], "QUESTION");
         let r = call(
             ctx,
             "agm_send",

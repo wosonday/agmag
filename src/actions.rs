@@ -9,7 +9,9 @@ use crate::hc::{Hc, RunSpec, terminal_row_from};
 use crate::launch::LaunchSpec;
 use crate::store::{ApprovalGrant, MessageRow, Store, TerminalRow};
 
-pub const KINDS: [&str; 7] = ["GIAO", "BÁO CÁO", "LỖI", "HỎI", "CHẶN", "ĐẠT", "CHƯA ĐẠT"];
+pub const KINDS: [&str; 7] = [
+    "ASSIGN", "REPORT", "ERROR", "QUESTION", "BLOCKED", "PASS", "FAIL",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -220,9 +222,6 @@ pub const LEGACY_KINDS: [(&str, &str); 7] = [
     ("FAIL", "CHƯA ĐẠT"),
 ];
 
-/// English message types shown in `agm tui`, paired with the stored code (SQLite, forwarded text, `agm send --type`).
-pub const KINDS_EN: [(&str, &str); 7] = LEGACY_KINDS;
-
 /// Resolve an English or Vietnamese message kind to its canonical English name.
 pub fn canonical_kind(input: &str) -> Option<&'static str> {
     let input = input.trim();
@@ -245,13 +244,6 @@ pub fn kind_to_english(stored: &str) -> &str {
     canonical_kind(stored).unwrap_or(stored)
 }
 
-/// Stored code for an English type (any letter case). Whole word only: `REPORTING` is not `REPORT`.
-pub fn kind_from_english(word: &str) -> Option<&'static str> {
-    KINDS_EN
-        .iter()
-        .find(|(en, _)| en.eq_ignore_ascii_case(word))
-        .map(|(_, vi)| *vi)
-}
 const PROTECTED_APPS: [&str; 2] = ["codex", "claude-code"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,7 +428,7 @@ pub fn parse_done_selectors(args: &[String]) -> Result<DoneSelectorParse> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoneFilters {
-    /// Canonical stored kind code (e.g. "BÁO CÁO"), if specified.
+    /// Canonical message kind (e.g. "REPORT"), if specified.
     pub kind: Option<String>,
     pub terminal: Option<String>,
     /// One of "message", "context", "rotation", "blocked".
@@ -461,15 +453,9 @@ pub struct DoneReport {
     pub skipped: Vec<DoneSkip>,
 }
 
-/// Normalize a `--kind` filter value (English alias or Vietnamese code) to a stored code.
+/// Normalize a `--kind` filter value to the canonical English name.
 pub fn normalize_done_kind(input: &str) -> Option<String> {
-    if let Some(code) = kind_from_english(input) {
-        return Some(code.to_string());
-    }
-    KINDS
-        .iter()
-        .find(|k| k.eq_ignore_ascii_case(input) || **k == input)
-        .map(|k| (*k).to_string())
+    canonical_kind(input).map(String::from)
 }
 
 /// Validate and normalize a `--source` filter value.
@@ -637,12 +623,12 @@ pub fn send(
     text: &str,
     now: i64,
 ) -> Result<MessageRow> {
-    if !KINDS.contains(&kind) {
+    let Some(kind) = canonical_kind(kind) else {
         bail!(
             "loại tin '{kind}' không hợp lệ; dùng một trong: {}",
             KINDS.join(", ")
         );
-    }
+    };
     let to_user = to == "user";
     let body = format_message(from, kind, task, text, to_user);
     let mut m = MessageRow {

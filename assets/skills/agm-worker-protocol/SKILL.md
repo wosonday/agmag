@@ -27,7 +27,7 @@ Send the report from your own worker session: agm identifies the sender only by 
 in that session (from a plain shell without it the message is recorded as `user`):
 
 ```sh
-agm send <to> --type "BÁO CÁO" --task <ID> "<summary>"
+agm send <to> --type REPORT --task <ID> "<summary>"
 ```
 
 Over MCP use `agm_send` with kind `REPORT`, the same task ID, and the same text.
@@ -35,7 +35,7 @@ Over MCP use `agm_send` with kind `REPORT`, the same task ID, and the same text.
 ## Ask instead of guessing
 
 ```sh
-agm send <to> --type HỎI --task <ID> "<question>"
+agm send <to> --type QUESTION --task <ID> "<question>"
 ```
 
 Over MCP use kind `QUESTION`. The run pauses until a human answers.

@@ -316,7 +316,7 @@ fn send_to_user_goes_to_inbox() -> Result<()> {
             inbox[0].source.as_str(),
             inbox[0].text.as_str()
         ),
-        (Some("t5"), "message", "[HỎI] [ID a] đổi đặc tả?")
+        (Some("t5"), "message", "[QUESTION] [ID a] đổi đặc tả?")
     );
     Ok(())
 }
@@ -338,7 +338,7 @@ fn send_records_message_and_calls_hc_if_idle() -> Result<()> {
     assert_eq!(m.status, "sent");
     assert_eq!(
         hc.calls.borrow()[0],
-        "send w-a-1 if_idle=true force=false [GIAO] [ID a] từ codex-mgr: làm .agents/tasks/a.md"
+        "send w-a-1 if_idle=true force=false [ASSIGN] [ID a] từ codex-mgr: làm .agents/tasks/a.md"
     );
     let failing = FakeHc {
         fail_send: true,
@@ -348,6 +348,23 @@ fn send_records_message_and_calls_hc_if_idle() -> Result<()> {
     assert_eq!(m2.status, "failed");
     assert_eq!(store.messages(10)?.len(), 2);
     assert!(actions::send(&store, &hc, "a", "b", "BỪA", None, "x", 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn send_stores_canonical_kind() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    for kind in ["GIAO", "assign", "ASSIGN"] {
+        actions::send(&store, &hc, "manager", "worker", kind, None, kind, 1)?;
+        let messages = store.messages(10)?;
+        let stored = messages.iter().find(|row| row.text == kind).unwrap();
+        assert_eq!(stored.kind, "ASSIGN", "{kind}");
+        assert_eq!(
+            hc.calls.borrow().last().unwrap(),
+            &format!("send worker if_idle=true force=false [ASSIGN] từ manager: {kind}")
+        );
+    }
     Ok(())
 }
 

@@ -222,7 +222,7 @@ fn briefs_contain_contract() {
         "/repo.wt/abc",
         "feat/abc",
         "cargo test --offline",
-        "--type \"BÁO CÁO\" --task abc",
+        "--type REPORT --task abc",
         "eslint-disable",
     ] {
         assert!(brief.contains(token), "worker brief lacks {token}: {brief}");
@@ -233,8 +233,8 @@ fn briefs_contain_contract() {
     assert!(meta::worker_brief(&run, "user").contains("Previous attempt failed:\nretry this"));
 
     let review = meta::reviewer_brief(&run, "user");
-    assert!(review.contains("ĐẠT"), "{review}");
-    assert!(review.contains("\"CHƯA ĐẠT\""), "{review}");
+    assert!(review.contains("--type PASS"), "{review}");
+    assert!(review.contains("--type FAIL"), "{review}");
     assert!(review.contains("base123"), "{review}");
     assert!(review.contains("head456"), "{review}");
 
@@ -242,6 +242,35 @@ fn briefs_contain_contract() {
     assert!(docs.contains("abc"), "{docs}");
     let feedback = meta::gate_feedback(1, "fast", "cargo test", "boom");
     assert!(feedback.contains("boom"), "{feedback}");
+}
+
+#[test]
+fn briefs_use_english_kinds() {
+    let run = TaskRun {
+        task_id: "abc".into(),
+        ..Default::default()
+    };
+    for (brief, kinds) in [
+        (
+            meta::worker_brief(&run, "user"),
+            &["REPORT", "QUESTION"][..],
+        ),
+        (
+            meta::reviewer_brief(&run, "user"),
+            &["PASS", "FAIL", "QUESTION"][..],
+        ),
+        (meta::docs_brief(&run, "user"), &["REPORT", "QUESTION"][..]),
+    ] {
+        for kind in kinds {
+            assert!(
+                brief.contains(&format!("--type {kind} --task abc")),
+                "{brief}"
+            );
+        }
+        for (_, legacy) in agmag::actions::LEGACY_KINDS {
+            assert!(!brief.contains(legacy), "{brief}");
+        }
+    }
 }
 
 #[test]

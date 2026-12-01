@@ -574,6 +574,25 @@ fn builtins_parse_and_are_named_after_their_dir() {
 }
 
 #[test]
+fn builtin_skills_teach_english_kinds() {
+    for (name, kinds) in [
+        ("agm-worker-protocol", &["REPORT", "QUESTION"][..]),
+        ("agm-reviewer-protocol", &["PASS", "FAIL"][..]),
+    ] {
+        let (_, text) = skills::BUILTIN_SKILLS
+            .iter()
+            .find(|(skill, _)| *skill == name)
+            .unwrap();
+        for kind in kinds {
+            assert!(text.contains(&format!("--type {kind} --task")), "{name}");
+        }
+        for (_, legacy) in agmag::actions::LEGACY_KINDS {
+            assert!(!text.contains(legacy), "{name}: {legacy}");
+        }
+    }
+}
+
+#[test]
 fn catalog_merges_builtins() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("skills");

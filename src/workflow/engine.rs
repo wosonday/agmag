@@ -688,7 +688,7 @@ fn apply_gate_outcome(
     {
         publish_attention(store, hc, run, reason, now)?;
     } else if let Some(detail) = escalation {
-        notify_manager(store, hc, run, "LỖI", &detail, now)?;
+        notify_manager(store, hc, run, "ERROR", &detail, now)?;
     } else if let Some(feedback) = feedback {
         deliver_worker_feedback(store, hc, run, &feedback, now, false)?;
     } else if run.state == "spawning" {
@@ -731,7 +731,7 @@ fn publish_ready(
     if cfg.workflow.update_branches {
         branch_ready(store, git, run, head, now)?;
     }
-    notify_manager(store, hc, run, "ĐẠT", &text, now)
+    notify_manager(store, hc, run, "PASS", &text, now)
 }
 
 /// Derive the BRANCHES.md entry from the checkout directory and task ID.
@@ -887,7 +887,7 @@ fn deliver_worker_feedback(
         hc,
         WORKFLOW_ACTOR,
         address,
-        "CHƯA ĐẠT",
+        "FAIL",
         Some(&run.task_id),
         feedback,
         now,
@@ -1269,7 +1269,7 @@ fn publish_attention(
         true,
         now,
     )?;
-    notify_manager(store, hc, run, "LỖI", &text, now)
+    notify_manager(store, hc, run, "ERROR", &text, now)
 }
 
 fn notify_manager(

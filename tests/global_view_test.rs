@@ -9,14 +9,16 @@ use agmag::board::global_view::draw_global;
 use agmag::board::theme::{ThemeName, theme};
 use agmag::board::topbar::ViewTab;
 use agmag::config::Config;
-use agmag::dashboard::{Section, Snapshot, TermView, WorkflowView, snapshot};
+use agmag::dashboard::{MessagesWindow, Section, Snapshot, TermView, WorkflowView, snapshot};
 use agmag::report::QuotaRow;
 use agmag::store::{InboxRow, MessageRow, Store};
 use agmag::sysmon::{CpuStats, DiskStats, MemStats, SysStats};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 
@@ -501,6 +503,100 @@ fn messages_one_line_when_wide() {
             text(&buf)
         );
     }
+}
+
+fn message_window_data(rows: &[(i64, &str)]) -> GlobalData {
+    const HOUR_MS: i64 = 3_600_000;
+    let mut d = data(&[Section::Inbox]);
+    let snap = d.snap.as_mut().unwrap();
+    let cutoff_ms = NOW - 72 * HOUR_MS;
+    snap.messages = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(hours, message))| MessageRow {
+            id: (rows.len() - i) as i64,
+            ts_ms: NOW - hours * HOUR_MS,
+            from: "t1".into(),
+            to: "t2".into(),
+            kind: "REPORT".into(),
+            text: message.into(),
+            ..MessageRow::default()
+        })
+        .collect();
+    snap.messages_window = MessagesWindow {
+        max_age_h: 72,
+        cutoff_ms: Some(cutoff_ms),
+        older: snap.messages.iter().filter(|m| m.ts_ms < cutoff_ms).count() as u64,
+        newest_ms: snap.messages.iter().map(|m| m.ts_ms).max(),
+    };
+    d
+}
+
+#[test]
+fn messages_panel_shows_notice_when_all_old() {
+    let d = message_window_data(&[(120, "archived first"), (120, "archived second")]);
+    let mut state = GlobalState::new(ThemeName::CatppuccinMocha);
+    for tab in [ViewTab::Overview, ViewTab::Section(Section::Messages)] {
+        state.set_tab(tab, &d);
+        state.focus = Focus::Panel(Section::Messages);
+        let buf = render((110, 30), &state, &d, false);
+        let (_, top, _, _) = panel_rect(&buf, "Messages");
+        let notice = "no messages in 72h (last 5d ago) · 2 hidden · a: show all";
+        assert!(row_text(&buf, top + 1).contains(notice), "{}", text(&buf));
+        assert_eq!(fg_of(&buf, notice), theme(state.theme).muted);
+        assert!(!has(&buf, "archived first"));
+        assert!(!has(&buf, "archived second"));
+
+        let toggle = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        state.on_key(toggle, &d);
+        let buf = render((110, 30), &state, &d, false);
+        assert!(has(&buf, "Messages (all)"));
+        assert!(has(&buf, "archived first"));
+        assert!(has(&buf, "archived second"));
+        assert!(has(&buf, "showing all messages · a: last 72h only"));
+        state.on_key(toggle, &d);
+    }
+}
+
+#[test]
+fn messages_panel_notice_after_recent_rows() {
+    let fresh = format!("fresh update {}", "details ".repeat(60));
+    let d = message_window_data(&[(1, &fresh), (120, "old one"), (121, "old two")]);
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, true);
+    let (_, y) = find(&buf, "fresh update");
+    let notice = "2 older than 72h hidden - a: show all";
+    assert!(row_text(&buf, y + 1).contains(notice));
+    assert!(!has(&buf, "old one"));
+    assert!(!has(&buf, "old two"));
+
+    let buf = render((58, 10), &state, &d, true);
+    let (_, top, _, height) = panel_rect(&buf, "Messages");
+    assert!(row_text(&buf, top + height - 2).contains(notice));
+}
+
+#[test]
+fn messages_hit_rows_skip_the_notice() {
+    let d = message_window_data(&[(120, "old first"), (1, "fresh row"), (121, "old last")]);
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let buf = render((110, 30), &state, &d, false);
+    let map = state.hit_map();
+    let (x, y) = find(&buf, "fresh row");
+    assert_eq!(hit(&map, x, y), Some(Hit::Row(RowTarget::Message(1))));
+    let targets: Vec<_> = map
+        .rows
+        .iter()
+        .filter_map(|(_, target)| match target {
+            RowTarget::Message(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, [1]);
+    let (x, y) = find(&buf, "2 older than 72h hidden");
+    assert_eq!(
+        hit(&map, x, y),
+        Some(Hit::Panel(HitPanel::Section(Section::Messages)))
+    );
 }
 
 #[test]

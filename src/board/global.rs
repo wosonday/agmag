@@ -421,6 +421,7 @@ pub struct GlobalState {
     pub sel_terminal: Option<String>,
     /// Id of the selected inbox row.
     pub sel_inbox: Option<i64>,
+    pub show_old_messages: bool,
     pub scroll: HashMap<Section, u16>,
     pub output_scroll: u16,
     pub theme: ThemeName,
@@ -463,6 +464,7 @@ impl GlobalState {
             popup: None,
             sel_terminal: None,
             sel_inbox: None,
+            show_old_messages: false,
             scroll: HashMap::new(),
             output_scroll: 0,
             theme,
@@ -474,6 +476,13 @@ impl GlobalState {
             last_click: None,
             drag: None,
             hit_map: RefCell::new(HitMap::default()),
+        }
+    }
+
+    pub(crate) fn set_show_old_messages(&mut self, show_old: bool) {
+        if self.show_old_messages != show_old {
+            self.show_old_messages = show_old;
+            self.scroll.remove(&Section::Messages);
         }
     }
 
@@ -1165,6 +1174,15 @@ impl GlobalState {
                 .sel_inbox
                 .map(|id| GEffect::Run(format!("done {id}")))
                 .unwrap_or(GEffect::None),
+            KeyCode::Char('a')
+                if sec == Section::Messages
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.set_show_old_messages(!self.show_old_messages);
+                GEffect::None
+            }
             KeyCode::Char('s') if sec == Section::Terminals => {
                 if let Some(addr) = self.sel_terminal.clone() {
                     let name = data
@@ -1567,6 +1585,31 @@ mod tests {
             input: String::new(),
         });
         assert_eq!(st.on_key(ctrl('c'), &data), GEffect::Quit);
+    }
+
+    #[test]
+    fn a_toggles_old_messages_on_messages_panel() {
+        let mut st = GlobalState::new(ThemeName::CatppuccinMocha);
+        let data = GlobalData::default();
+        assert!(!st.show_old_messages);
+
+        st.focus = Focus::Panel(Section::Messages);
+        st.scroll.insert(Section::Messages, 10);
+        assert_eq!(st.on_key(char_key('a'), &data), GEffect::None);
+        assert!(st.show_old_messages);
+        assert_eq!(st.focus, Focus::Panel(Section::Messages));
+        assert_eq!(st.scroll.get(&Section::Messages).copied().unwrap_or(0), 0);
+        assert!(st.cmd.text.is_empty());
+        st.on_key(ctrl('a'), &data);
+        assert!(st.show_old_messages);
+        st.on_key(char_key('a'), &data);
+        assert!(!st.show_old_messages);
+
+        st.focus = Focus::Panel(Section::Terminals);
+        st.on_key(char_key('a'), &data);
+        assert!(!st.show_old_messages);
+        assert_eq!(st.focus, Focus::CmdLine);
+        assert_eq!(st.cmd.text, "a");
     }
 
     #[test]

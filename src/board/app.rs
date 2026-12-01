@@ -23,7 +23,7 @@ use super::mouse::{self, Reassert};
 use super::state::{Mode, Panel};
 use super::topbar::ViewTab;
 use super::{BoardKeyResult, BoardScreen, theme};
-use crate::config::Config;
+use crate::config::{Config, TuiCfg};
 use crate::dashboard::{self, Section};
 use crate::hc::Hc;
 use crate::project::{self, ProjectKey, RootCache};
@@ -104,6 +104,7 @@ drag a border to resize · double-click a border resets it · `layout reset` cle
 Shift+drag selects text · AGM_MOUSE=0 disables mouse capture
 mouse: `mouse` re-arms capture and shows its state · `mouse off` / `mouse on`
 tabs: click a tab · [ ] previous/next · 1-9 on a panel · `tab <name>` · esc back to Overview
+messages: a old msgs (Messages focused) · `msgs [all|recent]`
 tab panels · ↑↓ select · ⏎ open · r reply · d done · s send · t theme · ? help · q quit";
 
 /// Runs the app until the user quits. `dispatch` runs one command line (shared with `--plain`).
@@ -428,6 +429,28 @@ fn run_mouse_command(arg: MouseArg) -> (NoteKind, String) {
     }
 }
 
+fn run_msgs_command(
+    show_old: Option<bool>,
+    state: &mut GlobalState,
+    data: &mut GlobalData,
+) -> (NoteKind, String) {
+    let show_old = show_old.unwrap_or(!state.show_old_messages);
+    state.set_show_old_messages(show_old);
+    data.output = None;
+    state.output_scroll = 0;
+
+    let max_age_h = data.snap.as_ref().map_or_else(
+        || TuiCfg::default().messages_max_age_h,
+        |snap| snap.messages_window.max_age_h,
+    );
+    let note = if show_old || max_age_h == 0 {
+        "messages: all".into()
+    } else {
+        format!("messages: last {max_age_h}h")
+    };
+    (NoteKind::Ok, note)
+}
+
 fn tab_list_note(tab: ViewTab) -> (NoteKind, String) {
     let names = ViewTab::ALL.map(ViewTab::name).join(" ");
     (NoteKind::Ok, format!("tabs: {names} (now: {})", tab.name()))
@@ -480,6 +503,10 @@ fn handle_global_key(
                     } else {
                         Some(tab_list_note(state.tab))
                     };
+                    return AppAction::Stay;
+                }
+                Some(Ok(AppCmd::Msgs(show_old))) => {
+                    state.note = Some(run_msgs_command(show_old, state, data));
                     return AppAction::Stay;
                 }
                 Some(Err(text)) => {
@@ -761,6 +788,7 @@ fn run_board_dispatch(
                 return Next::Global(board.theme());
             }
             Ok(AppCmd::Tab(None)) => tab_list_note(state.tab),
+            Ok(AppCmd::Msgs(show_old)) => run_msgs_command(show_old, state, data),
             Err(text) => (NoteKind::Err, text),
         });
         return Next::Redraw;
@@ -1083,6 +1111,36 @@ mod tests {
             handle_global_key(key_ev(KeyCode::Char(c)), &store, state, data, dispatch);
         }
         handle_global_key(key_ev(KeyCode::Enter), &store, state, data, dispatch)
+    }
+
+    #[test]
+    fn msgs_command_updates_window_without_dispatch() {
+        let mut state = GlobalState::new(theme::ThemeName::CatppuccinMocha);
+        let mut data = GlobalData {
+            output: Some("previous output".into()),
+            ..GlobalData::default()
+        };
+        let mut dispatch = |line: &str| panic!("unexpected dispatch: {line}");
+        assert!(OVERVIEW_HELP.contains("a old msgs"));
+        for (line, show_all, note) in [
+            ("msgs all", true, "messages: all"),
+            ("msgs recent", false, "messages: last 72h"),
+            ("msgs", true, "messages: all"),
+        ] {
+            let action = enter_global_command(line, &mut state, &mut data, &mut dispatch);
+            assert!(matches!(action, AppAction::Stay));
+            assert_eq!(state.show_old_messages, show_all);
+            assert_eq!(state.note, Some((NoteKind::Ok, note.into())));
+            assert!(data.output.is_none());
+        }
+
+        data = overview_data();
+        data.snap.as_mut().unwrap().messages_window.max_age_h = 24;
+        enter_global_command("msgs recent", &mut state, &mut data, &mut dispatch);
+        assert_eq!(
+            state.note,
+            Some((NoteKind::Ok, "messages: last 24h".into()))
+        );
     }
 
     #[test]

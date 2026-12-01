@@ -13,6 +13,7 @@ pub enum MouseArg {
 pub enum AppCmd {
     Mouse(MouseArg),
     Tab(Option<ViewTab>),
+    Msgs(Option<bool>),
 }
 
 /// `None` means the line goes to the shared dispatcher.
@@ -31,6 +32,12 @@ pub fn parse_app_command(line: &str) -> Option<Result<AppCmd, String>> {
         }
         "tab" if args.is_empty() => Some(Ok(AppCmd::Tab(None))),
         "tab" => Some(ViewTab::parse(args).map(|tab| AppCmd::Tab(Some(tab)))),
+        "msgs" => Some(match args.trim() {
+            "" => Ok(AppCmd::Msgs(None)),
+            "all" => Ok(AppCmd::Msgs(Some(true))),
+            "recent" => Ok(AppCmd::Msgs(Some(false))),
+            _ => Err("usage: msgs [all|recent]".into()),
+        }),
         _ => None,
     }
 }
@@ -57,6 +64,25 @@ mod tests {
 
         let error = parse_app_command("tab nope").unwrap().unwrap_err();
         assert!(error.contains("unknown tab"), "{error}");
+    }
+
+    #[test]
+    fn parse_msgs_variants() {
+        use AppCmd::Msgs;
+
+        for (line, expected) in [
+            ("msgs", Some(Ok(Msgs(None)))),
+            ("msgs   all", Some(Ok(Msgs(Some(true))))),
+            ("msgs recent", Some(Ok(Msgs(Some(false))))),
+            ("msgs x", Some(Err("usage: msgs [all|recent]".into()))),
+            (
+                "msgs all recent",
+                Some(Err("usage: msgs [all|recent]".into())),
+            ),
+            ("msgsx", None),
+        ] {
+            assert_eq!(parse_app_command(line), expected, "{line:?}");
+        }
     }
 
     #[test]

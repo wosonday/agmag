@@ -73,6 +73,55 @@ pub fn print_json(v: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
+pub fn messages_prune(store: &Store, older_than: &str, dry_run: bool, now: i64) -> Result<()> {
+    if !dry_run {
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        actions::require_human(
+            store,
+            &HcCli::default(),
+            hc_terminal().as_deref(),
+            tty,
+            "messages prune: only the user at an interactive terminal may delete messages",
+        )?;
+    }
+    let cutoff = now.saturating_sub(agmag::history::parse_age(older_than)?);
+    let preview = store.prune(cutoff, true)?;
+    println!(
+        "Would prune {} messages, {} resolved inbox items, {} runs older than {older_than} \
+         (keeping {} messages of active runs/workflows; {} open inbox items untouched).",
+        preview.messages, preview.inbox, preview.runs, preview.kept_messages, preview.open_inbox,
+    );
+    if dry_run {
+        return Ok(());
+    }
+
+    std::io::stdout().flush()?;
+    eprint!("Delete these rows? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "yes") {
+        println!("Cancelled.");
+        return Ok(());
+    }
+
+    let report = store.prune(cutoff, false)?;
+    store.log_action(
+        "user",
+        "messages_prune",
+        "messages",
+        &serde_json::to_string(&report)?,
+        true,
+        now,
+    )?;
+    println!(
+        "Pruned {} messages, {} resolved inbox items, {} runs older than {older_than} \
+         (kept {} messages of active runs/workflows; {} open inbox items untouched).",
+        report.messages, report.inbox, report.runs, report.kept_messages, report.open_inbox,
+    );
+    Ok(())
+}
+
 // ---------- headless runs ----------
 
 pub fn run_start(

@@ -7,6 +7,27 @@ use crate::actions::{canonical_kind, kind_aliases};
 use crate::store::Store;
 use crate::workflow::WORKFLOW_ACTOR;
 
+/// Parse an age in whole days or hours, with a minimum of 24 hours.
+pub fn parse_age(s: &str) -> Result<i64> {
+    let (number, unit_ms) = if let Some(days) = s.strip_suffix('d') {
+        (days, 86_400_000)
+    } else if let Some(hours) = s.strip_suffix('h') {
+        (hours, 3_600_000)
+    } else {
+        anyhow::bail!("invalid age {s:?}: use <N>d or <N>h (minimum 24h)");
+    };
+    if number.bytes().all(|b| b.is_ascii_digit())
+        && let Some(ms) = number
+            .parse::<i64>()
+            .ok()
+            .and_then(|n| n.checked_mul(unit_ms))
+        && ms >= 86_400_000
+    {
+        return Ok(ms);
+    }
+    anyhow::bail!("invalid age {s:?}: use <N>d or <N>h (minimum 24h)");
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LogQuery {
     pub grep: Option<String>,

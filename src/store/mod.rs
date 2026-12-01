@@ -11,7 +11,7 @@ mod project;
 mod runs;
 mod v2;
 mod workflow;
-pub use runs::{HeadlessRun, NewRun, RunFilter, RunFinish};
+pub use runs::{HeadlessRun, NewRun, PruneReport, RunFilter, RunFinish};
 pub use v2::{ApprovalGrant, BudgetRow, InboxRow, MessageRow, TerminalRow};
 pub use workflow::TaskRun;
 

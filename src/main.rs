@@ -325,10 +325,28 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RunCmd,
     },
+    /// Manage stored message history
+    Messages {
+        #[command(subcommand)]
+        cmd: MessagesCmd,
+    },
     /// Manage deterministic workflow runs (submit, list, show, resume, cancel)
     Workflow {
         #[command(subcommand)]
         cmd: WorkflowCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MessagesCmd {
+    /// Delete old messages, resolved inbox items, and finished runs after confirmation
+    Prune {
+        /// Minimum age in whole days or hours (at least 24h)
+        #[arg(long)]
+        older_than: String,
+        /// Show the counts without deleting anything
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1421,6 +1439,13 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             RunCmd::Cancel { batch } => ops::run_cancel(&store, &batch, explicit_json, now),
             RunCmd::Check { batch } => ops::run_check(&store, &batch),
         },
+        Cmd::Messages {
+            cmd:
+                MessagesCmd::Prune {
+                    older_than,
+                    dry_run,
+                },
+        } => ops::messages_prune(&store, &older_than, dry_run, now),
         Cmd::Workflow { cmd } => match cmd {
             WorkflowCmd::Submit {
                 task_id,

@@ -1,11 +1,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
 
 use super::{MessageRow, Store};
 use crate::actions::LEGACY_KINDS;
+use crate::workflow::FINAL_STATES;
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -59,6 +62,15 @@ pub struct RunFinish {
     pub tests_before: Option<i64>,
     pub tests_after: Option<i64>,
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PruneReport {
+    pub messages: u64,
+    pub inbox: u64,
+    pub runs: u64,
+    pub kept_messages: u64,
+    pub open_inbox: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -132,12 +144,83 @@ pub(super) fn migrate_kinds_to_english(conn: &Connection) -> Result<()> {
 }
 
 impl Store {
+    /// Count or delete old activity while preserving rows needed by active runs and workflows.
+    pub fn prune(&self, cutoff_ms: i64, dry_run: bool) -> Result<PruneReport> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let prune_rows = |table: &str, filter: &str, args: &[&dyn ToSql]| -> Result<u64> {
+            if dry_run {
+                let sql = format!("SELECT COUNT(*) FROM {table} WHERE {filter}");
+                Ok(tx.query_row(&sql, args, |row| row.get::<_, i64>(0))? as u64)
+            } else {
+                let sql = format!("DELETE FROM {table} WHERE {filter}");
+                Ok(tx.execute(&sql, args)? as u64)
+            }
+        };
+        let old_messages = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE ts_ms < ?1",
+            [cutoff_ms],
+            |row| row.get::<_, i64>(0),
+        )? as u64;
+        let open_inbox = tx.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE resolved_ms IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64;
+        if !dry_run {
+            // Deleting the largest rowid would let SQLite reuse it. These IDs are
+            // also workflow watermarks and externally visible run/inbox handles.
+            for table in ["messages", "inbox", "headless_runs"] {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO settings (key, value)
+                         SELECT 'prune:{table}_id', COALESCE(MAX(id), 0) FROM {table} WHERE true
+                         ON CONFLICT(key) DO UPDATE
+                         SET value = excluded.value
+                         WHERE CAST(excluded.value AS INTEGER) > CAST(settings.value AS INTEGER)"
+                    ),
+                    [],
+                )?;
+            }
+        }
+        let messages = prune_rows(
+            "messages",
+            "ts_ms < ?1
+             AND NOT EXISTS (SELECT 1 FROM headless_runs WHERE id = messages.run_id AND status = 'running')
+             AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = messages.task AND state NOT IN (?2, ?3))",
+            params![cutoff_ms, FINAL_STATES[0], FINAL_STATES[1]],
+        )?;
+        let inbox = prune_rows("inbox", "resolved_ms < ?1", params![cutoff_ms])?;
+        let runs = prune_rows(
+            "headless_runs",
+            "finished_ms < ?1 AND status <> 'running'",
+            params![cutoff_ms],
+        )?;
+        tx.commit()?;
+        if !dry_run
+            && let Err(error) = self.conn.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES ('optimize')",
+                [],
+            )
+        {
+            eprintln!("agm: could not optimize the message search index after pruning: {error}");
+        }
+        Ok(PruneReport {
+            messages,
+            inbox,
+            runs,
+            kept_messages: old_messages - messages,
+            open_inbox,
+        })
+    }
+
     pub fn insert_run(&self, r: &NewRun, now: i64) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO headless_runs
-                (tool, model, worktree, plan, task, title, batch, parent, retake_of, prompt,
+                (id, tool, model, worktree, plan, task, title, batch, parent, retake_of, prompt,
                  log_path, status, started_ms, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?12)",
+             VALUES (MAX(COALESCE((SELECT MAX(id) FROM headless_runs), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'prune:headless_runs_id'), 0)) + 1,
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?12)",
             params![
                 r.tool,
                 r.model,
@@ -203,14 +286,7 @@ impl Store {
     }
 
     pub fn add_run_message(&self, m: &MessageRow, run_id: i64) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO messages (ts_ms, from_t, to_t, kind, task, text, status, detail, run_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                m.ts_ms, m.from, m.to, m.kind, m.task, m.text, m.status, m.detail, run_id,
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        self.insert_message(m, Some(run_id))
     }
 
     pub fn messages_for_run(&self, run_id: i64) -> Result<Vec<MessageRow>> {

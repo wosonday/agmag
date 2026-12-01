@@ -386,3 +386,49 @@ fn finished_run_cannot_send() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("run:1 is already done"), "{stderr}");
 }
+
+#[test]
+fn prune_requires_a_human() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path();
+    let store = agmag::store::Store::open(&path.join("home").join("agm.db"))?;
+    store.add_message(&agmag::store::MessageRow {
+        text: "old message".into(),
+        ..Default::default()
+    })?;
+    let prune = ["messages", "prune", "--older-than", "30d"];
+    let real = agm(path, &prune);
+    let stderr = String::from_utf8_lossy(&real.stderr);
+    assert!(!real.status.success());
+    assert!(stderr.contains("only the user"), "{stderr}");
+
+    let preview = ["messages", "prune", "--older-than", "30d", "--dry-run"];
+    for args in [prune.as_slice(), preview.as_slice()] {
+        let run = agm_env(path, args, &[("AGM_RUN_ID", "run:1")]);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success());
+        assert!(
+            stderr.contains("headless run run:1 may not use 'messages prune'"),
+            "{stderr}"
+        );
+    }
+
+    let counts = stdout(agm(path, &preview));
+    for expected in [
+        "1 messages",
+        "0 resolved inbox items",
+        "0 runs",
+        "0 open inbox items",
+    ] {
+        assert!(counts.contains(expected), "{counts}");
+    }
+    assert_eq!(store.messages(10)?.len(), 1);
+
+    let invalid = agm(
+        path,
+        &["messages", "prune", "--older-than", "1h", "--dry-run"],
+    );
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("24h"));
+    Ok(())
+}

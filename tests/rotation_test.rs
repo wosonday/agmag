@@ -1592,3 +1592,184 @@ fn rotation_waits_for_health_before_retiring_opencode_worker() -> Result<()> {
     assert_eq!(state(&store), "done");
     Ok(())
 }
+
+#[test]
+fn rotation_cex_concurrent_start_reproduces() -> Result<()> {
+    use std::ffi::{c_int, c_void};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    type Schedule = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    const WAIT: Duration = Duration::from_secs(5);
+
+    unsafe extern "C" fn on_busy(context: *mut c_void, attempts: c_int) -> c_int {
+        // SAFETY: the worker keeps Schedule alive until its connection is dropped.
+        let (waiting, resume) = unsafe { &*context.cast::<Schedule>() };
+        c_int::from(attempts == 0 && waiting.send(()).is_ok() && resume.recv_timeout(WAIT).is_ok())
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("rotations.db");
+    let store = Store::open(&db)?;
+    store.upsert_terminal(&TerminalRow {
+        address: "t1".into(),
+        app: Some("codex".into()),
+        state: "live".into(),
+        managed: true,
+        ..Default::default()
+    })?;
+    let (ready, worker_ready) = mpsc::channel();
+    let (start, worker_start) = mpsc::channel();
+    let (waiting, worker_waiting) = mpsc::channel();
+    let (resume, worker_resume) = mpsc::channel();
+    let worker = std::thread::spawn(move || -> Result<bool> {
+        let mut schedule: Schedule = (waiting, worker_resume);
+        let other = Store::open(&db)?;
+        // SAFETY: the handler runs synchronously on this connection, with a live Schedule.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_busy_handler(
+                other.conn().handle(),
+                Some(on_busy),
+                std::ptr::from_mut(&mut schedule).cast(),
+            )
+        };
+        assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+        ready.send(())?;
+        worker_start.recv_timeout(WAIT)?;
+        rotation::start(&other, "t1", None, true, 1)
+    });
+    worker_ready.recv_timeout(WAIT)?;
+    let writer = store.conn().unchecked_transaction()?;
+    writer.execute(
+        "UPDATE terminals SET state = 'live' WHERE address = 't1'",
+        [],
+    )?;
+    start.send(())?;
+    worker_waiting.recv_timeout(WAIT)?;
+
+    // The competing call has checked for an active row and is blocked at its write.
+    assert!(rotation::start(&store, "t1", Some(80.0), false, 2)?);
+    writer.commit()?;
+    resume.send(())?;
+    let second = worker.join().expect("manual start worker")?;
+    // R1: SELECT and INSERT are not atomic across the two connections.
+    assert!(second);
+    assert_eq!(rotation_count(&store)?, 2);
+    Ok(())
+}
+
+#[test]
+fn rotation_cex_cancelled_outcome_reproduces() -> Result<()> {
+    let (store, sid, _tmp) = managed_at("codex", Source::Codex, 55)?;
+    let cfg = Config::builtin();
+    let hc = FakeHc::default();
+    let git = FakeGit::default();
+    rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
+    assert_eq!(state(&store), "pending");
+
+    store.set_context(
+        sid,
+        &ContextSnapshot {
+            ts_ms: 2,
+            used_tokens: 30_000,
+            window_tokens: Some(100_000),
+        },
+    )?;
+    for now in [2_000, 3_000] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+    }
+    // R2: cancellation is terminal, but outside the plan's three outcomes.
+    assert_eq!(state(&store), "cancelled");
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn rotation_cex_busy_pending_reproduces() -> Result<()> {
+    let (store, _, _tmp) = managed_at("codex", Source::Codex, 55)?;
+    let cfg = Config::builtin();
+    let hc = interactive_hc("codex", "working");
+    let git = FakeGit::default();
+    rotation::tick(&store, &cfg, &hc, &git, 0)?;
+    assert_eq!(state(&store), "pending");
+
+    let expired = (i64::try_from(cfg.policy.handoff_timeout_min)? + 1) * MIN;
+    for now in [expired, 2 * expired] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+    }
+    // R3: pending has no timeout while the source remains busy.
+    assert_eq!(state(&store), "pending");
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn rotation_cex_interactive_spawn_block_reproduces() -> Result<()> {
+    let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    let cfg = Config::builtin();
+    let hc = interactive_hc("claude-code", "idle");
+    let git = FakeGit::default();
+    go_idle(&store, 5);
+    rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
+    assert_eq!(state(&store), "requested");
+    let rel: String = store
+        .conn()
+        .query_row("SELECT handoff_path FROM rotations", [], |row| row.get(0))?;
+    std::fs::write(
+        tmp.path().join(rel),
+        "rotation_id: 1\nCompleted work and next steps.\n<!-- agm:handoff-done -->\n",
+    )?;
+    go_idle(&store, 6);
+    hc.health
+        .borrow_mut()
+        .busy
+        .push("RAM above the limit".into());
+    rotation::tick(&store, &cfg, &hc, &git, 2_000)?;
+    assert_eq!(state(&store), "handoff_ready");
+
+    let timeout = cfg
+        .policy
+        .handoff_timeout_min
+        .max(cfg.policy.link_timeout_min);
+    let expired = (i64::try_from(timeout)? + 1) * MIN;
+    for now in [expired, 2 * expired] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+    }
+    // R4: spawn health blocking has no timeout in handoff_ready.
+    assert_eq!(state(&store), "handoff_ready");
+    assert!(!hc.calls.borrow().iter().any(|c| c.starts_with("run ")));
+    Ok(())
+}
+
+#[test]
+fn rotation_cex_opencode_spawn_block_reproduces() -> Result<()> {
+    let store = setup("opencode", "idle")?;
+    store
+        .conn()
+        .execute("UPDATE terminals SET template='opencode'", [])?;
+    let cfg = Config::builtin();
+    let hc = opencode_hc();
+    let git = FakeGit {
+        touched: Some("abc".into()),
+        clean: true,
+        ..Default::default()
+    };
+    rotation::tick(&store, &cfg, &hc, &git, 0)?;
+    assert_eq!(state(&store), "requested");
+    go_idle(&store, 6);
+    hc.calls.borrow_mut().clear();
+    hc.health
+        .borrow_mut()
+        .busy
+        .push("RAM above the limit".into());
+
+    let expired = (i64::try_from(cfg.policy.handoff_timeout_min)? + 1) * MIN;
+    for now in [expired, 2 * expired] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+    }
+    // R5: a valid handoff takes the health-blocked branch even after timeout.
+    assert_eq!(state(&store), "requested");
+    assert!(hc.calls.borrow().is_empty());
+    assert_eq!(store.terminal("t1")?.unwrap().state, "live");
+    Ok(())
+}

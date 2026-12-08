@@ -138,7 +138,7 @@ cargo test --offline --test branches_test lock_cex_
 ```
 
 The tests use real temporary directories and the existing create/rename hooks.
-The F1/F2 tests first failed assertions of the desired safety properties, then were
+The F1/F2/F3 tests first failed assertions of the desired safety properties, then were
 flipped to preserve today's faulty behavior, as Task 5 requires. Change those
 assertions when a separately approved lock fix lands. No production lock code
 is changed here.

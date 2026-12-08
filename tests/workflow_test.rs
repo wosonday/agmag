@@ -1540,7 +1540,11 @@ fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
     assert_eq!(receipt.gate_exit, 0);
     assert_eq!(receipt.finished_ms, f.now);
     let export = Path::new(&row.repo_cwd).join(".agents/.runtime/audit/abc.json");
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    let mut json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    assert_eq!(
+        json.as_object_mut().unwrap().remove("gate_sha"),
+        Some(json!(receipt.head_sha))
+    );
     assert_eq!(json, serde_json::to_value(receipt)?);
     assert!(
         !Path::new(&row.worktree_path)
@@ -2459,6 +2463,7 @@ fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
     f.git
         .head
         .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
     report(&f.store, "t3", "BÁO CÁO")?;
     f.tick()?;
     assert_eq!(f.row()?.state, "ready");
@@ -2489,6 +2494,7 @@ fn docs_commit_regates_then_ready() -> Result<()> {
     let row = f.row()?;
     assert_eq!(row.state, "ready");
     assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(row.gate_sha.as_deref(), Some(docs_head));
     assert_eq!(row.attempt, 2);
     assert_eq!(f.hc.runs.borrow().len(), spawns);
     assert_eq!(f.gate.starts(), 2);
@@ -2559,19 +2565,69 @@ fn docs_without_code_change_goes_ready() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_agents_only_docs_skip_regate_reproduces() -> Result<()> {
+fn agents_only_docs_commit_keeps_gate_sha() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_docs()?;
-    let gated = f.row()?.head_sha;
-    f.git
-        .head
-        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    let gated = f.git.head.borrow().clone();
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
     *f.git.outside.borrow_mut() = Ok(vec![]);
     report(&f.store, "t3", "REPORT")?;
     f.tick()?;
-    // L1: characterize the .agents-only exemption, not the requested strict regate.
-    assert_eq!(f.row()?.state, "ready");
-    assert_ne!(f.row()?.head_sha, gated);
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.gate_sha.as_deref(), Some(gated.as_str()));
+    assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(f.gate.starts(), 1);
+    let receipt = f.store.audit_receipt("abc")?.expect("passing gate receipt");
+    assert_eq!(receipt.head_sha, gated);
+    let export = Path::new(&row.repo_cwd).join(".agents/.runtime/audit/abc.json");
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    assert_eq!(json["head_sha"], docs_head);
+    assert_eq!(json["gate_sha"], gated);
+    assert_eq!(json["gate_scope"], ".agents/-only diff");
+    Ok(())
+}
+
+#[test]
+fn pre_v12_run_with_moved_head_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let mut row = f.row()?;
+    row.gate_sha = None;
+    assert!(f.store.cas_task_run(&row, "docs_updating")?);
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    report(&f.store, "t3", "REPORT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    assert!(f.row()?.docs_done);
+
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.gate_sha.as_deref(), Some(docs_head));
+    assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn gate_sha_check_error_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.regate_after_docs = false;
+    f.enter_docs()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Err("boom".into());
+    report(&f.store, "t3", "REPORT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert!(row.docs_done);
     assert_eq!(f.gate.starts(), 1);
     Ok(())
 }

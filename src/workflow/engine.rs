@@ -19,6 +19,7 @@ use super::gate::{
     lint_bypass_violations_with_files, out_of_scope_paths,
 };
 use super::gate_feedback;
+use super::receipt::AuditReceipt;
 use super::{
     FINAL_STATES, GateShell, TaskMeta, Tier, gate_preflight_for, parse_task_file,
     resolve_shell_program, split_gate, valid_task_id,
@@ -207,6 +208,7 @@ fn checked_gate_outcome(
         });
     }
     if outcome.ok {
+        run.gate_sha = Some(head.into());
         run.head_sha = Some(head.into());
     }
     Ok(outcome)
@@ -428,7 +430,7 @@ fn advance_stage(
                 return review_fail(store, cfg, hc, run, &message.text, now);
             }
             ("docs_updating", "REPORT" | "PASS") => {
-                return finish_docs(store, cfg, hc, git, run, now);
+                return finalize_ready(store, cfg, hc, git, run, now);
             }
             _ => {}
         }
@@ -450,7 +452,7 @@ fn advance_stage(
                     now,
                 )
             }
-            _ => finish_docs(store, cfg, hc, git, run, now),
+            _ => finalize_ready(store, cfg, hc, git, run, now),
         };
     }
     if terminal.as_ref().and_then(|t| t.status.as_deref()) == Some("blocked") {
@@ -505,17 +507,22 @@ fn save_stage(store: &Store, run: &mut TaskRun, expected: &str, now: i64) -> Res
 }
 
 /// Changes outside `.agents/` or an unverifiable HEAD require a fresh gate run.
-fn head_moved(git: &dyn Git, run: &TaskRun) -> Result<bool> {
-    let Some(gated) = run.head_sha.as_deref() else {
-        return Ok(true);
+fn head_moved(git: &dyn Git, run: &TaskRun) -> bool {
+    let Some(gated) = run.gate_sha.as_deref().or(run.head_sha.as_deref()) else {
+        return true;
     };
     let Ok(head) = git.head(&run.worktree_path) else {
-        return Ok(true);
+        return true;
     };
-    Ok(head != gated
-        && !git
-            .changed_outside_agents(&run.worktree_path, gated)
-            .is_ok_and(|files| files.is_empty()))
+    !gate_covers_head(git, &run.worktree_path, gated, &head)
+}
+
+fn gate_covers_head(git: &dyn Git, cwd: &str, gated: &str, head: &str) -> bool {
+    head == gated
+        || (git
+            .changed_outside_agents(cwd, gated)
+            .is_ok_and(|files| files.is_empty())
+            && git.head(cwd).is_ok_and(|current| current == head))
 }
 
 fn review_pass(
@@ -534,7 +541,7 @@ fn review_pass(
     if run.docs_tpl.is_none() {
         return finalize_ready(store, cfg, hc, git, run, now);
     }
-    if head_moved(git, run)? {
+    if head_moved(git, run) {
         return regate_review(store, cfg, hc, run, now);
     }
     if run.spawn_seq >= 99 {
@@ -607,17 +614,13 @@ fn review_fail(
     Ok(())
 }
 
-fn finish_docs(
+fn regate_docs(
     store: &Store,
     cfg: &Config,
     hc: &dyn Hc,
-    git: &dyn Git,
     run: &mut TaskRun,
     now: i64,
 ) -> Result<()> {
-    if !cfg.workflow.regate_after_docs || !head_moved(git, run)? {
-        return finalize_ready(store, cfg, hc, git, run, now);
-    }
     run.docs_done = true;
     run.state = "gate_checking".into();
     run.retire_pending = run.stage_terminal.clone();
@@ -645,17 +648,23 @@ fn finalize_ready(
 ) -> Result<()> {
     let stage = run.state.clone();
     let dirty = !git.is_clean(&run.worktree_path)?;
-    if stage == "reviewing" && head_moved(git, run)? {
-        return regate_review(store, cfg, hc, run, now);
-    }
+    let head = git.head(&run.worktree_path).ok().filter(|head| {
+        run.gate_sha
+            .as_deref()
+            .is_some_and(|gated| gate_covers_head(git, &run.worktree_path, gated, head))
+    });
+    let Some(head) = head else {
+        return if stage == "reviewing" {
+            regate_review(store, cfg, hc, run, now)
+        } else {
+            regate_docs(store, cfg, hc, run, now)
+        };
+    };
     let reason = format!("uncommitted changes after {stage}");
     if dirty {
         mark_attention(run, "gate_checking", &reason);
     } else {
-        run.head_sha = Some(match git.head(&run.worktree_path) {
-            Err(_) if stage == "reviewing" => return regate_review(store, cfg, hc, run, now),
-            head => head?,
-        });
+        run.head_sha = Some(head);
         run.state = "ready".into();
     }
     run.retire_pending = run.stage_terminal.clone();
@@ -773,7 +782,7 @@ fn apply_gate_outcome(
             .head_sha
             .as_deref()
             .context("passing gate has no head")?;
-        Some(super::receipt::AuditReceipt {
+        Some(AuditReceipt {
             task_id: run.task_id.clone(),
             head_sha: head.into(),
             base_sha: run.base_sha.clone(),
@@ -814,12 +823,10 @@ fn apply_gate_outcome(
         )?;
     }
     tx.commit()?;
-    if let Some(receipt) = receipt
-        && let Err(err) = receipt.export(Path::new(&run.repo_cwd))
-    {
-        eprintln!(
-            "workflow {}: warning: audit receipt export failed: {err:#}",
-            run.task_id
+    if let Some(receipt) = receipt {
+        report_receipt_export(
+            run,
+            receipt.export(Path::new(&run.repo_cwd), &receipt.head_sha),
         );
     }
     if let Some(reason) = attention
@@ -854,6 +861,16 @@ fn publish_ready(
         .head_sha
         .as_deref()
         .context("ready workflow has no head")?;
+    if let Some(gated) = run.gate_sha.as_deref()
+        && gated != head
+    {
+        let export = store.audit_receipt(&run.task_id).and_then(|receipt| {
+            let receipt = receipt.context("missing gate receipt")?;
+            ensure!(receipt.head_sha == gated, "gate receipt SHA changed");
+            receipt.export(Path::new(&run.repo_cwd), head)
+        });
+        report_receipt_export(run, export);
+    }
     let short_head: String = head.chars().take(12).collect();
     let text = format!(
         "workflow {} ready: branch {} head {short_head} worktree {}",
@@ -872,6 +889,15 @@ fn publish_ready(
         branch_ready(store, cfg, git, run, head, now)?;
     }
     notify_manager(store, hc, run, "PASS", &text, now)
+}
+
+fn report_receipt_export(run: &TaskRun, export: Result<()>) {
+    if let Err(err) = export {
+        eprintln!(
+            "workflow {}: warning: audit receipt export failed: {err:#}",
+            run.task_id
+        );
+    }
 }
 
 /// Derive the BRANCHES.md entry from the checkout directory and task ID.

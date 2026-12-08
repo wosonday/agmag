@@ -276,7 +276,7 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 
 ### BRANCHES.md
 
-`agm branch get <ENTRY> [--file PATH]` prints one entry; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` updates it. `--file` defaults to `BRANCHES.md`, which must already exist (agm never creates it; create it with a title line first); the MCP tools need an absolute path. Entries are `### <lane>/<slug>` blocks of `- key: value` lines. Writes take the lock directory `<dir of BRANCHES.md>/.agents/.runtime/locks/branches` (agm holds it for milliseconds, waits up to 30 s and reclaims a lock older than 60 s, so do not take it by hand with `mkdir`: a manual hold over 60 s can be reclaimed and lose an update) and write via temp file + rename. Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The guard does not read the verdict. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
+`agm branch get <ENTRY> [--file PATH]` prints one entry; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` updates it. `--file` defaults to `BRANCHES.md`, which must already exist (agm never creates it; create it with a title line first); the MCP tools need an absolute path. Entries are `### <lane>/<slug>` blocks of `- key: value` lines. Writes take the lock directory `<dir of BRANCHES.md>/.agents/.runtime/locks/branches` (agm holds it for milliseconds, waits up to 30 s and reclaims a lock older than 60 s, so do not take it by hand with `mkdir`: a manual hold over 60 s can be reclaimed and lose an update) and write via temp file + rename. Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` keeps the old git-only checks. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
 
 ## 7. All commands
 
@@ -413,6 +413,9 @@ spawn_cpu_samples = 5           # CPU samples averaged for the warning (1..=30)
 spawn_cpu_interval_ms = 1000    # ms between CPU samples (clamped to sysinfo's minimum update interval)
 # spawn_min_free_disk_gb = 5    # min free GB on every disk that blocks spawn; absent (None) = off
 
+[branches]
+require_verdict = true            # false = legacy git-only review checks
+
 [workflow]
 fast_template = "worker-fast"      # tier → hc template
 mid_template = "worker-mid"
@@ -423,7 +426,7 @@ default_gate = ""                  # "" = none; fallback when no gate is supplie
 gate_allow = []                    # additional full gate commands agents may submit
 block_lint_bypass = true
 retire_workers = true
-max_review_rounds = 3              # CHƯA ĐẠT verdicts before needs_attention (>= 1)
+max_review_rounds = 2              # CHƯA ĐẠT verdicts before needs_attention (>= 1)
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # one gate run (>= 1)
 worktree_root = ""                 # "" = <parent of repo>/<repo dir name>.wt

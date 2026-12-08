@@ -199,7 +199,7 @@ fn fake(clean: bool) -> FakeGit {
     FakeGit {
         head: "deadbeef0000ffff".into(),
         clean,
-        review_text: Some("- Đối tượng: HEAD `aaaa11112222`\n## KẾT LUẬN: ĐẠT\n".into()),
+        review_text: Some("verdict: PASS\n- Đối tượng: HEAD `aaaa11112222`\n".into()),
         changed: vec![],
     }
 }
@@ -214,6 +214,75 @@ fn req(file: &Path, entry: &str, fields: &[(&str, &str)], wt: Option<&str>) -> B
 }
 
 const T: Duration = Duration::from_secs(5);
+
+fn update(
+    store: &Store,
+    git: &dyn Git,
+    caller_terminal: Option<&str>,
+    req: &BranchUpdate,
+    timeout: Duration,
+    now_ms: i64,
+) -> anyhow::Result<UpdateOutcome> {
+    agmag::branches::update(
+        &Default::default(),
+        store,
+        git,
+        caller_terminal,
+        req,
+        timeout,
+        now_ms,
+    )
+}
+
+#[test]
+fn disabling_verdict_keeps_old_review_checks_but_skips_new_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x".into(),
+            branch_entry: Some("a/x".into()),
+            review_ref: Some(".agents/reviews/other-1.md@aaaa11112222".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let cfg = agmag::config::BranchesCfg {
+        require_verdict: false,
+    };
+    for (text, changed, accepted) in [
+        ("sha: aaaa11112222", vec![], true),
+        ("verdict: FAIL\nsha: aaaa11112222", vec![], true),
+        (
+            "verdict: PASS\nsha: aaaa11112222\n- Blocker\nclass: unknown",
+            vec![],
+            true,
+        ),
+        ("verdict: PASS\nsha: bbbb11112222", vec![], false),
+        (
+            "verdict: PASS\nsha: aaaa11112222",
+            vec!["src/lib.rs".into()],
+            false,
+        ),
+    ] {
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let g = FakeGit {
+            review_text: Some(text.into()),
+            changed,
+            ..fake(true)
+        };
+        let result = agmag::branches::update(
+            &cfg,
+            &store,
+            &g,
+            None,
+            &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+            T,
+            1,
+        );
+        assert_eq!(result.is_ok(), accepted, "{text}: {result:?}");
+    }
+}
 
 #[test]
 fn update_writes_entry_and_logs_action() {
@@ -505,7 +574,7 @@ impl Git for LockSpyGit {
             !lock_dir(&self.file).exists(),
             "git file_at_head chạy khi đang giữ khóa"
         );
-        Ok((path == REVIEW_PATH).then(|| "HEAD aaaa11112222 ĐẠT".to_string()))
+        Ok((path == REVIEW_PATH).then(|| "verdict: PASS\nHEAD aaaa11112222".to_string()))
     }
     fn changed_outside_agents(&self, _: &str, _: &str) -> anyhow::Result<Vec<String>> {
         assert!(
@@ -845,6 +914,164 @@ fn ready_with(review: Option<&str>) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn ready_rejects_non_pass_or_missing_verdict_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    for verdict in [
+        "verdict: FAIL",
+        "**Verdict:** **FAIL**",
+        "verdict: CHƯA ĐẠT",
+        "verdict: CONFLICT",
+        "no verdict",
+        "verdict: PASSING",
+        "verdict: FAIL\nverdict: PASS",
+    ] {
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let g = FakeGit {
+            review_text: Some(format!("{verdict}\nsha: aaaa11112222\n")),
+            ..fake(true)
+        };
+        let error = update(
+            &store,
+            &g,
+            None,
+            &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+            T,
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(REVIEW_PATH),
+            "{verdict}: {error}"
+        );
+        assert!(error.to_string().contains("verdict: PASS"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Branches\n");
+    }
+}
+
+#[test]
+fn ready_accepts_pass_verdict_grammar_and_non_blocker_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    for verdict in [
+        "verdict: PASS",
+        "verdict: ĐẠT",
+        "**Verdict:** PASS",
+        "**Verdict:** **PASS**",
+        "kết luận: ĐẠT",
+        "  - **VeRdIcT**: **pAsS**",
+        "* verdict: đạt",
+        "verdict: PASS\nverdict: FAIL",
+    ] {
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let g = FakeGit {
+            review_text: Some(format!(
+                "{verdict}\nsha: aaaa11112222\n## Blockers: none\n- Blockerless\nclass: `security`\n"
+            )),
+            ..fake(true)
+        };
+        update(
+            &store,
+            &g,
+            None,
+            &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+            T,
+            1,
+        )
+        .unwrap_or_else(|error| panic!("{verdict}: {error}"));
+    }
+}
+
+#[test]
+fn ready_rejects_pass_with_blocker_or_unknown_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    for finding in [
+        "- Blocker: data loss\nclass: security",
+        "* **Blocker**: data loss",
+        "1. [Blocker] data loss",
+        "2. Blocker: data loss",
+        "## Blocker: data loss",
+        "###### BLOCKER",
+        "class: unknown",
+        "- **Class:** `unknown`",
+        "class: spec_extra",
+        "class: spec/foo",
+    ] {
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let g = FakeGit {
+            review_text: Some(format!("verdict: PASS\nsha: aaaa11112222\n{finding}\n")),
+            ..fake(true)
+        };
+        let error = update(
+            &store,
+            &g,
+            None,
+            &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+            T,
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(REVIEW_PATH),
+            "{finding}: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Branches\n");
+    }
+}
+
+#[test]
+fn ready_requires_workflow_pass_review_reference_to_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    let mut run = agmag::store::TaskRun {
+        task_id: "x".into(),
+        branch_entry: Some("a/x".into()),
+        review_ref: Some(".agents/reviews/other-1.md@aaaa11112222".into()),
+        ..Default::default()
+    };
+    store.insert_task_run(&run).unwrap();
+    for reference in [
+        ".agents/reviews/other-1.md@aaaa11112222",
+        ".agents/reviews/x-1.md@bbbb11112222",
+        REVIEW,
+    ] {
+        run.review_ref = Some(reference.into());
+        assert!(store.cas_task_run(&run, &run.state).unwrap());
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let result = update(
+            &store,
+            &fake(true),
+            None,
+            &req(
+                &file,
+                "a/x",
+                &ready_with(Some(&format!("{REVIEW} reviewer note"))),
+                Some("/wt"),
+            ),
+            T,
+            1,
+        );
+        if reference == REVIEW {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("review khác bản ghi PASS của workflow"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Branches\n");
+        }
+    }
+}
+
+#[test]
 fn ready_requires_committed_review_of_the_same_code() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("BRANCHES.md");
@@ -970,4 +1197,102 @@ fn review_on_non_ready_entry_is_free_text() {
         1,
     )
     .unwrap();
+}
+
+// ---- Guard ready: cross-check workflow-run PASS
+
+#[test]
+fn ready_ignores_cancelled_workflow_run_for_review_cross_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x".into(),
+            branch_entry: Some("a/x".into()),
+            review_ref: Some(".agents/reviews/other-1.md@aaaa11112222".into()),
+            state: "cancelled".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    std::fs::write(&file, "# Branches\n").unwrap();
+    let result = update(
+        &store,
+        &fake(true),
+        None,
+        &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+        T,
+        1,
+    );
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn ready_uses_latest_workflow_run_for_review_cross_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x-old".into(),
+            branch_entry: Some("a/x".into()),
+            review_ref: Some(".agents/reviews/old-1.md@aaaa11112222".into()),
+            state: "reviewing".into(),
+            created_ms: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x-new".into(),
+            branch_entry: Some("a/x".into()),
+            review_ref: Some(REVIEW.into()),
+            state: "reviewing".into(),
+            created_ms: 200,
+            ..Default::default()
+        })
+        .unwrap();
+    std::fs::write(&file, "# Branches\n").unwrap();
+    let result = update(
+        &store,
+        &fake(true),
+        None,
+        &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+        T,
+        1,
+    );
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn ready_rejects_when_latest_workflow_run_mismatches_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let store = Store::open_in_memory().unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x".into(),
+            branch_entry: Some("a/x".into()),
+            review_ref: Some(".agents/reviews/other-1.md@aaaa11112222".into()),
+            state: "reviewing".into(),
+            created_ms: 200,
+            ..Default::default()
+        })
+        .unwrap();
+    std::fs::write(&file, "# Branches\n").unwrap();
+    let error = update(
+        &store,
+        &fake(true),
+        None,
+        &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+        T,
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("review khác bản ghi PASS của workflow"),
+        "{error}"
+    );
 }

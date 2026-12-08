@@ -168,6 +168,8 @@ pub struct Config {
     #[serde(default)]
     pub workflow: WorkflowCfg,
     #[serde(default)]
+    pub branches: BranchesCfg,
+    #[serde(default)]
     pub tui: TuiCfg,
     #[serde(default)]
     pub skills: SkillsCfg,
@@ -329,6 +331,20 @@ impl Policy {
     }
 }
 
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BranchesCfg {
+    pub require_verdict: bool,
+}
+
+impl Default for BranchesCfg {
+    fn default() -> Self {
+        Self {
+            require_verdict: true,
+        }
+    }
+}
+
 /// Cấu hình engine workflow (`[workflow]`); mặc định giữ nguyên các giá trị trong design.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -367,7 +383,7 @@ impl Default for WorkflowCfg {
             block_lint_bypass: true,
             require_commit_prefix: false,
             retire_workers: true,
-            max_review_rounds: 3,
+            max_review_rounds: 2,
             stage_timeout_min: 120,
             gate_timeout_min: 30,
             worktree_root: String::new(),

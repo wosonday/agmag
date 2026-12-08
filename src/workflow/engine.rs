@@ -755,7 +755,7 @@ fn publish_ready(
         now,
     )?;
     if cfg.workflow.update_branches {
-        branch_ready(store, git, run, head, now)?;
+        branch_ready(store, cfg, git, run, head, now)?;
     }
     notify_manager(store, hc, run, "PASS", &text, now)
 }
@@ -776,7 +776,14 @@ pub fn default_branch_entry(repo_cwd: &str, task_id: &str) -> String {
     format!("{slug}/{task_id}")
 }
 
-fn branch_ready(store: &Store, git: &dyn Git, run: &TaskRun, head: &str, now: i64) -> Result<()> {
+fn branch_ready(
+    store: &Store,
+    cfg: &Config,
+    git: &dyn Git,
+    run: &TaskRun,
+    head: &str,
+    now: i64,
+) -> Result<()> {
     let file = Path::new(&run.repo_cwd).join("BRANCHES.md");
     let entry = run
         .branch_entry
@@ -793,6 +800,7 @@ fn branch_ready(store: &Store, git: &dyn Git, run: &TaskRun, head: &str, now: i6
             file.display()
         );
         branches::update(
+            &cfg.branches,
             store,
             git,
             Some(WORKFLOW_ACTOR),

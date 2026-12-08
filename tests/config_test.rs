@@ -2,6 +2,21 @@ use agmag::config::{Billing, Config, Price, WorkflowCfg, context_pct, cost_usd};
 use agmag::model::{Source, Usage};
 
 #[test]
+fn branches_require_verdict_defaults_true_and_can_be_disabled() {
+    assert!(Config::builtin().branches.require_verdict);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for text in ["", "[branches]\n"] {
+        std::fs::write(&path, text).unwrap();
+        assert!(Config::load(&path).unwrap().branches.require_verdict);
+    }
+    std::fs::write(&path, "[branches]\nrequire_verdict = false\n").unwrap();
+    assert!(!Config::load(&path).unwrap().branches.require_verdict);
+    std::fs::write(&path, "[branches]\nunknown = true\n").unwrap();
+    assert!(Config::load(&path).is_err());
+}
+
+#[test]
 fn tui_messages_max_age_defaults_to_72() {
     assert_eq!(Config::builtin().tui.messages_max_age_h, 72);
 
@@ -417,7 +432,7 @@ fn workflow_defaults_when_section_missing() {
     assert!(w.block_lint_bypass);
     assert!(!w.require_commit_prefix);
     assert!(w.retire_workers);
-    assert_eq!(w.max_review_rounds, 3);
+    assert_eq!(w.max_review_rounds, 2);
     assert_eq!(w.stage_timeout_min, 120);
     assert_eq!(w.gate_timeout_min, 30);
     assert_eq!(w.worktree_root, "");

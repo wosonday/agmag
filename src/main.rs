@@ -1087,7 +1087,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             &pairs,
             worktree.as_deref(),
             json,
-            now,
+            &cfg()?,
         ),
         Cmd::Budget {
             cmd:

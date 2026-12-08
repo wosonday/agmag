@@ -2551,6 +2551,24 @@ fn docs_without_code_change_goes_ready() -> Result<()> {
 }
 
 #[test]
+fn lifecycle_cex_agents_only_docs_skip_regate_reproduces() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let gated = f.row()?.head_sha;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    report(&f.store, "t3", "REPORT")?;
+    f.tick()?;
+    // L1: characterize the .agents-only exemption, not the requested strict regate.
+    assert_eq!(f.row()?.state, "ready");
+    assert_ne!(f.row()?.head_sha, gated);
+    assert_eq!(f.gate.starts(), 1);
+    Ok(())
+}
+
+#[test]
 fn docs_terminal_exit_also_regates() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_docs()?;
@@ -2623,6 +2641,75 @@ fn review_fail_feeds_back_and_caps_rounds() -> Result<()> {
     assert_eq!(row.review_rounds, 2);
     assert_eq!(row.paused_from.as_deref(), Some("queued"));
     assert_eq!(row.brief_extra.as_deref(), Some("fix again"));
+    Ok(())
+}
+
+#[test]
+fn lifecycle_cex_resume_exceeds_review_cap_reproduces() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.max_review_rounds = 2;
+    for reviewer in ["t2", "t3"] {
+        f.pass_gate()?;
+        stage_message(&f.store, reviewer, "FAIL", "fix again")?;
+        f.tick()?;
+    }
+    assert_eq!(f.row()?.review_rounds, 2);
+    assert_eq!(f.row()?.state, "needs_attention");
+    resume(&f.store, "abc", "ceo", f.now)?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "working");
+    f.pass_gate()?;
+    stage_message(&f.store, "t4", "FAIL", "still failing")?;
+    f.tick()?;
+    // L2: an explicit resume overrides the stop, but does not reset the counter.
+    assert_eq!(f.row()?.review_rounds, 3);
+    assert_eq!(f.row()?.state, "needs_attention");
+    Ok(())
+}
+
+#[test]
+fn lifecycle_cex_attention_does_not_progress_reproduces() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.stage_timeout_min = 1;
+    f.now = f.row()?.stage_ms + 60_001;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "needs_attention");
+    // L3: restarts and fair ticks cannot replace an explicit user decision.
+    for _ in 0..3 {
+        f.engine = Engine::new(Box::new(f.gate.clone()));
+        f.tick()?;
+    }
+    assert_eq!(f.row()?.state, "needs_attention");
+    Ok(())
+}
+
+#[test]
+fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    let verdict = stage_message(&f.store, "t2", "PASS", "review passed")?;
+    let mut row = f.row()?;
+    // Crash snapshot: regate_review saved gate_checking, before retire_stage.
+    row.state = "gate_checking".into();
+    row.msg_seen_id = verdict;
+    row.review_ref = Some(format!(
+        ".agents/reviews/abc-1.md@{}",
+        row.head_sha.as_deref().unwrap()
+    ));
+    row.stage_ms = f.now;
+    row.updated_ms = f.now;
+    assert!(f.store.cas_task_run(&row, "reviewing")?);
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
+    assert_eq!(f.store.terminal("t3")?.unwrap().state, "live");
+    // L4: restart forgot the retirement continuation; both reviewers are live.
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "live");
+    assert!(!f.hc.calls.borrow().iter().any(|call| call == "kill t2"));
     Ok(())
 }
 

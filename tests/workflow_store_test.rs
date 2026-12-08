@@ -1,5 +1,47 @@
 use agmag::store::{MessageRow, Store, TaskRun};
 
+#[test]
+fn audit_receipt_migrates_v9_and_round_trips() -> anyhow::Result<()> {
+    use agmag::workflow::receipt::AuditReceipt;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store.db");
+    {
+        let store = Store::open(&path)?;
+        store.insert_task_run(&run("abc"))?;
+        store
+            .conn()
+            .execute_batch("DROP TABLE IF EXISTS audit_receipts; PRAGMA user_version = 9;")?;
+    }
+    let store = Store::open(&path)?;
+    assert_eq!(store.task_run("abc")?, Some(run("abc")));
+    assert_eq!(
+        store
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        10
+    );
+    assert_eq!(store.audit_receipt("abc")?, None);
+    let mut receipt = AuditReceipt {
+        task_id: "abc".into(),
+        head_sha: "head".into(),
+        base_sha: "base".into(),
+        config_hash: "cbf29ce484222325".into(),
+        guard_ok: true,
+        gate_exit: 0,
+        finished_ms: 123,
+    };
+    store.save_audit_receipt(&receipt)?;
+    assert_eq!(store.audit_receipt("abc")?, Some(receipt.clone()));
+    receipt.head_sha = "new-head".into();
+    receipt.finished_ms = 456;
+    store.save_audit_receipt(&receipt)?;
+    assert_eq!(store.audit_receipt("abc")?, Some(receipt));
+    store.delete_task_run("abc")?;
+    assert_eq!(store.audit_receipt("abc")?, None);
+    Ok(())
+}
+
 fn run(task_id: &str) -> TaskRun {
     TaskRun {
         task_id: task_id.into(),

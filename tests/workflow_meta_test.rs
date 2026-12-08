@@ -1,5 +1,7 @@
 use agmag::store::TaskRun;
-use agmag::workflow::gate::lint_bypass_violations;
+use agmag::workflow::gate::{
+    Side, commit_prefix_violations, lint_bypass_violations, lint_bypass_violations_with_files,
+};
 use agmag::workflow::{GateShell, Tier, meta};
 
 #[test]
@@ -286,6 +288,17 @@ fn reviewer_brief_names_review_record() {
         "callers and tests checked",
         "docs-only changes",
         "Note any gaps",
+        "start with verdict: PASS or verdict: FAIL",
+        "class: <tag>",
+        "try-except-scope",
+        "try-except-in-tests",
+        "silent-catch-or-bare-except",
+        "dead-code-and-unused",
+        "redundant-abstraction",
+        "function-naming-intent",
+        "function-naming-consistency",
+        "lint-bypass-directives",
+        "spec, security, scope, concurrency, other",
     ] {
         assert!(
             brief.contains(instruction),
@@ -334,6 +347,204 @@ diff --git a/d.ts b/d.ts
 }
 
 #[test]
+fn lint_bypass_flags_python_suppressions() {
+    let diff = "\
+diff --git a/module.py b/module.py
+--- a/module.py
++++ b/module.py
+@@ -1 +1,3 @@
+-import old  # noqa
++    import os  #NoQa: F401
++import sys  #     ruff: nOqA
++text = '# type: ignore'  # example
+diff --git a/module.pyi b/module.pyi
+--- a/module.pyi
++++ b/module.pyi
+@@ -0,0 +1 @@
++from optional import X  # pyright: ignore[reportMissingImports]
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            "module.py: import os  #NoQa: F401",
+            "module.py: import sys  #     ruff: nOqA",
+            "module.py: text = '# type: ignore'  # example",
+            "module.pyi: from optional import X  # pyright: ignore[reportMissingImports]",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_flags_rust_suppressions() {
+    let diff = r##"diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -1 +1,7 @@
+-#[allow(unused_imports)]
++#![allow(dead_code)]
++#![expect(unused_variables)]
++#[allow(dead_code)]
++#[expect(unused_variables)]
++#[cfg_attr(test, allow(dead_code), expect(unused_variables))]
++#![cfg_attr(test, expect(dead_code))]
++const EXAMPLE: &str = "#[allow(dead_code)]";
+"##;
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            "lib.rs: #![allow(dead_code)]",
+            "lib.rs: #![expect(unused_variables)]",
+            "lib.rs: #[allow(dead_code)]",
+            "lib.rs: #[expect(unused_variables)]",
+            "lib.rs: #[cfg_attr(test, allow(dead_code), expect(unused_variables))]",
+            "lib.rs: #![cfg_attr(test, expect(dead_code))]",
+            "lib.rs: const EXAMPLE: &str = \"#[allow(dead_code)]\";",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_flags_each_multiline_rust_suppression_once() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,13 @@
++#[cfg_attr(
++    test,
++    allow(dead_code),
++    expect(unused_variables)
++)]
++#[allow(
++    dead_code,
++    reason = \"keep helper\"
++)]
++#![cfg_attr(
++    test,
++    expect(dead_code)
++)]
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            "lib.rs: #[cfg_attr(",
+            "lib.rs: #[allow(",
+            "lib.rs: #![cfg_attr("
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_resets_pending_cfg_attr_when_new_attribute_starts() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,2 @@
++const MSG: &str = \"#[cfg_attr(\";
++#[allow(dead_code)]
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        ["lib.rs: #[allow(dead_code)]"]
+    );
+}
+
+#[test]
+fn lint_bypass_flags_multiline_cfg_attr_once_when_hunk_ends_before_close() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,2 @@
++#[cfg_attr(
++    allow(dead_code)
+";
+    assert_eq!(lint_bypass_violations(diff), ["lib.rs: #[cfg_attr("]);
+}
+
+#[test]
+fn lint_bypass_flags_multiline_allow_once_when_hunk_ends_before_close() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,2 @@
++#[allow(
++    dead_code,
+";
+    assert_eq!(lint_bypass_violations(diff), ["lib.rs: #[allow("]);
+}
+
+#[test]
+fn lint_bypass_boundary_rust_tokens_are_not_flagged() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -1 +1,4 @@
++#[allowed(x)]
++#[expected(x)]
++fn allow() {}
++let v = opt.expect(\"ok\");
+";
+    assert!(lint_bypass_violations(diff).is_empty());
+}
+
+#[test]
+fn lint_bypass_ignores_other_languages_and_valid_directives() {
+    let diff = "\
+diff --git a/example.ts b/example.ts
+--- a/example.ts
++++ b/example.ts
+@@ -0,0 +1 @@
++// # noqa; # ruff: noqa; # type: ignore; # pyright: ignore; #[allow(dead_code)]
+diff --git a/example.py b/example.py
+--- a/example.py
++++ b/example.py
+@@ -0,0 +3 @@
++# #[allow(dead_code)] #![expect(dead_code)] #[cfg_attr(test, allow(dead_code))]
++# noqa_example; # type: ignored; # pyright: ignored; # ruff: noqab
++# eslint-disable-next-line
+diff --git a/example.rs b/example.rs
+--- a/example.rs
++++ b/example.rs
+@@ -1 +1,6 @@
+-#[expect(dead_code)]
++// # noqa; # ruff: noqa; # type: ignore; # pyright: ignore; @ts-ignore
++#[derive(Debug)]
++#[cfg(test)]
++#[cfg_attr(test, derive(Debug))] // allow(dead_code)
++#[cfg_attr(test, disallow(dead_code))]
++#[cfg_attr(test, derive(Debug))]
+";
+    assert!(lint_bypass_violations(diff).is_empty());
+}
+
+#[test]
+fn lint_bypass_does_not_join_rust_attributes_across_hunks_or_files() {
+    let diff = "\
+diff --git a/first.rs b/first.rs
+--- a/first.rs
++++ b/first.rs
+@@ -0,0 +1 @@
++#[cfg_attr(
+@@ -5,0 +7,4 @@
++    allow(dead_code)
++)]
++#[cfg_attr(
++    test,
+diff --git a/second.rs b/second.rs
+--- a/second.rs
++++ b/second.rs
+@@ -0,0 +1,2 @@
++    expect(dead_code)
++)]
+";
+    assert!(lint_bypass_violations(diff).is_empty());
+}
+
+#[test]
 fn lint_bypass_flags_eslint_config_changes() {
     let diff = "\
 diff --git a/eslint.config.mjs b/eslint.config.mjs
@@ -350,9 +561,9 @@ diff --git a/web/.eslintrc.json b/web/.eslintrc.json
     let found = lint_bypass_violations(diff);
     assert_eq!(found.len(), 2, "{found:#?}");
     assert!(found[0].starts_with("eslint.config.mjs:"), "{found:#?}");
-    assert!(found[0].ends_with("ESLint config changed"), "{found:#?}");
+    assert!(found[0].ends_with("lint/CI config changed"), "{found:#?}");
     assert!(found[1].starts_with("web/.eslintrc.json:"), "{found:#?}");
-    assert!(found[1].ends_with("ESLint config changed"), "{found:#?}");
+    assert!(found[1].ends_with("lint/CI config changed"), "{found:#?}");
 }
 
 #[test]
@@ -370,7 +581,7 @@ rename to lint.json
 ";
     let found = lint_bypass_violations(diff);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert_eq!(found[0], ".eslintrc.json: ESLint config changed");
+    assert_eq!(found[0], ".eslintrc.json: lint/CI config changed");
 }
 
 #[test]
@@ -386,7 +597,696 @@ index 1234567..0000000
 ";
     let found = lint_bypass_violations(diff);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert_eq!(found[0], "eslint.config.js: ESLint config changed");
+    assert_eq!(found[0], "eslint.config.js: lint/CI config changed");
+}
+
+#[test]
+fn lint_bypass_flags_whole_file_configs() {
+    for path in [
+        "tsconfig.json",
+        "web/tsconfig.build.json",
+        "tsconfig-base.json",
+        "ruff.toml",
+        "tools/.ruff.toml",
+        "clippy.toml",
+        ".clippy.toml",
+        "rustfmt.toml",
+        ".rustfmt.toml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
+    ] {
+        let diff = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+        assert_eq!(
+            lint_bypass_violations(&diff),
+            [format!("{path}: lint/CI config changed")]
+        );
+    }
+    for path in [
+        "tsconfig.json.bak",
+        "my-ruff.toml",
+        ".github/workflows/README.md",
+        ".github/workflows/examples/ci.yml",
+        "docs/.github/workflows/ci.yml",
+    ] {
+        let diff = format!("diff --git a/{path} b/{path}\n");
+        assert!(lint_bypass_violations(&diff).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn lint_bypass_checks_both_rename_paths() {
+    let diff = r#"diff --git a/.ruff.toml b/note.txt
+similarity index 100%
+rename from .ruff.toml
+rename to note.txt
+diff --git a/notes.txt b/.github/workflows/ci.yml
+similarity index 100%
+rename from notes.txt
+rename to .github/workflows/ci.yml
+diff --git "a/.ua/old\tname" b/.agents/memory/published/new
+similarity index 100%
+rename from ".ua/old\tname"
+rename to .agents/memory/published/new
+"#;
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            ".ruff.toml: lint/CI config changed",
+            ".github/workflows/ci.yml: lint/CI config changed",
+            ".ua/old\tname: protected path changed",
+            ".agents/memory/published/new: protected path changed",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_checks_mixed_quoted_paths_in_diff_headers() {
+    let diff = r#"diff --git "a/.ua/old\tname" b/.agents/memory/published/new file
+diff --git a/.ua/old file "b/.agents/memory/published/new\tname"
+"#;
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            ".ua/old\tname: protected path changed",
+            ".agents/memory/published/new file: protected path changed",
+            ".ua/old file: protected path changed",
+            ".agents/memory/published/new\tname: protected path changed",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_protected_paths_respect_directory_boundaries() {
+    let diff = "\
+diff --git a/.ua/graph.json b/.ua/graph.json
+deleted file mode 100644
+diff --git a/.agents/memory/published/notes.md b/.agents/memory/published/notes.md
+new file mode 100644
+diff --git a/.ua-old/graph.json b/.ua-old/graph.json
+diff --git a/.agents/memory/published-old/notes.md b/.agents/memory/published-old/notes.md
+diff --git a/.agents/reviews/review.md b/.agents/reviews/review.md
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            ".ua/graph.json: protected path changed",
+            ".agents/memory/published/notes.md: protected path changed",
+        ]
+    );
+}
+
+fn scoped_findings(path: &str, base: &str, head: &str, hunks: &str) -> Vec<String> {
+    let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}");
+    lint_bypass_violations_with_files(&diff, |side, requested| {
+        assert_eq!(requested, path);
+        Some(
+            match side {
+                Side::Base => base,
+                Side::Head => head,
+            }
+            .into(),
+        )
+    })
+}
+
+#[test]
+fn lint_bypass_detects_protected_toml_changes_on_both_sides() {
+    for (path, section) in [
+        ("crates/child/Cargo.toml", "lints.clippy"),
+        ("Cargo.toml", "workspace.lints.rust"),
+        ("pyproject.toml", "tool.ruff.lint"),
+        ("pyproject.toml", "tool.mypy"),
+        ("pyproject.toml", "tool.pyright"),
+        ("pyproject.toml", "tool.pytest.ini_options"),
+    ] {
+        let base = format!(
+            "[{section}] # verification settings\nsetting = true\n[project]\nversion = '1'\n"
+        );
+        let head = base.replace("setting = true\n", "");
+        assert_eq!(
+            scoped_findings(path, &base, &head, "@@ -2 +1,0 @@\n-setting = true\n"),
+            [format!("{path}: lint/CI config changed")],
+        );
+        assert_eq!(
+            scoped_findings(path, &head, &base, "@@ -1,0 +2 @@\n+setting = true\n"),
+            [format!("{path}: lint/CI config changed")],
+        );
+        assert!(
+            scoped_findings(
+                path,
+                &base,
+                &base.replace("'1'", "'2'"),
+                "@@ -4 +4 @@\n-version = '1'\n+version = '2'\n",
+            )
+            .is_empty(),
+            "{path} [{section}]",
+        );
+    }
+    let base = "[lints.clippy]\nrestriction = 'warn'\n\n[dependencies]\nserde = '1'\n";
+    let head = base.replace("serde = '1'", "serde = '2'");
+    assert!(
+        scoped_findings(
+            "Cargo.toml",
+            base,
+            &head,
+            "@@ -1,5 +1,5 @@\n [lints.clippy]\n restriction = 'warn'\n \n [dependencies]\n-serde = '1'\n+serde = '2'\n",
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn lint_bypass_detects_keys_moved_across_toml_headers() {
+    for (path, protected, other, key) in [
+        (
+            "Cargo.toml",
+            "[lints.clippy]",
+            "[package.metadata.x]",
+            "all = 'deny'",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.ruff.lint]",
+            "[tool.x]",
+            "ignore = ['E501']",
+        ),
+    ] {
+        let before = format!("{protected}\n{key}\n");
+        let after = format!("{protected}\n{other}\n{key}\n");
+        let expected = [format!("{path}: lint/CI config changed")];
+        assert_eq!(
+            scoped_findings(path, &before, &after, &format!("@@ -1,0 +2 @@\n+{other}\n")),
+            expected,
+        );
+        assert_eq!(
+            scoped_findings(path, &after, &before, &format!("@@ -2 +1,0 @@\n-{other}\n")),
+            expected,
+        );
+    }
+}
+
+fn scoped_replacement(path: &str, base: &str, head: &str) -> Vec<String> {
+    let hunks = format!(
+        "@@ -1,{} +1,{} @@\n",
+        base.lines().count(),
+        head.lines().count()
+    ) + &base
+        .lines()
+        .map(|line| format!("-{line}\n"))
+        .collect::<String>()
+        + &head
+            .lines()
+            .map(|line| format!("+{line}\n"))
+            .collect::<String>();
+    scoped_findings(path, base, head, &hunks)
+}
+
+#[test]
+fn lint_bypass_normalizes_toml_table_and_key_paths() {
+    for (path, header, key) in [
+        ("Cargo.toml", r#"["lints".clippy] # comment"#, "all"),
+        ("Cargo.toml", "  [lints.clippy]", "all"),
+        ("Cargo.toml", "[workspace . lints]", "clippy.all"),
+        ("Cargo.toml", "[workspace]", "lints . 'clippy'.all"),
+        ("Cargo.toml", "", "lints.clippy.all"),
+        ("pyproject.toml", r#"[tool."ruff".lint]"#, "ignore"),
+        ("pyproject.toml", "[tool . mypy]", "disable_error_code"),
+        ("pyproject.toml", "[tool]", "ruff.lint.ignore"),
+        ("pyproject.toml", "", r#"tool."ruff".lint.ignore"#),
+        ("pyproject.toml", "[[tool.mypy.overrides]]", "ignore_errors"),
+    ] {
+        let before = format!("{header}\n{key} = false\n");
+        let after = before.replace("false", "true");
+        assert_eq!(
+            scoped_findings(
+                path,
+                &before,
+                &after,
+                &format!("@@ -2 +2 @@\n-{key} = false\n+{key} = true\n")
+            ),
+            [format!("{path}: lint/CI config changed")],
+            "{header} {key}",
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_detects_protected_toml_in_inline_tables() {
+    for (path, base) in [
+        ("Cargo.toml", "lints = { clippy = { all = 'deny' } }\n"),
+        (
+            "Cargo.toml",
+            "workspace = { members = ['a'], lints = { clippy = { all = 'deny' } } }\n",
+        ),
+        (
+            "pyproject.toml",
+            "tool = { ruff = { lint = { ignore = ['deny'] } } }\n",
+        ),
+        ("pyproject.toml", "tool = { ruff.lint.ignore = ['deny'] }\n"),
+        ("pyproject.toml", "tool = { mypy = { setting = 'deny' } }\n"),
+        (
+            "pyproject.toml",
+            "tool = { pyright = { setting = 'deny' } }\n",
+        ),
+        (
+            "pyproject.toml",
+            "tool = { pytest = { setting = 'deny' } }\n",
+        ),
+    ] {
+        assert_eq!(
+            scoped_replacement(path, base, &base.replace("deny", "allow")),
+            [format!("{path}: lint/CI config changed")],
+            "{base}",
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_preserves_toml_override_order_and_identity() {
+    let path = "pyproject.toml";
+    let vendor = "[[tool.mypy.overrides]]\nmodule = 'vendor.*'\n";
+    let app = "[[tool.mypy.overrides]]\nmodule = 'app.*'\n";
+    let ignore = "ignore_errors = true\n";
+    let check = "ignore_errors = false\n";
+    let expected = ["pyproject.toml: lint/CI config changed"];
+    assert_eq!(
+        scoped_replacement(
+            path,
+            &format!("{vendor}{ignore}{app}"),
+            &format!("{vendor}{app}{ignore}"),
+        ),
+        expected,
+    );
+    let base = format!("{vendor}{ignore}{app}{check}");
+    for head in [
+        format!("{vendor}{check}{app}{ignore}"),
+        format!("{app}{check}{vendor}{ignore}"),
+    ] {
+        assert_eq!(scoped_replacement(path, &base, &head), expected, "{head}");
+    }
+}
+
+#[test]
+fn lint_bypass_compares_protected_toml_with_crlf() {
+    let base = "[lints.clippy]\r\nall = 'deny'\r\n";
+    assert_eq!(
+        scoped_replacement("Cargo.toml", base, &base.replace("deny", "warn")),
+        ["Cargo.toml: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn lint_bypass_detects_empty_protected_toml_tables_in_added_or_deleted_files() {
+    for (path, header) in [
+        ("Cargo.toml", "[lints]"),
+        ("Cargo.toml", "[workspace.lints]"),
+        ("pyproject.toml", "[[tool.mypy.overrides]]"),
+    ] {
+        let blob = format!("{header}\n");
+        for (old, new, present, hunk) in [
+            (
+                "/dev/null".into(),
+                format!("b/{path}"),
+                Side::Head,
+                format!("@@ -0,0 +1 @@\n+{header}\n"),
+            ),
+            (
+                format!("a/{path}"),
+                "/dev/null".into(),
+                Side::Base,
+                format!("@@ -1 +0,0 @@\n-{header}\n"),
+            ),
+        ] {
+            let diff = format!("diff --git a/{path} b/{path}\n--- {old}\n+++ {new}\n{hunk}");
+            assert_eq!(
+                lint_bypass_violations_with_files(&diff, |side, _| (side == present)
+                    .then(|| blob.clone())),
+                [format!("{path}: lint/CI config changed")],
+            );
+        }
+    }
+}
+
+#[test]
+fn lint_bypass_compares_toml_arrays_as_part_of_the_protected_value() {
+    let path = "pyproject.toml";
+    let base = "[tool.ruff.lint]\nignore = [\n[\"a\"],\n]\n";
+    let head = base.replace("[\"a\"],", "[\"b\"],");
+    assert_eq!(
+        scoped_findings(path, base, &head, "@@ -3 +3 @@\n-[\"a\"],\n+[\"b\"],\n"),
+        ["pyproject.toml: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn lint_bypass_keeps_header_like_lines_inside_toml_multiline_strings() {
+    let path = "Cargo.toml";
+    let base = "[lints.clippy]\nsetting = '''\n[package.metadata.x]\nall = 'deny'\n'''\n";
+    let head = base.replace("'deny'", "'warn'");
+    assert_eq!(
+        scoped_findings(
+            path,
+            base,
+            &head,
+            "@@ -4 +4 @@\n-all = 'deny'\n+all = 'warn'\n"
+        ),
+        ["Cargo.toml: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn lint_bypass_fail_closes_on_unparseable_toml_near_protected_tables() {
+    for leading in ["[lints.clippy]\n", "[lints.clippy]\n[package]\n"] {
+        let base = format!("{leading}[bogus] unexpected\n[dependencies]\nserde = '1'\n");
+        let head = base.replace("'1'", "'2'");
+        let line = base.lines().count();
+        assert_eq!(
+            scoped_findings(
+                "Cargo.toml",
+                &base,
+                &head,
+                &format!("@@ -{line} +{line} @@\n-serde = '1'\n+serde = '2'\n")
+            ),
+            ["Cargo.toml: lint/CI config changed (unparseable)"],
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_fail_closes_on_either_changed_toml_side() {
+    let path = "Cargo.toml";
+    let valid = "[package]\nversion = '1'\n";
+    let malformed = "[package]\nversion = '1'\nversion = '2'\n";
+    for (base, head) in [(valid, malformed), (malformed, valid)] {
+        assert_eq!(
+            scoped_replacement(path, base, head),
+            ["Cargo.toml: lint/CI config changed (unparseable)"],
+        );
+    }
+    assert!(scoped_replacement(path, malformed, malformed).is_empty());
+}
+
+#[test]
+fn lint_bypass_allows_toml_changes_outside_protected_paths() {
+    for (path, base, head) in [
+        (
+            "Cargo.toml",
+            "[package]\nversion = '1.0.0'\n[lints.clippy]\nall = 'deny'\n",
+            "[package]\nversion = '2.0.0'\n[lints.clippy]\nall = 'deny'\n",
+        ),
+        (
+            "Cargo.toml",
+            "[lints.clippy]\nall = 'deny'\n[package.metadata.x]\nsetting = 1\n",
+            "[lints.clippy]\nall = 'deny'\n[package.metadata.x]\nsetting = 2\n",
+        ),
+        (
+            "Cargo.toml",
+            "[lints.clippy]\nall = 'deny'\n[[bin]]\nname = 'a'\n",
+            "[lints.clippy]\nall = 'deny'\n[[bin]]\nname = 'b'\n",
+        ),
+        (
+            "Cargo.toml",
+            "[lintsx]\nsetting = 1\n",
+            "[lintsx]\nsetting = 2\n",
+        ),
+        (
+            "pyproject.toml",
+            "[project]\nversion = '1'\ndependencies = ['a']\n[tool.ruff]\nline-length = 80\n",
+            "[project]\nversion = '2'\ndependencies = ['b']\n[tool.ruff]\nline-length = 80\n",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.ruffx]\nsetting = 1\n",
+            "[tool.ruffx]\nsetting = 2\n",
+        ),
+    ] {
+        assert!(scoped_replacement(path, base, head).is_empty(), "{base}");
+    }
+}
+
+#[test]
+fn lint_bypass_allows_equivalent_toml_formatting() {
+    let base = "[lints.clippy]\nall = 'deny'\n[dependencies]\nserde = '1'\n";
+    for head in [
+        base.replace("[dependencies]", "# Dependencies\n[dependencies]"),
+        base.replace("[dependencies]", "\n[dependencies]"),
+        base.replace("all = 'deny'", "all  =  \"deny\" # same value"),
+        base.replace("[lints.clippy]", " [\"lints\" . clippy] # same table"),
+        base.replace(
+            "[lints.clippy]\nall = 'deny'",
+            "lints = { clippy = { all = 'deny' } }",
+        ),
+    ] {
+        assert!(
+            scoped_replacement("Cargo.toml", base, &head).is_empty(),
+            "{head}"
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_detects_duplicate_package_scripts_members() {
+    let base = "{\n \"scripts\": {\"lint\": \"run-lint\"},\n \"name\": \"tool\",\n \"version\": \"1\"\n}\n";
+    for scripts in ["{}", r#"{"build": "tsc"}"#, r#"{"lint": "run-lint"}"#] {
+        let head = base.replace(
+            " \"version\"",
+            &format!(" \"scripts\": {scripts},\n \"version\""),
+        );
+        assert_eq!(
+            scoped_findings(
+                "package.json",
+                base,
+                &head,
+                &format!("@@ -3,0 +4 @@\n+ \"scripts\": {scripts},\n")
+            ),
+            ["package.json: lint/CI config changed"],
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_compares_effective_package_scripts_with_a_bom() {
+    let path = "package.json";
+    let base =
+        "\u{feff}{\"scripts\":{\"lint\":\"run\",\"test\":\"run\"},\"dependencies\":{\"a\":\"1\"}}";
+    for head in [
+        base.replace("\"a\":\"1\"", "\"a\":\"2\""),
+        base.replace("\"run\"", "\"\\u0072un\""),
+    ] {
+        assert!(scoped_replacement(path, base, &head).is_empty(), "{head}");
+    }
+    assert_eq!(
+        scoped_replacement(path, base, &base.replace("\"run\"", "\"skip\"")),
+        ["package.json: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn lint_bypass_rejects_duplicate_protected_scripts_in_head() {
+    let path = "package.json";
+    let expected = ["package.json: lint/CI config changed"];
+    for key in ["lint", "typecheck", "test", "verify", "check"] {
+        let base = format!(r#"{{"scripts":{{"{key}":"run"}}}}"#);
+        let duplicate = format!(r#"{{"scripts":{{"{key}":"ignored","{key}":"run"}}}}"#);
+        assert_eq!(
+            scoped_replacement(path, &base, &duplicate),
+            expected,
+            "{key}"
+        );
+        assert!(
+            scoped_replacement(path, &duplicate, &base).is_empty(),
+            "{key}"
+        );
+    }
+    let base = r#"{"scripts":{"lint":"run"}}"#;
+    for duplicate in [
+        r#"{"scripts":{"lint":"ignored","\u006cint":"run"}}"#,
+        r#"{"scripts":null,"\u0073cripts":{"lint":"run"}}"#,
+    ] {
+        assert_eq!(scoped_replacement(path, base, duplicate), expected);
+        assert!(scoped_replacement(path, duplicate, base).is_empty());
+        let mode_change =
+            "diff --git a/package.json b/package.json\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(
+            lint_bypass_violations_with_files(mode_change, |_, _| Some(duplicate.into())),
+            expected,
+        );
+    }
+    assert_eq!(
+        scoped_replacement(path, base, r#"{"scripts":{"lint":"run"},"scripts":null}"#),
+        expected,
+    );
+}
+
+#[test]
+fn lint_bypass_allows_non_verification_scripts() {
+    let path = "package.json";
+    let base = r#"{"name":"app"}"#;
+    for head in [
+        r#"{"name":"app","scripts":{}}"#,
+        r#"{"name":"app","scripts":{"build":"tsc","build":"node build.js"}}"#,
+        r#"{"name":"app","scripts":{"li\"nt":"tsc"}}"#,
+        r#"{"name":"app","scr\"ipts":{"lint":"run"}}"#,
+        r#"{"name":"app","config":{"scripts":{"lint":"run","lint":"other"}}}"#,
+    ] {
+        assert!(scoped_replacement(path, base, head).is_empty(), "{head}");
+        assert!(scoped_replacement(path, head, base).is_empty(), "{head}");
+    }
+}
+
+#[test]
+fn lint_bypass_compares_added_or_deleted_package_json_to_an_empty_object() {
+    let path = "package.json";
+    for (old, new, present) in [
+        ("/dev/null", "b/package.json", Side::Head),
+        ("a/package.json", "/dev/null", Side::Base),
+    ] {
+        let diff = format!("diff --git a/{path} b/{path}\n--- {old}\n+++ {new}\n");
+        let findings = |blob: &str| {
+            lint_bypass_violations_with_files(&diff, |side, _| {
+                (side == present).then(|| blob.into())
+            })
+        };
+        assert!(findings(r#"{"scripts":{"build":"tsc"}}"#).is_empty());
+        assert_eq!(
+            findings(r#"{"scripts":{"lint":"run"}}"#),
+            ["package.json: lint/CI config changed"],
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_fail_closes_on_either_changed_json_side() {
+    let path = "package.json";
+    let valid = r#"{"scripts":{"lint":"run"}}"#;
+    let no_scripts = r#"{"name":"app"}"#;
+    let deeply_nested = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+    for unsupported_value in ["1e400", deeply_nested.as_str()] {
+        for (base, malformed) in [
+            (
+                valid,
+                format!(
+                    r#"{{"scripts":{{"lint":"run"}},"other":{unsupported_value},"scripts":{{"lint":"skip"}}}}"#
+                ),
+            ),
+            (
+                valid,
+                format!(
+                    r#"{{"scripts":{{"lint":"run","other":{unsupported_value},"lint":"skip"}}}}"#
+                ),
+            ),
+            (
+                no_scripts,
+                format!(
+                    r#"{{"name":"app","other":{unsupported_value},"scripts":{{"lint":"skip"}}}}"#
+                ),
+            ),
+        ] {
+            for (base, head) in [(base, malformed.as_str()), (malformed.as_str(), base)] {
+                assert_eq!(
+                    scoped_replacement(path, base, head),
+                    ["package.json: lint/CI config changed (unparseable)"],
+                    "{base} -> {head}",
+                );
+            }
+        }
+    }
+    for malformed in [r#"{"name":"app"} trailing"#, r#"{"name":"app",}"#, ""] {
+        assert_eq!(
+            scoped_replacement(path, no_scripts, malformed),
+            ["package.json: lint/CI config changed (unparseable)"],
+            "{malformed:?}",
+        );
+        assert!(scoped_replacement(path, malformed, malformed).is_empty());
+    }
+}
+
+#[test]
+fn lint_bypass_compares_protected_package_scripts_with_crlf() {
+    let base = "{\r\n  \"scripts\": {\"lint\": \"run\"}\r\n}\r\n";
+    assert_eq!(
+        scoped_replacement("package.json", base, &base.replace("run", "skip")),
+        ["package.json: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn lint_bypass_scopes_package_scripts_to_the_verification_keys() {
+    let path = "package.json";
+    for key in [
+        "lint",
+        "typecheck",
+        "test",
+        "verify",
+        "check",
+        "lint:fix",
+        "build",
+    ] {
+        let base = format!(
+            "{{\n  \"scripts\": {{\n    \"{key}\": \"run }} with \\\"quotes\\\"\",\n    \"start\": \"start\"\n  }},\n  \"dependencies\": {{ \"lint\": \"1\" }}\n}}"
+        );
+        let head = base.replace("run }", "skip }");
+        let diff = format!(
+            "@@ -3 +3 @@\n-{}\n+{}\n",
+            base.lines().nth(2).unwrap(),
+            head.lines().nth(2).unwrap(),
+        );
+        let found = scoped_findings(path, &base, &head, &diff);
+        if matches!(key, "lint:fix" | "build") {
+            assert!(found.is_empty(), "{key}: {found:?}");
+        } else {
+            assert_eq!(found, ["package.json: lint/CI config changed"], "{key}");
+        }
+        let head = base.replace("\"1\"", "\"2\"");
+        assert!(
+            scoped_findings(
+                path,
+                &base,
+                &head,
+                "@@ -6 +6 @@\n-  \"dependencies\": { \"lint\": \"1\" }\n+  \"dependencies\": { \"lint\": \"2\" }\n",
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_flags_removal_of_a_multiline_package_script() {
+    let base = "{\n \"scripts\": { \"lint\":\n \"run-lint\",\n \"start\": \"run-start\" }\n}\n";
+    let head = "{\n \"scripts\": {\n \"start\": \"run-start\" }\n}\n";
+    let hunks = "@@ -2,2 +2 @@\n- \"scripts\": { \"lint\":\n- \"run-lint\",\n+ \"scripts\": {\n";
+    assert_eq!(
+        scoped_findings("package.json", base, head, hunks),
+        ["package.json: lint/CI config changed"],
+    );
+    let head = base.replace("\"scripts\"", "\"old-scripts\"");
+    assert_eq!(
+        scoped_findings(
+            "package.json",
+            base,
+            &head,
+            "@@ -2 +2 @@\n- \"scripts\": { \"lint\":\n+ \"old-scripts\": { \"lint\":\n",
+        ),
+        ["package.json: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn commit_prefix_checks_every_subject_and_exempts_only_agent_changes() {
+    let subjects = [
+        ("1".into(), "abc: first change".into(), false),
+        ("2".into(), "abcd: other task".into(), false),
+        ("3".into(), "review evidence".into(), true),
+        ("4".into(), "fix for abc:".into(), false),
+        ("5".into(), "abc:".into(), false),
+    ];
+    assert_eq!(
+        commit_prefix_violations("abc", &subjects),
+        [
+            "commit 2: subject must start with 'abc:'",
+            "commit 4: subject must start with 'abc:'",
+        ]
+    );
 }
 
 #[test]

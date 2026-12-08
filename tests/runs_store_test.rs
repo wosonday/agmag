@@ -17,7 +17,7 @@ fn v8_database_migrates_kinds_and_keeps_fts() -> anyhow::Result<()> {
     let store = Store::open(&path)?;
     let conn = store.conn();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 9 {
+    if version >= 9 {
         conn.execute_batch(
             "DROP TABLE headless_runs;
              DROP INDEX idx_messages_run;
@@ -53,7 +53,7 @@ fn v8_database_migrates_kinds_and_keeps_fts() -> anyhow::Result<()> {
     let conn = store.conn();
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        9
+        agmag::store::SCHEMA_VERSION
     );
     let messages = store.messages(20)?;
     assert_eq!(messages.len(), kinds.len());
@@ -92,7 +92,7 @@ fn v9_step_is_idempotent() -> anyhow::Result<()> {
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        9
+        agmag::store::SCHEMA_VERSION
     );
     store.conn().execute_batch(
         "INSERT INTO headless_runs (id, tool, worktree, parent, prompt, status, started_ms, updated_ms)
@@ -111,7 +111,7 @@ fn v9_step_is_idempotent() -> anyhow::Result<()> {
         store = Store::open(&path)?;
         let conn = store.conn();
         for (sql, expected) in [
-            ("PRAGMA user_version", 9),
+            ("PRAGMA user_version", agmag::store::SCHEMA_VERSION),
             (
                 "SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'run_id'",
                 1,

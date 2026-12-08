@@ -78,6 +78,40 @@ fn repo() -> anyhow::Result<tempfile::TempDir> {
 }
 
 #[test]
+fn audit_configs_use_committed_snapshot_and_require_real_ancestry() -> anyhow::Result<()> {
+    use agmag::workflow::receipt::{config_hash, config_hash_at};
+
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    fs::create_dir_all(d.join("nested"))?;
+    fs::write(d.join("nested/ruff.toml"), "line-length = 88\n")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "config"]);
+    let base = GitCli.head(&cwd)?;
+    let hash = config_hash_at(&GitCli, &cwd, &base)?;
+    assert_eq!(
+        hash,
+        config_hash([("nested/ruff.toml", "line-length = 88\n")])
+    );
+    // Uncommitted content and new files are not part of a receipt.
+    fs::write(d.join("nested/ruff.toml"), "line-length = 99\n")?;
+    fs::write(d.join("package.json"), "{}")?;
+    assert_eq!(config_hash_at(&GitCli, &cwd, &base)?, hash);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "changed config"]);
+    let head = GitCli.head(&cwd)?;
+    assert_ne!(config_hash_at(&GitCli, &cwd, &head)?, hash);
+    assert!(GitCli.is_ancestor(&cwd, &base, &head)?);
+    assert!(GitCli.is_ancestor(&cwd, &head, &head)?);
+    assert!(!GitCli.is_ancestor(&cwd, &head, &base)?);
+    assert!(GitCli.is_ancestor(&cwd, "missing", &head).is_err());
+    assert!(GitCli.files_at_rev(&cwd, "missing").is_err());
+    assert!(config_hash_at(&GitCli, &cwd, "missing").is_err());
+    Ok(())
+}
+
+#[test]
 fn file_at_head_reads_committed_files_only() -> anyhow::Result<()> {
     let tmp = repo()?;
     let d = tmp.path();
@@ -93,6 +127,128 @@ fn file_at_head_reads_committed_files_only() -> anyhow::Result<()> {
         Some("verdict: ĐẠT\n".to_string())
     );
     assert_eq!(GitCli.file_at_head(&cwd, ".agents/reviews/none.md")?, None);
+    Ok(())
+}
+
+#[test]
+fn file_at_rev_preserves_text_and_distinguishes_missing_paths_from_bad_revisions()
+-> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let base = GitCli.head(&cwd)?;
+    fs::write(d.join(" a[1].txt"), "\n  first\n\n")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "add file"]);
+    assert_eq!(GitCli.file_at_rev(&cwd, &base, " a[1].txt")?, None);
+    assert_eq!(
+        GitCli.file_at_rev(&cwd, "HEAD", " a[1].txt")?,
+        Some("\n  first\n\n".into()),
+    );
+    assert!(
+        GitCli
+            .file_at_rev(&cwd, "missing-rev", " a[1].txt")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn file_at_rev_skips_directories() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    fs::create_dir(d.join("Cargo.toml"))?;
+    fs::write(d.join("Cargo.toml/entry"), "nested")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "add directory"]);
+    for path in ["Cargo.toml", "Cargo.toml/"] {
+        assert_eq!(
+            GitCli.file_at_rev(&d.to_string_lossy(), "HEAD", path)?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_blob_lookup_and_config_hash_skip_gitlinks() -> anyhow::Result<()> {
+    use agmag::workflow::receipt::config_hash_at;
+
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let sha = GitCli.head(&cwd)?;
+    git(
+        d,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},package.json"),
+        ],
+    );
+    git(
+        d,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},missing-link", "1".repeat(sha.len())),
+        ],
+    );
+    git(d, &["commit", "-qm", "add gitlink"]);
+    for path in ["package.json", "missing-link"] {
+        assert_eq!(GitCli.file_at_rev(&cwd, "HEAD", path)?, None);
+    }
+    assert_eq!(GitCli.files_at_rev(&cwd, "HEAD")?, ["a.txt"]);
+    assert_eq!(
+        config_hash_at(&GitCli, &cwd, "HEAD")?,
+        config_hash_at(&GitCli, &cwd, &sha)?
+    );
+    Ok(())
+}
+
+#[test]
+fn subjects_since_exempts_only_commits_that_touch_agent_paths() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let base = GitCli.head(&cwd)?;
+    fs::create_dir_all(d.join(".agents/reviews"))?;
+    fs::write(d.join(".agents/reviews/é.md"), "review")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "review"]);
+    let review = GitCli.head(&cwd)?;
+    fs::rename(d.join("a.txt"), d.join(".agents/a.txt"))?;
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "move code"]);
+    let code = GitCli.head(&cwd)?;
+    fs::create_dir(d.join(" .agents"))?;
+    fs::write(d.join(" .agents/note"), "outside .agents")?;
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "outside agents"]);
+    let outside = GitCli.head(&cwd)?;
+    git(
+        d,
+        &[
+            "commit",
+            "--allow-empty",
+            "--allow-empty-message",
+            "-qm",
+            "",
+        ],
+    );
+    let empty = GitCli.head(&cwd)?;
+    assert_eq!(
+        GitCli.subjects_since(&cwd, &base)?,
+        [
+            (empty, String::new(), false),
+            (outside, "outside agents".into(), false),
+            (code, "move code".into(), false),
+            (review, "review".into(), true),
+        ],
+    );
+    assert!(GitCli.subjects_since(&cwd, "missing-rev").is_err());
     Ok(())
 }
 

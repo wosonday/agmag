@@ -2,9 +2,16 @@
 
 use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 pub trait Git {
+    /// Paths of tracked blobs at `rev`, including nested paths and excluding gitlinks.
+    fn files_at_rev(&self, _cwd: &str, _rev: &str) -> Result<Vec<String>> {
+        bail!("git: files_at_rev chưa được hỗ trợ")
+    }
+    fn is_ancestor(&self, _cwd: &str, _ancestor: &str, _head: &str) -> Result<bool> {
+        bail!("git: is_ancestor chưa được hỗ trợ")
+    }
     fn head(&self, cwd: &str) -> Result<String>;
     /// Worktree không còn thay đổi chưa commit, kể cả tệp mới (bỏ qua `.agents/tasks/`, `.agents/.runtime/`).
     fn is_clean(&self, cwd: &str) -> Result<bool>;
@@ -13,6 +20,14 @@ pub trait Git {
     /// Nội dung `path` trong commit HEAD; None nếu HEAD không chứa tệp (kể cả khi tệp có trên đĩa).
     fn file_at_head(&self, _cwd: &str, _path: &str) -> Result<Option<String>> {
         bail!("git: file_at_head chưa được hỗ trợ")
+    }
+    /// Nội dung `path` tại `rev`; None nếu commit không chứa tệp.
+    fn file_at_rev(&self, _cwd: &str, _rev: &str, _path: &str) -> Result<Option<String>> {
+        bail!("git: file_at_rev chưa được hỗ trợ")
+    }
+    /// Các commit trong `base..HEAD`: SHA, tiêu đề, và có chỉ chạm `.agents/` hay không.
+    fn subjects_since(&self, _cwd: &str, _base: &str) -> Result<Vec<(String, String, bool)>> {
+        bail!("git: subjects_since chưa được hỗ trợ")
     }
     /// Tệp ngoài `.agents/` khác nhau giữa `since` và HEAD; SHA lạ là lỗi.
     fn changed_outside_agents(&self, _cwd: &str, _since: &str) -> Result<Vec<String>> {
@@ -39,6 +54,10 @@ pub trait Git {
 pub struct GitCli;
 
 fn git(cwd: &str, args: &[&str]) -> Result<String> {
+    Ok(git_raw(cwd, args)?.trim().to_string())
+}
+
+fn git_raw(cwd: &str, args: &[&str]) -> Result<String> {
     let out = Command::new("git").arg("-C").arg(cwd).args(args).output()?;
     if !out.status.success() {
         bail!(
@@ -47,10 +66,39 @@ fn git(cwd: &str, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 impl Git for GitCli {
+    fn files_at_rev(&self, cwd: &str, rev: &str) -> Result<Vec<String>> {
+        let sha = self.rev_parse(cwd, rev)?;
+        Ok(git_raw(cwd, &["ls-tree", "-r", "-z", &sha])?
+            .split_terminator('\0')
+            .filter_map(|entry| {
+                let (fields, path) = entry.split_once('\t')?;
+                (fields.split(' ').nth(1) == Some("blob")).then(|| path.to_string())
+            })
+            .collect())
+    }
+
+    fn is_ancestor(&self, cwd: &str, ancestor: &str, head: &str) -> Result<bool> {
+        let ancestor = self.rev_parse(cwd, ancestor)?;
+        let head = self.rev_parse(cwd, head)?;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["merge-base", "--is-ancestor", &ancestor, &head])
+            .output()?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "git merge-base lỗi: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     fn head(&self, cwd: &str) -> Result<String> {
         git(cwd, &["rev-parse", "HEAD"])
     }
@@ -79,22 +127,75 @@ impl Git for GitCli {
     }
 
     fn file_at_head(&self, cwd: &str, path: &str) -> Result<Option<String>> {
-        if git(cwd, &["ls-tree", "--name-only", "HEAD", "--", path])?.is_empty() {
+        self.file_at_rev(cwd, "HEAD", path)
+    }
+
+    fn file_at_rev(&self, cwd: &str, rev: &str, path: &str) -> Result<Option<String>> {
+        let sha = self.rev_parse(cwd, rev)?;
+        let entry = git_raw(
+            cwd,
+            &["--literal-pathspecs", "ls-tree", "-z", &sha, "--", path],
+        )?;
+        let Some((fields, listed_path)) = entry
+            .strip_suffix('\0')
+            .and_then(|entry| entry.split_once('\t'))
+        else {
+            return Ok(None);
+        };
+        let mut fields = fields.split(' ').skip(1);
+        if fields.next() != Some("blob") || listed_path != path.trim_start_matches("./") {
             return Ok(None);
         }
-        // Không qua `git()`: giữ nguyên nội dung, không trim.
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(["show", &format!("HEAD:{path}")])
-            .output()?;
-        if !out.status.success() {
-            bail!(
-                "git show HEAD:{path} lỗi: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        let oid = fields.next().context("git ls-tree: thiếu blob OID")?;
+        git_raw(cwd, &["cat-file", "blob", oid]).map(Some)
+    }
+
+    fn subjects_since(&self, cwd: &str, base: &str) -> Result<Vec<(String, String, bool)>> {
+        let range = format!("{base}..HEAD");
+        let log = git_raw(
+            cwd,
+            &[
+                "log",
+                "--no-show-signature",
+                "--format=%H%x00%s",
+                "-z",
+                &range,
+                "--",
+            ],
+        )?;
+        if log.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+        let mut fields = log.strip_suffix('\0').unwrap_or(&log).split('\0');
+        let mut commits = Vec::new();
+        while let Some(sha) = fields.next() {
+            let Some(subject) = fields.next() else {
+                bail!("git log: thiếu tiêu đề commit {sha}");
+            };
+            // Tách đổi tên để xét cả đường dẫn cũ. Với merge, so với cha thứ nhất.
+            let paths = git_raw(
+                cwd,
+                &[
+                    "diff-tree",
+                    "--root",
+                    "-m",
+                    "--first-parent",
+                    "--no-commit-id",
+                    "--name-only",
+                    "--no-renames",
+                    "-r",
+                    "-z",
+                    sha,
+                    "--",
+                ],
+            )?;
+            let only_agents = !paths.is_empty()
+                && paths
+                    .split_terminator('\0')
+                    .all(|path| path.starts_with(".agents/"));
+            commits.push((sha.into(), subject.into(), only_agents));
+        }
+        Ok(commits)
     }
 
     fn changed_outside_agents(&self, cwd: &str, since: &str) -> Result<Vec<String>> {
@@ -144,6 +245,7 @@ impl Git for GitCli {
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--no-renames",

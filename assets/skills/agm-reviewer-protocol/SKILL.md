@@ -22,6 +22,12 @@ you checked in source at that commit. For docs-only changes, cite applicable evi
 examples or lint results. State what you could not verify. A graph may suggest where to look; it is
 not required. Commit only the review record.
 
+The record must start with `verdict: PASS` or `verdict: FAIL`. A PASS record must have no Blocker items
+or headings. Tag each blocker on a separate line with `class: <tag>`, using one of:
+`try-except-scope`, `try-except-in-tests`, `silent-catch-or-bare-except`, `dead-code-and-unused`,
+`redundant-abstraction`, `function-naming-intent`, `function-naming-consistency`,
+`lint-bypass-directives`, `spec`, `security`, `scope`, `concurrency`, `other`.
+
 ## Send the verdict
 
 ```sh

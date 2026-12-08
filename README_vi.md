@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.9.0** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.10.0** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.9.0
+agm --version                   # agm 0.10.0
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -267,7 +267,7 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 
 ### BRANCHES.md
 
-`agm branch get <ENTRY> [--file PATH]` in một mục; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` cập nhật mục đó. `--file` mặc định `BRANCHES.md`, tệp này phải có sẵn (agm không tự tạo; hãy tạo trước với một dòng tiêu đề); tool MCP cần đường dẫn tuyệt đối. Mục là khối `### <lane>/<slug>` gồm các dòng `- key: value`. Khi ghi, agm giữ thư mục khóa `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches` (agm chỉ giữ vài mili-giây, chờ tối đa 30 s và thu hồi khóa cũ hơn 60 s, nên không được tự `mkdir` khóa bằng tay: giữ tay quá 60 s có thể bị thu hồi và mất cập nhật) và ghi bằng tệp tạm + đổi tên. Trạng thái hợp lệ: `wip blocked ready merging merged deployed needs-rebase failed`. Khóa hợp lệ: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` cần `head` hex 12–40 ký tự, `--worktree`, worktree sạch, HEAD khớp và bằng chứng `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Guard không đọc verdict. Đổi `head` hoặc `review` của mục đã `ready` cũng chạy lại guard. Terminal có vai trò `worker` bị từ chối.
+`agm branch get <ENTRY> [--file PATH]` in một mục; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` cập nhật mục đó. `--file` mặc định `BRANCHES.md`, tệp này phải có sẵn (agm không tự tạo; hãy tạo trước với một dòng tiêu đề); tool MCP cần đường dẫn tuyệt đối. Mục là khối `### <lane>/<slug>` gồm các dòng `- key: value`. Khi ghi, agm giữ thư mục khóa `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches` (agm chỉ giữ vài mili-giây, chờ tối đa 30 s và thu hồi khóa cũ hơn 60 s, nên không được tự `mkdir` khóa bằng tay: giữ tay quá 60 s có thể bị thu hồi và mất cập nhật) và ghi bằng tệp tạm + đổi tên. Trạng thái hợp lệ: `wip blocked ready merging merged deployed needs-rebase failed`. Khóa hợp lệ: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` cần `head` hex 12–40 ký tự, `--worktree`, worktree sạch, HEAD khớp và bằng chứng `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Dòng verdict đầu tiên phải là `verdict: PASS` hoặc `verdict: ĐẠT` (cũng nhận `kết luận: ĐẠT`, không phân biệt hoa/thường, nhận tiền tố danh sách/in đậm Markdown). PASS có mục/tiêu đề Blocker hoặc tag `class:` ngoài tập cho phép bị từ chối. Nếu lượt workflow lưu bản ghi PASS cho mục này, đường dẫn và SHA phải khớp `review=`. `[branches].require_verdict = false` tắt kiểm tra verdict, Blocker, tag `class:` và đối chiếu bản ghi review của workflow. Nếu mục gắn với lượt workflow chưa bị huỷ, agm yêu cầu biên nhận gate trong CSDL khớp HEAD. SHA của tổ tiên được chấp nhận nếu diff từ lần gate đạt chỉ có thay đổi trong `.agents/`. Nếu thiếu biên nhận hoặc biên nhận đã cũ, hãy chạy lại gate. Đổi `head` hoặc `review` của mục đã `ready` cũng chạy lại guard. Terminal có vai trò `worker` bị từ chối.
 
 ## 7. Tất cả lệnh
 
@@ -404,6 +404,9 @@ spawn_cpu_samples = 5           # số lần đo CPU lấy trung bình cho cản
 spawn_cpu_interval_ms = 1000    # ms giữa hai lần đo CPU (bị ép lên chu kỳ tối thiểu của sysinfo)
 # spawn_min_free_disk_gb = 5    # GB trống tối thiểu trên mỗi ổ thì chặn spawn; không có (None) = tắt
 
+[branches]
+require_verdict = true            # kiểm verdict và đối chiếu bản ghi review của workflow nếu có
+
 [workflow]
 fast_template = "worker-fast"      # tier → template của hc
 mid_template = "worker-mid"
@@ -412,9 +415,10 @@ reviewer_template = "reviewer"     # "" = không có bước review
 docs_template = ""                 # "" = không có bước docs (mặc định)
 default_gate = ""                  # "" = không có; dùng khi chưa cung cấp lệnh gate
 gate_allow = []                    # các lệnh gate đầy đủ bổ sung mà agent được phép gửi
-block_lint_bypass = true
+block_lint_bypass = true           # kiểm chỉ thị bỏ qua lint, cấu hình lint/CI và đường dẫn được bảo vệ trước khi chạy gate
+require_commit_prefix = false      # khi bật block_lint_bypass, yêu cầu <ID task>: và miễn commit chỉ sửa tệp trong .agents/
 retire_workers = true
-max_review_rounds = 3              # số verdict CHƯA ĐẠT trước needs_attention (>= 1)
+max_review_rounds = 2              # số verdict CHƯA ĐẠT trước needs_attention (>= 1)
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # một lần chạy gate (>= 1)
 worktree_root = ""                 # "" = <thư mục cha của repo>/<tên repo>.wt

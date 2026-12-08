@@ -410,10 +410,13 @@ fn is_sha(s: &str) -> bool {
 
 /// Kết quả git lấy trước khi giữ khóa: (worktree sạch, HEAD thật, bằng chứng review).
 struct GitSnapshot {
+    require_verdict: bool,
     wt: String,
     clean: bool,
     head: String,
     review: Option<ReviewEvidence>,
+    workflow_review: Option<String>,
+    workflow_receipt: Option<(String, bool)>,
 }
 
 /// Những gì git nói về tệp review mà trường `review` trỏ tới.
@@ -427,6 +430,102 @@ struct ReviewEvidence {
 }
 
 const REVIEW_FORMAT: &str = ".agents/reviews/<ID>-<n>.md@<sha>";
+
+pub const REVIEW_CLASSES: &[&str] = &[
+    "try-except-scope",
+    "try-except-in-tests",
+    "silent-catch-or-bare-except",
+    "dead-code-and-unused",
+    "redundant-abstraction",
+    "function-naming-intent",
+    "function-naming-consistency",
+    "lint-bypass-directives",
+    "spec",
+    "security",
+    "scope",
+    "concurrency",
+    "other",
+];
+
+fn review_tag<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix(['-', '*']).unwrap_or(line).trim_start();
+    let line = line.trim_start_matches(['*', ' ', '\t']);
+    let value = line
+        .strip_prefix(key)?
+        .trim_start()
+        .trim_start_matches(['*', ' ', '\t'])
+        .trim_start();
+    value.strip_prefix(':').map(|v| {
+        v.trim_start()
+            .trim_start_matches(['*', ' ', '\t'])
+            .trim_end_matches(['*', ' ', '\t'])
+            .trim()
+    })
+}
+
+fn starts_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+fn blocker_line(line: &str) -> bool {
+    let line = line.trim_start();
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if (2..=6).contains(&hashes) && starts_word(line[hashes..].trim_start(), "blocker") {
+        return true;
+    }
+    let item = line.strip_prefix(['-', '*']).or_else(|| {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0)
+            .then(|| line[digits..].strip_prefix('.'))
+            .flatten()
+    });
+    item.is_some_and(|item| {
+        let item = item.trim_start();
+        item.starts_with("[blocker]") || starts_word(item.trim_start_matches('*'), "blocker")
+    })
+}
+
+fn check_verdict(path: &str, text: &str) -> Result<()> {
+    let mut verdict = None;
+    let mut blocker = false;
+    for line in text.lines() {
+        let line = line.to_lowercase();
+        if verdict.is_none()
+            && let Some(value) =
+                review_tag(&line, "verdict").or_else(|| review_tag(&line, "kết luận"))
+        {
+            verdict = ["đạt", "chưa đạt", "conflict", "pass", "fail"]
+                .into_iter()
+                .find(|word| starts_word(value, word));
+        }
+        blocker |= blocker_line(&line);
+        if let Some(value) = review_tag(&line, "class") {
+            let token = value.trim().trim_start_matches('`');
+            let end = token
+                .char_indices()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '-'))
+                .map_or(token.len(), |(i, _)| i);
+            let tag = &token[..end];
+            // token phải kết thúc bằng EOL, whitespace, backtick, comma, `)` hoặc `.`
+            let boundary = token[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, ' ' | '\t' | '`' | ',' | ')' | '.'));
+            if !boundary || !REVIEW_CLASSES.contains(&tag) {
+                bail!("không thể đặt ready: {path} có class không hợp lệ {tag:?}");
+            }
+        }
+    }
+    if !matches!(verdict, Some("pass" | "đạt")) {
+        bail!("không thể đặt ready: {path} cần dòng verdict: PASS (hoặc kết luận: ĐẠT)");
+    }
+    if blocker {
+        bail!("không thể đặt ready: {path} có Blocker nhưng verdict: PASS");
+    }
+    Ok(())
+}
 
 /// Tách `<tệp>@<sha>` ở token đầu của `review`; phần sau khoảng trắng là ghi chú tự do.
 fn parse_review(value: &str) -> Result<(&str, &str)> {
@@ -486,6 +585,14 @@ fn check_review(merged: &[(String, String)], snap: &GitSnapshot) -> Result<()> {
             ev.changed.join(", ")
         );
     }
+    if snap.require_verdict {
+        check_verdict(path, text)?;
+        if let Some(reference) = &snap.workflow_review
+            && parse_review(reference)? != (path, sha)
+        {
+            bail!("không thể đặt ready: {path}: review khác bản ghi PASS của workflow");
+        }
+    }
     Ok(())
 }
 
@@ -509,6 +616,11 @@ fn check_ready(merged: &[(String, String)], snap: Option<&GitSnapshot>) -> Resul
         bail!(
             "không thể đặt ready: head khai {head} không khớp HEAD thật {}",
             snap.head
+        );
+    }
+    if let Some((task_id, false)) = &snap.workflow_receipt {
+        bail!(
+            "không thể đặt ready: thiếu audit receipt hoặc receipt đã cũ cho {task_id} — chạy lại gate"
         );
     }
     check_review(merged, snap)
@@ -548,6 +660,7 @@ pub fn write_atomic_with(
 }
 
 fn do_update(
+    cfg: &crate::config::Config,
     store: &Store,
     git: &dyn Git,
     caller_terminal: Option<&str>,
@@ -597,6 +710,34 @@ fn do_update(
     }
     let snap = match req.worktree.as_deref() {
         Some(wt) if may_guard => {
+            let head = git.head(wt)?;
+            let workflow_run = store.task_runs(false)?.into_iter().rev().find(|run| {
+                run.state != "cancelled"
+                    && run.branch_entry.as_deref().map_or_else(
+                        || {
+                            crate::workflow::default_branch_entry(&run.repo_cwd, &run.task_id)
+                                == req.entry
+                        },
+                        |entry| entry == req.entry,
+                    )
+            });
+            let workflow_receipt = workflow_run
+                .as_ref()
+                .map(|run| -> Result<_> {
+                    let valid = store.audit_receipt(&run.task_id)?.is_some_and(|receipt| {
+                        (!cfg.workflow.block_lint_bypass || receipt.guard_ok)
+                            && receipt.gate_exit == 0
+                            && (receipt.head_sha == head
+                                || (git
+                                    .is_ancestor(wt, &receipt.head_sha, &head)
+                                    .unwrap_or(false)
+                                    && git
+                                        .changed_outside_agents(wt, &receipt.head_sha)
+                                        .is_ok_and(|files| files.is_empty())))
+                    });
+                    Ok((run.task_id.clone(), valid))
+                })
+                .transpose()?;
             // review mới trong lệnh, không thì giá trị đang có (đọc không khóa; so lại trong khóa)
             let review = match field(&req.fields, "review") {
                 Some(v) => Some(v.to_string()),
@@ -615,10 +756,17 @@ fn do_update(
                 None => None,
             };
             Some(GitSnapshot {
+                require_verdict: cfg.branches.require_verdict,
                 wt: wt.to_string(),
                 clean: git.is_clean(wt)?,
-                head: git.head(wt)?,
+                head,
                 review,
+                workflow_receipt,
+                workflow_review: if cfg.branches.require_verdict {
+                    workflow_run.and_then(|run| run.review_ref)
+                } else {
+                    None
+                },
             })
         }
         _ => None,
@@ -647,6 +795,7 @@ fn do_update(
 
 /// Cập nhật một mục có khóa, bảo vệ ready và ghi nhật ký (cả khi lỗi).
 pub fn update(
+    cfg: &crate::config::Config,
     store: &Store,
     git: &dyn Git,
     caller_terminal: Option<&str>,
@@ -654,7 +803,7 @@ pub fn update(
     timeout: Duration,
     now_ms: i64,
 ) -> Result<UpdateOutcome> {
-    let result = do_update(store, git, caller_terminal, req, timeout);
+    let result = do_update(cfg, store, git, caller_terminal, req, timeout);
     let detail = req
         .fields
         .iter()

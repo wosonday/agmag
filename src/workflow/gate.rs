@@ -5,6 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value as JsonValue;
 
 use crate::proc::{self, KillReport};
 
@@ -168,84 +171,384 @@ fn read_tail(mut reader: impl Read) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
-/// Added lint-bypass lines in JS/TS sources and any change to an ESLint config.
+/// Check lint suppressions, whole-file configs, and protected paths without reading blobs.
 pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
-    const BAD: [&str; 3] = ["eslint-disable", "@ts-ignore", "@ts-nocheck"];
-    const JS_TS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
+    lint_bypass_violations_with_files(diff, |_, _| None)
+}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Base,
+    Head,
+}
+
+/// Check a zero-context diff, looking up each side of section-scoped config changes.
+/// Suppression matching is textual, so a token inside a string literal also counts.
+pub fn lint_bypass_violations_with_files(
+    diff: &str,
+    mut file_at: impl FnMut(Side, &str) -> Option<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
-    let mut new_path: Option<String> = None;
-    let mut in_hunk = false;
-    let mut config_flagged = false;
+    let diff = diff.strip_prefix("diff --git ").unwrap_or(diff);
+    for file in diff.split("\ndiff --git ") {
+        let mut lines = file.lines().peekable();
+        let (mut old_path, mut new_path) =
+            diff_header_paths(lines.peek().copied().unwrap_or_default());
+        while let Some(line) = lines.next_if(|line| !line.starts_with("@@")) {
+            if let Some(rest) = line.strip_prefix("--- ") {
+                old_path = header_path(rest, "a/");
+            } else if let Some(rest) = line.strip_prefix("+++ ") {
+                new_path = header_path(rest, "b/");
+                break;
+            } else if let Some(rest) = line.strip_prefix("rename from ") {
+                old_path = decode_path(rest);
+            } else if let Some(rest) = line.strip_prefix("rename to ") {
+                new_path = decode_path(rest);
+            }
+        }
 
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            in_hunk = false;
-            let (old_path, new) = diff_header_paths(rest);
-            let old_cfg = old_path.as_deref().is_some_and(is_eslint_config);
-            let new_cfg = new != old_path && new.as_deref().is_some_and(is_eslint_config);
-            if old_cfg && let Some(path) = &old_path {
-                out.push(format!("{path}: ESLint config changed"));
+        let old = old_path.as_deref();
+        let new = new_path.as_deref();
+        for path in old.into_iter().chain(new.filter(|_| old != new)) {
+            if is_protected_path(path) {
+                out.push(format!("{path}: protected path changed"));
             }
-            if new_cfg && let Some(path) = &new {
-                out.push(format!("{path}: ESLint config changed"));
+            let config_violation = if is_whole_file_config(path) {
+                Some("lint/CI config changed")
+            } else {
+                scoped_config_violation(path, |side| {
+                    let side_path = match side {
+                        Side::Base => old,
+                        Side::Head => new,
+                    };
+                    side_path
+                        .filter(|&p| p == path)
+                        .and_then(|p| file_at(side, p))
+                })
+            };
+            if let Some(message) = config_violation {
+                out.push(format!("{path}: {message}"));
             }
-            new_path = new;
-            config_flagged = old_cfg || new_cfg;
-            continue;
         }
-        if in_hunk {
-            // Inside a hunk, `+++`/`---` are content, not paths.
-            if line.starts_with("@@") {
-                continue;
-            }
-            if line.starts_with('+')
-                && let Some(path) = &new_path
-                && JS_TS.iter().any(|ext| path.ends_with(ext))
-                && BAD.iter().any(|token| line.contains(token))
-            {
-                let text: String = line[1..].trim().chars().take(200).collect();
-                out.push(format!("{path}: {text}"));
-            }
-            continue;
-        }
-        if line.starts_with("@@") {
-            in_hunk = true;
-        } else if let Some(rest) = line.strip_prefix("--- ") {
-            if !config_flagged
-                && let Some(path) = header_path(rest, "a/")
-                && is_eslint_config(&path)
-            {
-                out.push(format!("{path}: ESLint config changed"));
-                config_flagged = true;
-            }
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            new_path = header_path(rest, "b/");
-            if !config_flagged
-                && let Some(path) = &new_path
-                && is_eslint_config(path)
-            {
-                out.push(format!("{path}: ESLint config changed"));
-                config_flagged = true;
-            }
-            // Real git output has a `@@` next, but tolerate header-only snippets.
-            in_hunk = true;
+        if let Some(path) = new_path {
+            scan_added_suppressions(&path, lines, &mut out);
         }
     }
     out
 }
 
+fn scan_added_suppressions<'a>(
+    path: &str,
+    lines: impl Iterator<Item = &'a str>,
+    out: &mut Vec<String>,
+) {
+    const BAD: [&str; 3] = ["eslint-disable", "@ts-ignore", "@ts-nocheck"];
+    const JS_TS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
+    let mut pending_cfg_attr = None;
+    for line in lines {
+        let Some(added) = line.strip_prefix('+') else {
+            if !line.starts_with(['-', '\\']) {
+                pending_cfg_attr = None;
+            }
+            continue;
+        };
+        let mut report = |line: &str| {
+            let text: String = line.trim().chars().take(200).collect();
+            out.push(format!("{path}: {text}"));
+        };
+        if path.ends_with(".rs") {
+            scan_rust_suppressions(added, &mut pending_cfg_attr, report);
+        } else if (JS_TS.iter().any(|ext| path.ends_with(ext))
+            && BAD.iter().any(|token| added.contains(token)))
+            || ((path.ends_with(".py") || path.ends_with(".pyi")) && has_python_suppression(added))
+        {
+            report(added);
+        }
+    }
+}
+
+pub fn commit_prefix_violations(task_id: &str, commits: &[(String, String, bool)]) -> Vec<String> {
+    let prefix = format!("{task_id}:");
+    commits
+        .iter()
+        .filter(|(_, subject, only_agents)| !only_agents && !subject.starts_with(&prefix))
+        .map(|(sha, _, _)| format!("commit {sha}: subject must start with '{prefix}'"))
+        .collect()
+}
+
+fn scoped_config_violation(
+    path: &str,
+    mut file_at: impl FnMut(Side) -> Option<String>,
+) -> Option<&'static str> {
+    let name = file_name(path);
+    let subtrees: &[&[&str]] = match name {
+        "Cargo.toml" => &[&["lints"], &["workspace", "lints"]],
+        "pyproject.toml" => &[
+            &["tool", "ruff"],
+            &["tool", "mypy"],
+            &["tool", "pyright"],
+            &["tool", "pytest"],
+        ],
+        "package.json" => &[],
+        _ => return None,
+    };
+    let base = file_at(Side::Base);
+    let head = file_at(Side::Head);
+    let changed = if name == "package.json" {
+        package_scripts_changed(base.as_deref(), head.as_deref())
+    } else if base != head {
+        protected_toml_changed(base.as_deref(), head.as_deref(), subtrees)
+    } else {
+        Some(false)
+    };
+    match changed {
+        Some(true) => Some("lint/CI config changed"),
+        None if base != head => Some("lint/CI config changed (unparseable)"),
+        _ => None,
+    }
+}
+
+fn protected_toml_changed(
+    base: Option<&str>,
+    head: Option<&str>,
+    paths: &[&[&str]],
+) -> Option<bool> {
+    let base = toml::from_str::<toml::Table>(base.unwrap_or_default()).ok()?;
+    let head = toml::from_str::<toml::Table>(head.unwrap_or_default()).ok()?;
+    Some(
+        paths
+            .iter()
+            .any(|path| toml_subtree(&base, path) != toml_subtree(&head, path)),
+    )
+}
+
+fn toml_subtree<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter()
+        .try_fold(table.get(*first)?, |value, key| value.get(*key))
+}
+
+const SCRIPT_KEYS: [&str; 5] = ["lint", "typecheck", "test", "verify", "check"];
+
+fn package_scripts_changed(base: Option<&str>, head: Option<&str>) -> Option<bool> {
+    let head = parse_package_json(head).ok()?;
+    let base = parse_package_json(base).ok()?;
+    let (head_has_duplicates, head_scripts) = head.protected_scripts();
+    Some(head_has_duplicates || head_scripts != base.protected_scripts().1)
+}
+
+fn parse_package_json(text: Option<&str>) -> serde_json::Result<PackageJson> {
+    let text = text.unwrap_or("{}");
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+type JsonMembers = Vec<(String, JsonValue)>;
+
+#[derive(Default)]
+struct PackageJson {
+    members: JsonMembers,
+    // The JSON maps in members collapse duplicates, so keep script entries in source order.
+    script_objects: Vec<JsonMembers>,
+}
+
+impl PackageJson {
+    fn protected_scripts(&self) -> (bool, [Option<&JsonValue>; SCRIPT_KEYS.len()]) {
+        let mut scripts = self
+            .members
+            .iter()
+            .rev()
+            .filter(|(key, _)| key == "scripts");
+        let effective = scripts.next();
+        let mut duplicate = scripts.next().is_some();
+        let mut values = [None; SCRIPT_KEYS.len()];
+        if effective.is_some_and(|(_, value)| value.is_object())
+            && let Some(entries) = self.script_objects.last()
+        {
+            for (key, value) in entries {
+                if let Some(index) = SCRIPT_KEYS.iter().position(|&protected| protected == key) {
+                    duplicate |= values[index].replace(value).is_some();
+                }
+            }
+        }
+        (duplicate, values)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct PackageVisitor;
+
+        impl<'de> Visitor<'de> for PackageVisitor {
+            type Value = PackageJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a package.json object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut package = PackageJson::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = if key == "scripts" {
+                        match map.next_value::<ScriptsMember>()? {
+                            ScriptsMember::Object(ScriptObject(entries)) => {
+                                let object = JsonValue::Object(entries.iter().cloned().collect());
+                                package.script_objects.push(entries);
+                                object
+                            }
+                            ScriptsMember::Other(value) => value,
+                        }
+                    } else {
+                        map.next_value()?
+                    };
+                    package.members.push((key, value));
+                }
+                Ok(package)
+            }
+        }
+
+        deserializer.deserialize_map(PackageVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScriptsMember {
+    Object(ScriptObject),
+    Other(JsonValue),
+}
+
+struct ScriptObject(JsonMembers);
+
+impl<'de> Deserialize<'de> for ScriptObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ScriptVisitor;
+
+        impl<'de> Visitor<'de> for ScriptVisitor {
+            type Value = ScriptObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object containing package scripts")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(ScriptObject(entries))
+            }
+        }
+
+        deserializer.deserialize_map(ScriptVisitor)
+    }
+}
+
+fn has_python_suppression(line: &str) -> bool {
+    line.split('#').skip(1).any(|comment| {
+        let comment = comment.trim_start();
+        let (directive, expected) = if let Some(rest) = comment
+            .strip_prefix("type:")
+            .or_else(|| comment.strip_prefix("pyright:"))
+        {
+            (rest, "ignore")
+        } else {
+            (comment.strip_prefix("ruff:").unwrap_or(comment), "noqa")
+        };
+        directive
+            .trim_start()
+            .split(|ch: char| !is_word_char(ch))
+            .next()
+            .is_some_and(|word| {
+                word == expected || expected == "noqa" && word.eq_ignore_ascii_case(expected)
+            })
+    })
+}
+
+fn scan_rust_suppressions<'a>(
+    line: &'a str,
+    pending_cfg_attr: &mut Option<&'a str>,
+    mut report: impl FnMut(&str),
+) {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+        // A new attribute starts: drop any unterminated pending state from an earlier line.
+        *pending_cfg_attr = None;
+    }
+    for (index, part) in line.split('#').enumerate() {
+        let mut arguments = part;
+        if index > 0
+            && let Some((name, body)) = part
+                .strip_prefix('!')
+                .unwrap_or(part)
+                .strip_prefix('[')
+                .and_then(|attribute| attribute.split_once('('))
+        {
+            match name.trim() {
+                "allow" | "expect" => report(line),
+                "cfg_attr" => {
+                    *pending_cfg_attr = Some(line);
+                    arguments = body;
+                }
+                _ => {}
+            }
+        }
+        if let Some(opening) = *pending_cfg_attr {
+            let closing = arguments.match_indices(']').find_map(|(index, _)| {
+                let before = arguments[..index].trim_end();
+                (before.is_empty() || before.ends_with(')')).then_some(index)
+            });
+            let body = &arguments[..closing.unwrap_or(arguments.len())];
+            let suppressed = body.match_indices('(').any(|(index, _)| {
+                let name = body[..index]
+                    .trim_end()
+                    .rsplit(|ch: char| !is_word_char(ch))
+                    .next();
+                matches!(name, Some("allow" | "expect"))
+            });
+            if suppressed {
+                report(opening);
+            }
+            if suppressed || closing.is_some() {
+                *pending_cfg_attr = None;
+            }
+        }
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 /// Path pair from a `diff --git a/<old> b/<new>` line, honouring C-quoted paths.
 fn diff_header_paths(rest: &str) -> (Option<String>, Option<String>) {
-    let rest = rest.trim_end();
     if rest.starts_with('"') {
-        let mut pos = 0;
-        let old = take_quoted_path(rest, &mut pos);
-        let new = take_quoted_path(rest, &mut pos);
+        let Some((old, end)) = unquote_path(rest) else {
+            return (None, None);
+        };
         return (
-            old.and_then(|path| path.strip_prefix("a/").map(str::to_string)),
-            new.and_then(|path| path.strip_prefix("b/").map(str::to_string)),
+            old.strip_prefix("a/").map(str::to_string),
+            header_path(rest[end..].trim_start_matches(' '), "b/"),
         );
+    }
+    if let Some((old, _)) = rest.split_once(" \"") {
+        return (
+            header_path(old, "a/"),
+            header_path(&rest[old.len() + 1..], "b/"),
+        );
+    }
+    // For equal paths, split at the midpoint even if the path itself contains " b/".
+    let middle = rest.len().saturating_sub(1) / 2;
+    if let (Some(old), Some(new)) = (rest.get(..middle), rest.get(middle..))
+        && let (Some(old), Some(new)) = (old.strip_prefix("a/"), new.strip_prefix(" b/"))
+        && old == new
+    {
+        return (Some(old.into()), Some(new.into()));
     }
     match rest.rsplit_once(" b/") {
         Some((old, new)) => (
@@ -259,21 +562,15 @@ fn diff_header_paths(rest: &str) -> (Option<String>, Option<String>) {
 /// `--- a/<path>` / `+++ b/<path>` header path; `/dev/null` and other sides yield None.
 fn header_path(rest: &str, side: &str) -> Option<String> {
     let rest = rest.trim_end_matches(['\t', '\r']);
-    let path = if rest.starts_with('"') {
-        unquote_path(rest)?.0
-    } else {
-        rest.to_string()
-    };
-    path.strip_prefix(side).map(str::to_string)
+    decode_path(rest)?.strip_prefix(side).map(str::to_string)
 }
 
-fn take_quoted_path(s: &str, pos: &mut usize) -> Option<String> {
-    while s.as_bytes().get(*pos) == Some(&b' ') {
-        *pos += 1;
+fn decode_path(path: &str) -> Option<String> {
+    if path.starts_with('"') {
+        unquote_path(path).map(|(path, _)| path)
+    } else {
+        Some(path.into())
     }
-    let (path, consumed) = unquote_path(&s[*pos..])?;
-    *pos += consumed;
-    Some(path)
 }
 
 /// Decode a git C-quoted path such as `"b/src/\303\251.ts"` into its UTF-8 text.
@@ -322,8 +619,29 @@ fn unquote_path(quoted: &str) -> Option<(String, usize)> {
     None
 }
 
-fn is_eslint_config(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_whole_file_config(path: &str) -> bool {
+    let name = file_name(path);
     (name.starts_with("eslint.config.") && name.len() > "eslint.config.".len())
         || name.starts_with(".eslintrc")
+        || (name.starts_with("tsconfig") && name.ends_with(".json"))
+        || matches!(
+            name,
+            "ruff.toml"
+                | ".ruff.toml"
+                | "clippy.toml"
+                | ".clippy.toml"
+                | "rustfmt.toml"
+                | ".rustfmt.toml"
+        )
+        || path.strip_prefix(".github/workflows/").is_some_and(|file| {
+            !file.contains('/') && (file.ends_with(".yml") || file.ends_with(".yaml"))
+        })
+}
+
+fn is_protected_path(path: &str) -> bool {
+    path.starts_with(".agents/memory/published/") || path.starts_with(".ua/")
 }

@@ -271,7 +271,7 @@ pub fn branch_set(
     pairs: &[String],
     worktree: Option<&str>,
     json_out: bool,
-    now_ms: i64,
+    cfg: &Config,
 ) -> Result<()> {
     let mut fields = Vec::new();
     for p in pairs {
@@ -287,12 +287,13 @@ pub fn branch_set(
         worktree: worktree.map(str::to_string),
     };
     let out = agmag::branches::update(
+        cfg,
         store,
         &GitCli,
         hc_terminal().as_deref(),
         &req,
         agmag::branches::LOCK_TIMEOUT,
-        now_ms,
+        crate::now_ms(),
     )?;
     if json_out {
         return print_json(&out);

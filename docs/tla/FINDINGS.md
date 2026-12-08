@@ -175,6 +175,91 @@ No lock fix, runtime dependency, branch, commit or release change is included.
 The passing Rust tests intentionally freeze unsafe behavior pending the CEO's
 decision; they are not evidence that the lock is safe.
 
+## 0.10.2: OS file lock
+
+Task 2 models the approved Task 1 algorithm, not the retired directory
+protocol above. No Rust code or other task's model/test is changed here.
+`BranchesLock.tla` remains unchanged as the historical F1/F2/F3 record.
+
+### Checks and bounds
+
+Tool: **TLC 2026.12.06.053005, revision ee917f6**, Temurin **21.0.13.1**,
+Windows 11, the same jar/hash identified above. One worker, seed 1,
+fingerprint polynomial 0. Three one-shot writers, at most one crash per
+writer, one external lock-file replacement (identity 0 -> 1), at most
+three writes. Non-crash actions have per-action weak fairness; permanent
+pauses and infinite external replacement loops are not progress assumptions.
+Pauses of arbitrary finite duration are represented by stuttering.
+
+The [README recipe](README.md#0102-os-file-lock) creates separate override
+configs/logs and asserts exit status and the named diagnostic. Properties
+were written in the default config first; running it before the model
+existed failed with TLC exit 150 (missing module). Both implemented controls
+then passed; mutations verify that passing properties detect removed defenses.
+
+| Configuration / check | Result | Generated | Distinct visited | Depth / trace states |
+| --- | --- | ---: | ---: | --- |
+| `TIMEOUTS = TRUE`: `TypeOK`, `Mutex`, `NoLostUpdate`, `WaitingWritersFinish` | pass, exit 0 | 46,261 | 15,840 | depth 23 |
+| `TIMEOUTS = FALSE`: same checks plus `CrashFreesLock` | pass, exit 0 | 28,067 | 10,336 | depth 23 |
+| `MUT_NO_IDENTITY_CHECK`: `Mutex` | detected, exit 12 | 8,468 | 2,975 | 10 trace states |
+| `MUT_NO_CRASH_RELEASE`, `TIMEOUTS = FALSE`: `CrashFreesLock` | detected, exit 13 | 18,975 | 6,511 | 12 states + stuttering; depth 23 |
+
+Counts include Init. Passing runs exhausted their queues and completed all
+temporal branches. The safety trace is one-worker breadth-first; liveness
+witnesses need not be shortest and may vary with temporal-check timing.
+Complete logs/configs are under
+`tempfile.gettempdir()/opencode/branches-file-lock` on the run host.
+
+The identity mutant opens file 0, replaces the path with file 1, locks and
+accepts file 0 without checking identity, then lets a second writer lock
+and accept file 1. Both are in CS: `Mutex` intentionally counts writers
+across *all* identities. The control instead releases the stale handle and
+reopens the path before entering CS.
+
+The crash mutant leaves a kernel lock held by a crashed writer. A live
+opened waiter then stutters forever: its `TryLock` is disabled, not unfairly
+skipped. Timeouts are disabled so giving up cannot hide the failure.
+`holderCrashed` records actual holder crashes; `CrashFreesLock` requires each
+surviving waiter thereafter to reach CS or finish. A waiter may itself
+crash; if every waiter crashes there is no remaining live progress promise.
+This does not assume that crashes eventually occur.
+
+### F1, F2 and F3 disposition
+
+The approved OS file-lock protocol closes the three directory-lock defects:
+
+- **F1 closed:** there is no TTL or stale reclaim. A paused holder keeps
+  its kernel lock; another writer cannot enter and invalidate its snapshot.
+- **F2 closed:** the lock file is never deleted or renamed by agm. There
+  is no owner-publication or reclaim-rename gap. On Unix, identity checking
+  rejects a file opened before an allowed external replacement.
+- **F3 closed structurally:** there is no directory-owner publication to
+  fail with `NotFound`, and acquisition recreates the parent on each retry.
+  TLC abstracts successful opens and identity retry; it does **not** verify
+  real filesystem errors or the Rust parent-recreation implementation.
+
+These are bounded protocol results, not an unbounded proof or independent
+verification of the platform's kernel locking semantics. Deleting/replacing
+a lock file while held remains **unsupported**: Windows share mode blocks
+it, while Unix cannot prevent an external unlink. `Replace` is present in
+the model only while no kernel lock is held. The finite replacement bound
+excludes adversarial endless replacements that weak fairness cannot cure.
+
+Accepted deployment residuals:
+
+- WSL and native Windows locks on `/mnt/*` **do not interlock**. Do not use
+  both to update the same BRANCHES.md concurrently.
+- agm 0.9 / 0.10.1 directory locks **do not interlock** with 0.10.2 file
+  locks. **Stop every agm before installing**, including daemon, TUI,
+  board and every `agm mcp`.
+
+Windows gates passed: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, and
+`cargo test --offline --no-fail-fast`: **1,391 passed**, zero failed,
+one pre-existing ignored fixture. No Rust tests added or removed: this
+task adds four protocol-property checks and two mutation sensitivity checks.
+Existing LF endings are preserved. WSL gates were not run in this lane.
+
 ## Managed rotation
 
 Task 4 models `src/rotation.rs` without changing production code. The

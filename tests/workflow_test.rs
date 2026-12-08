@@ -124,6 +124,14 @@ impl Hc for WfHc {
 
     fn kill(&self, address: &str) -> Result<()> {
         self.calls.borrow_mut().push(format!("kill {address}"));
+        if let Some(terminal) = self
+            .terminals
+            .borrow_mut()
+            .iter_mut()
+            .find(|terminal| terminal["address"] == address)
+        {
+            terminal["state"] = json!("finished");
+        }
         Ok(())
     }
 
@@ -2684,7 +2692,7 @@ fn lifecycle_cex_attention_does_not_progress_reproduces() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
+fn crash_before_reviewer_retirement_retires_on_restart() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.pass_gate()?;
     f.git
@@ -2692,8 +2700,9 @@ fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
         .replace("abcdef0123456789abcdef0123456789abcdef01".into());
     let verdict = stage_message(&f.store, "t2", "PASS", "review passed")?;
     let mut row = f.row()?;
-    // Crash snapshot: regate_review saved gate_checking, before retire_stage.
+    // Crash snapshot: regate_review saved gate_checking, before draining retirement.
     row.state = "gate_checking".into();
+    row.retire_pending = row.stage_terminal.clone();
     row.msg_seen_id = verdict;
     row.review_ref = Some(format!(
         ".agents/reviews/abc-1.md@{}",
@@ -2707,9 +2716,100 @@ fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
     f.tick()?;
     assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
     assert_eq!(f.store.terminal("t3")?.unwrap().state, "live");
-    // L4: restart forgot the retirement continuation; both reviewers are live.
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "finished");
+    assert_eq!(f.row()?.retire_pending, None);
+    let calls = f.hc.calls.borrow();
+    let kill = calls.iter().position(|call| call == "kill t2").unwrap();
+    let spawn = calls
+        .iter()
+        .position(|call| call.contains("wf-abc-r3"))
+        .unwrap();
+    assert!(kill < spawn);
+    Ok(())
+}
+
+#[test]
+fn drain_retire_twice_kills_once() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "PASS", "review passed")?;
+    // Interrupt reconciliation after the host kill and before the local terminal update.
+    f.store.conn().execute_batch(
+        "CREATE TEMP TRIGGER crash_retire BEFORE UPDATE OF state ON terminals
+         WHEN NEW.address = 't2' AND NEW.state = 'finished'
+         BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
+    )?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.retire_pending.as_deref(), Some("t2"));
+
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+    assert_eq!(f.row()?.retire_pending.as_deref(), Some("t2"));
+
+    f.store.conn().execute_batch("DROP TRIGGER crash_retire;")?;
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "finished");
+    assert_eq!(f.row()?.retire_pending, None);
+    assert_eq!(
+        f.hc.calls
+            .borrow()
+            .iter()
+            .filter(|call| *call == "kill t2")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn retire_pending_claude_reviewer_opens_inbox_not_kill() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.hc.apps.insert("reviewer".into(), "claude-code".into());
+    f.pass_gate()?;
+    let mut row = f.row()?;
+    row.state = "ready".into();
+    row.retire_pending = row.stage_terminal.clone();
+    assert!(f.store.cas_task_run(&row, "reviewing")?);
+    // A crash after opening the inbox item but before clearing the intent must be safe to replay.
+    f.store.conn().execute_batch(
+        "CREATE TEMP TRIGGER crash_retire BEFORE UPDATE OF retire_pending ON task_runs
+         WHEN OLD.retire_pending IS NOT NULL AND NEW.retire_pending IS NULL
+         BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
+    )?;
+    f.tick()?;
+    assert_eq!(f.row()?.retire_pending.as_deref(), Some("t2"));
+    let manual_id = f
+        .store
+        .inbox(true)?
+        .into_iter()
+        .find(|item| item.kind.as_deref() == Some("retire_manual"))
+        .expect("manual retirement was published before clearing the intent")
+        .id;
+    f.store.conn().execute_batch("DROP TRIGGER crash_retire;")?;
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+
+    assert_eq!(f.row()?.retire_pending, None);
     assert_eq!(f.store.terminal("t2")?.unwrap().state, "live");
-    assert!(!f.hc.calls.borrow().iter().any(|call| call == "kill t2"));
+    assert!(
+        f.hc.calls
+            .borrow()
+            .iter()
+            .all(|call| !call.starts_with("kill "))
+    );
+    let items: Vec<_> = f
+        .store
+        .inbox(true)?
+        .into_iter()
+        .filter(|item| item.kind.as_deref() == Some("retire_manual"))
+        .collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, manual_id);
+    assert_eq!(items[0].source, "workflow");
+    assert_eq!(items[0].terminal, None);
+    assert!(items[0].text.contains("abc") && items[0].text.contains("t2"));
     Ok(())
 }
 

@@ -49,22 +49,22 @@ impl Engine {
         if !policy::enabled(store)? {
             return Ok(());
         }
-        let runs = store.task_runs(true)?;
+        let runs = store.task_runs_for_tick()?;
         self.pending.retain(|id, _| {
             runs.iter()
                 .any(|r| &r.task_id == id && r.state == "gate_checking")
         });
         for mut run in runs {
-            let result = if run.state == "gate_checking" {
-                self.check_gate(cfg, git, &mut run).and_then(|outcome| {
-                    if let Some(outcome) = outcome {
+            let result = drain_retire(store, cfg, hc, &mut run, now).and_then(|()| {
+                if run.state == "gate_checking" {
+                    if let Some(outcome) = self.check_gate(cfg, git, &mut run)? {
                         apply_gate_outcome(store, cfg, hc, git, &mut run, outcome, now)?;
                     }
                     Ok(())
-                })
-            } else {
-                advance(store, cfg, hc, git, &mut run, now)
-            };
+                } else {
+                    advance(store, cfg, hc, git, &mut run, now)
+                }
+            });
             if let Err(err) = result {
                 if let Some(busy) = err.downcast_ref::<actions::MachineBusy>() {
                     record_resource_wait(store, &run, busy, now)?;
@@ -543,8 +543,9 @@ fn review_pass(
         prepare_spawn(store, run, "docs")?;
         run.state = "spawning".into();
     }
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, "reviewing", now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         if run.state == "spawning" {
             attempt_spawn(store, cfg, hc, run, None, now)?;
         } else {
@@ -562,8 +563,9 @@ fn regate_review(
     now: i64,
 ) -> Result<()> {
     run.state = "gate_checking".into();
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, "reviewing", now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         store.log_action(
             WORKFLOW_ACTOR,
             "workflow_review",
@@ -593,10 +595,11 @@ fn review_fail(
     } else {
         run.state = "queued".into();
     }
+    run.retire_pending = run.stage_terminal.clone();
     if !save_stage(store, run, "reviewing", now)? {
         return Ok(());
     }
-    retire_stage(store, cfg, hc, run, now)?;
+    drain_retire(store, cfg, hc, run, now)?;
     if capped {
         return publish_attention(store, hc, run, limit_reason, now);
     }
@@ -617,8 +620,9 @@ fn finish_docs(
     }
     run.docs_done = true;
     run.state = "gate_checking".into();
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, "docs_updating", now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         store.log_action(
             WORKFLOW_ACTOR,
             "workflow_docs",
@@ -654,8 +658,9 @@ fn finalize_ready(
         });
         run.state = "ready".into();
     }
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, &stage, now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         if dirty {
             publish_attention(store, hc, run, &reason, now)?;
         } else {
@@ -665,10 +670,33 @@ fn finalize_ready(
     Ok(())
 }
 
-fn retire_stage(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i64) -> Result<()> {
-    if let Some(address) = &run.stage_terminal {
+fn drain_retire(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    let Some(address) = run.retire_pending.as_deref() else {
+        return Ok(());
+    };
+    if store.terminal(address)?.is_some_and(|t| {
+        t.address == address && t.state == "live" && t.app.as_deref() != Some("opencode")
+    }) {
+        let text = format!(
+            "workflow {}: retire terminal {address} manually",
+            run.task_id
+        );
+        // The inbox deduplicates open items with the same source, terminal and text.
+        store.open_inbox(None, "workflow", Some("retire_manual"), &text, now)?;
+    } else {
         retire(store, cfg, hc, address, now)?;
     }
+    ensure!(
+        store.clear_retire_pending(&run.task_id, &run.state, address)?,
+        "workflow state or retirement changed while retiring {address}"
+    );
+    run.retire_pending = None;
     Ok(())
 }
 

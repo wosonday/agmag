@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
@@ -20,7 +20,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -163,6 +163,18 @@ impl Store {
                     conn.execute_batch(include_str!("schema_v11.sql"))?;
                 }
                 conn.execute_batch("PRAGMA user_version = 11;")?;
+            }
+            if version < 12 {
+                for sql in include_str!("schema_v12.sql").lines() {
+                    let (column, _) = sql
+                        .strip_prefix("ALTER TABLE task_runs ADD COLUMN ")
+                        .and_then(|def| def.split_once(' '))
+                        .context("invalid schema v12 column migration")?;
+                    if !Self::column_exists(&conn, "task_runs", column)? {
+                        conn.execute_batch(sql)?;
+                    }
+                }
+                conn.execute_batch("PRAGMA user_version = 12;")?;
             }
             Ok(())
         };

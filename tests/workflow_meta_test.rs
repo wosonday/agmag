@@ -947,9 +947,38 @@ fn setup_cfg_mypy_section_change_is_blocked() {
 
 #[test]
 fn setup_cfg_metadata_change_passes() {
-    let base = "[mypy]\nstrict = true\n[metadata]\nname = app\n[mypyx]\nvalue = old\n";
-    let head = base.replace("app", "new").replace("old", "new");
+    let base = "[mypy]\nstrict = true\n[metadata]\nname = app\n[mypyx]\nvalue = old\n[options]\ninstall_requires =\n    pkg>=1\n[isort]\nprofile = black\n";
+    let head = base
+        .replace("app", "new")
+        .replace("old", "new")
+        .replace("pkg>=1", "pkg>=1\n    other[extra]>=2")
+        .replace("black", "google");
     assert!(scoped_replacement("setup.cfg", base, &head).is_empty());
+}
+
+#[test]
+fn ini_python_line_separators_fail_closed() {
+    for sep in [
+        "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\u{0085}", "\u{2028}", "\u{2029}",
+    ] {
+        let base = "[metadata]\nname = app\n";
+        let head = format!("[metadata]\nname = app{sep}[tool:pytest]{sep}addopts = -k x\n");
+        assert_eq!(
+            scoped_replacement("setup.cfg", base, &head),
+            ["setup.cfg: lint/CI config changed (unparseable)"],
+            "{sep:?}"
+        );
+        let base = "[pytest]\naddopts = --strict-markers\n";
+        let head = format!("[pytest]\naddopts = --strict-markers\n# note{sep}addopts = -k x\n");
+        assert_eq!(
+            scoped_replacement("tox.ini", base, &head),
+            ["tox.ini: lint/CI config changed (unparseable)"],
+            "{sep:?}"
+        );
+    }
+    // boundary: a tab inside a value is not a line separator
+    let base = "[metadata]\nname = app\n";
+    assert!(scoped_replacement("setup.cfg", base, "[metadata]\nname =\tapp2\n").is_empty());
 }
 
 #[test]
@@ -1545,8 +1574,8 @@ fn lint_bypass_allows_non_verification_scripts() {
         r#"{"name":"app","scripts":{}}"#,
         r#"{"name":"app","scripts":{"build":"tsc","build":"node build.js"}}"#,
         r#"{"name":"app","scripts":{"li\"nt":"tsc"}}"#,
-        r#"{"name":"app","scripts":{},"scr\"ipts":{"lint":"run"}}"#,
-        r#"{"name":"app","scripts":{},"config":{"scripts":{"lint":"run","lint":"other"}}}"#,
+        r#"{"name":"app","scr\"ipts":{"lint":"run"}}"#,
+        r#"{"name":"app","config":{"scripts":{"lint":"run","lint":"other"}}}"#,
     ] {
         assert!(scoped_replacement(path, base, head).is_empty(), "{head}");
         assert!(scoped_replacement(path, head, base).is_empty(), "{head}");

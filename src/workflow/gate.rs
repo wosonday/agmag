@@ -439,6 +439,12 @@ fn protected_ini_sections(name: &str, text: Option<&str>) -> Option<Vec<Vec<Stri
     if text.contains('\u{fffd}') {
         return None;
     }
+    // Python's `str.splitlines()` (pytest's iniconfig) also breaks on these; fail closed on them.
+    if text.contains([
+        '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{0085}', '\u{2028}', '\u{2029}',
+    ]) {
+        return None;
+    }
     let text = text
         .strip_prefix('\u{feff}')
         .unwrap_or(text)

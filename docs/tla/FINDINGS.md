@@ -174,3 +174,150 @@ atomic; separate syscall races and other limits are listed in README.
 No lock fix, runtime dependency, branch, commit or release change is included.
 The passing Rust tests intentionally freeze unsafe behavior pending the CEO's
 decision; they are not evidence that the lock is safe.
+
+## Managed rotation
+
+Task 4 models `src/rotation.rs` without changing production code. The
+checked-in default configuration intentionally fails `OneRotationPerTerminal`.
+The requested properties are not all true of today's implementation.
+CEO disposition is required before any fix or contract change.
+
+### Model and checks
+
+`ManagedRotation.tla` bounds one source terminal to OpenCode, Claude Code
+or Codex, two one-shot rotation rows (automatic/manual), deadline 2 and one
+crash. Rows/files/external terminals survive restart. Fairness covers each
+row's Tick and the clock, not idle transitions or eventual free capacity.
+The README gives the source mapping, exclusions and executable isolated
+configuration/mutation recipe. Tool: TLC **2026.12.06.053005 (ee917f6)**,
+Temurin **21.0.13.1**, Windows 11, the same jar identified above.
+
+Safety counts are one-worker breadth-first prefixes including Init.
+Liveness prefixes/lassos are not necessarily shortest and TLC may stop at an
+intermediate temporal check with states still queued. A passing check below
+means the complete bounded graph was exhausted, not an unbounded proof.
+
+| Check (README recipe) | Result | Trace states / graph depth | Distinct states visited |
+| --- | --- | ---: | ---: |
+| `current-safe`: kill, handoff and single-successor invariants | pass | depth 31 | 254,534 |
+| `current-recovery`: `CrashRecoveryCompletes` | pass | depth 31 | 254,534 |
+| `current-mutex`: `OneRotationPerTerminal` | violated (R1), exit 12 | 6 | 355 |
+| `current-finish`: `RotationsFinish` | violated, exit 13 | 9, loop to 8; depth 12 | 13,267 |
+| `cancelled`: `CancelledFinishes` | violated (R2), exit 13 | 15, loop to 14; depth 15 | 16,288 |
+| `pending`: `PendingAdvances` | violated (R3), exit 13 | 10, loop to 5; depth 16 | 16,772 |
+| `interactive-block`: `InteractiveReadyAdvances` | violated (R4), exit 13 | 11, loop to 10; depth 15 | 14,002 |
+| `opencode-block`: `OpenCodeRequestAdvances` | violated (R5), exit 13 | 16, loop to 11; depth 12 | 6,144 |
+| `control`: all four safety invariants, atomic start/stable environment | pass | depth 27 | 5,755 |
+| `control-live`: recovery and finishing, same control | pass | depth 27 | 5,755 |
+| `kill`: `MUT_KILL_INTERACTIVE` | detected, exit 12 | 8 | 420 |
+| `duplicate`: unchecked start | detected, exit 12 | 4 | 43 |
+| `handoff`: `MUT_SKIP_HANDOFF` | detected, exit 12 | 8 | 447 |
+| `recovery`: `MUT_REOPEN_ON_RECOVERY` | detected, exit 12 | 13 | 1,530 |
+| `timeout`: `MUT_NO_LINK_TIMEOUT` | detected, exit 13 | 13 + stuttering; depth 27 | 5,161 |
+
+These temporal prefixes/counts are from the completed long-limit run;
+intermediate temporal-check timing and lasso selection can vary on rerun.
+Complete safety/recovery runs each generated **1,537,978** states; the
+stable controls each generated **22,289**. Logs/configs are in the README's
+`opencode/managed-rotation` temporary directory on the run host.
+
+### R1 — concurrent `start` calls can insert two active rows
+
+`start` checks `SELECT EXISTS` and later inserts without a transaction or
+uniqueness constraint covering active rotations. A manual call can check
+while no row exists, pause before INSERT, and resume after the daemon has
+inserted its own row. Both return `true`, leaving two `pending` rotations
+for the same source.
+
+TLC: open source → check automatic → check manual → insert automatic →
+insert manual. `OneRotationPerTerminal` fails in **6 states**.
+
+Rust: `rotation_cex_concurrent_start_reproduces` uses two real SQLite
+connections and a bounded busy-handler/channel schedule. A writer blocks
+the manual call's INSERT *after* its empty SELECT; the daemon-style call
+inserts before the writer commits. Both calls succeed and the count is 2.
+There are no timing sleeps or production hooks.
+
+### R2 — cancellation is outside the requested finishing outcomes
+
+An automatic interactive rotation becomes `pending` while the agent is
+busy; context then falls below the warning threshold. Tick persists
+`cancelled`, which active-row queries never revisit. This is a terminal
+outcome in the implementation, but not one of the plan's required
+`done`/`failed`/`needs_attention` outcomes. `RotationsFinish` therefore fails.
+This is a **contract mismatch**, not a claim that cancellation is unsafe.
+
+Rust: `rotation_cex_cancelled_outcome_reproduces` drops context after the
+initial pending tick, ticks twice, and observes stable `cancelled` with no
+external calls. The isolated `CancelledFinishes` diagnostic excludes
+unrelated infinite waits; atomic start is a diagnostic control only.
+
+### R3 — busy `pending` has no overall timeout
+
+A live agent that stays busy leaves its row in `pending` indefinitely.
+The handoff timeout starts only after the request is sent; fair daemon
+ticks and advancing time do not force the agent to become idle. This also
+applies to indefinitely blocked interactive pre-request checks.
+
+Rust: `rotation_cex_busy_pending_reproduces` ticks a managed busy Codex
+source beyond twice the configured handoff timeout. It remains `pending`
+without sending, killing or spawning.
+
+### R4 — interactive `handoff_ready` can wait forever for capacity
+
+A valid handoff can reach `handoff_ready` and then hit provider/machine
+backpressure. That state has no overall timeout; handoff and link deadlines
+do not terminate this wait. The liveness contract needs an environmental
+assumption or an explicitly approved timeout policy.
+
+Rust: `rotation_cex_interactive_spawn_block_reproduces` sends the request,
+writes a valid row-specific Claude handoff and advances the agent turn.
+Machine pressure blocks spawning. Ticks beyond both configured deadlines
+still leave `handoff_ready`, and no successor is opened.
+
+### R5 — OpenCode's ready-but-blocked request bypasses timeout failure
+
+In `requested`, an advanced idle turn enters `verify_and_respawn` even
+after the handoff timeout. With a clean worktree and committed task log,
+`check_spawn_health` returning `MachineBusy` returns `Ok(())` before any
+timeout fallback, kill or state transition. A permanently blocked ready
+request can therefore remain `requested` forever.
+
+Rust: `rotation_cex_opencode_spawn_block_reproduces` provides a clean,
+committed handoff and persistent machine pressure, then ticks beyond twice
+the deadline. The row remains `requested`, the source stays live and no
+external calls occur.
+
+### Passing defenses and mutation sensitivity
+
+- `NeverKillInteractive` abstracts both forbidden destructive operations
+  (kill/interrupt). The interactive path has neither; the mutation
+  destructively retires an interactive source before spawning.
+- `SuccessorAfterHandoff` records row-specific validation before opening.
+  Interactive validation means `is_handoff_ready`; OpenCode uses the
+  existing committed-task-log protocol instead. The mutation skips only
+  interactive validation and is detected even with a missing/wrong-ID file.
+- `NoOrphanAfterCrash` checks at most one external successor per row;
+  `CrashRecoveryCompletes` separately checks that an interrupted operation
+  resumes/fails rather than waiting forever. The mutation returns an
+  interrupted interactive spawn to `handoff_ready` and opens a second
+  successor. Production recovery instead adopts the labeled terminal or
+  stops for attention. This is not a guarantee that every successor is
+  linked or automatically cleaned up.
+- Atomic-start, stable-environment controls pass all five requested
+  properties. Removing the busy guard (`StartMode = "unchecked"`) detects
+  duplicate rotation rows; removing the link timeout detects an indefinite
+  `awaiting_link`. These controls isolate sensitivity from R1–R5, and are
+  **not** a corrected production protocol.
+
+The five real counterexamples were first run with assertions of the desired
+guarantees: **5 failed**. Their final assertions preserve today's behavior:
+**5 pass**. Synthetic mutation traces are not claimed as real production
+counterexamples. No `src/`, dependencies, release metadata or other task's
+models/tests were changed.
+
+Windows gates: `cargo fmt --check` and
+`cargo clippy --all-targets -- -D warnings` passed;
+`cargo test --offline --no-fail-fast` passed **1,382 tests**, with the one
+pre-existing ignored fixture unchanged. All 48 rotation tests passed.
+Existing LF endings were preserved. WSL was not run in this lane.

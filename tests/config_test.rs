@@ -415,6 +415,7 @@ fn workflow_defaults_when_section_missing() {
     assert_eq!(w.docs_template, "");
     assert_eq!(w.default_gate, "");
     assert!(w.block_lint_bypass);
+    assert!(!w.require_commit_prefix);
     assert!(w.retire_workers);
     assert_eq!(w.max_review_rounds, 3);
     assert_eq!(w.stage_timeout_min, 120);
@@ -431,6 +432,14 @@ fn workflow_gate_allow_defaults_for_builtin_and_old_config() {
     let workflow = Config::load(&path).unwrap().workflow;
     assert!(workflow.gate_allow.is_empty());
     assert_eq!(workflow.default_gate, "echo old");
+}
+
+#[test]
+fn workflow_parses_commit_prefix_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[workflow]\nrequire_commit_prefix = true\n").unwrap();
+    assert!(Config::load(&path).unwrap().workflow.require_commit_prefix);
 }
 
 #[test]

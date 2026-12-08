@@ -13,7 +13,10 @@ use crate::hc::{Hc, HcFailure, terminal_row_from};
 use crate::policy;
 use crate::store::{Store, TaskRun};
 
-use super::gate::{GateExec, GateJob, GateOutcome, lint_bypass_violations};
+use super::gate::{
+    GateExec, GateJob, GateOutcome, Side, commit_prefix_violations,
+    lint_bypass_violations_with_files,
+};
 use super::gate_feedback;
 use super::{
     FINAL_STATES, GateShell, TaskMeta, Tier, gate_preflight_for, parse_task_file,
@@ -103,8 +106,31 @@ impl Engine {
             }));
         }
         if cfg.workflow.block_lint_bypass {
-            let violations =
-                lint_bypass_violations(&git.diff_since(&run.worktree_path, &run.base_sha)?);
+            let cwd = &run.worktree_path;
+            let diff = git.diff_since(cwd, &run.base_sha)?;
+            let mut file_error = None;
+            let mut violations = lint_bypass_violations_with_files(&diff, |side, path| {
+                let rev = match side {
+                    Side::Base => run.base_sha.as_str(),
+                    Side::Head => "HEAD",
+                };
+                match git.file_at_rev(cwd, rev, path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        file_error.get_or_insert(err);
+                        None
+                    }
+                }
+            });
+            if let Some(err) = file_error {
+                return Err(err);
+            }
+            if cfg.workflow.require_commit_prefix {
+                violations.extend(commit_prefix_violations(
+                    &run.task_id,
+                    &git.subjects_since(cwd, &run.base_sha)?,
+                ));
+            }
             if !violations.is_empty() {
                 return Ok(Some(GateOutcome {
                     ok: false,

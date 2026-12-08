@@ -133,6 +133,8 @@ impl Hc for WfHc {
     }
 }
 
+const WORKFLOW_BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
 struct WfGit {
     clean: Cell<bool>,
     diff: RefCell<String>,
@@ -140,6 +142,8 @@ struct WfGit {
     head_on_clean_check: RefCell<Option<String>>,
     outside: RefCell<Result<Vec<String>, String>>,
     files_at_head: RefCell<HashMap<String, String>>,
+    files_at_base: RefCell<HashMap<String, String>>,
+    subjects: RefCell<Vec<(String, String, bool)>>,
     branch: RefCell<String>,
     worktree_adds: RefCell<Vec<(String, String, String, String)>>,
 }
@@ -149,10 +153,12 @@ impl Default for WfGit {
         Self {
             clean: Cell::new(true),
             diff: RefCell::new(String::new()),
-            head: RefCell::new("0123456789abcdef0123456789abcdef01234567".into()),
+            head: RefCell::new(WORKFLOW_BASE_SHA.into()),
             head_on_clean_check: RefCell::new(None),
             outside: RefCell::new(Ok(vec!["src/lib.rs".into()])),
             files_at_head: RefCell::new(HashMap::new()),
+            files_at_base: RefCell::new(HashMap::new()),
+            subjects: RefCell::new(Vec::new()),
             branch: RefCell::new("feat/abc".into()),
             worktree_adds: RefCell::new(Vec::new()),
         }
@@ -205,6 +211,17 @@ impl Git for WfGit {
     }
     fn diff_since(&self, _cwd: &str, _base: &str) -> Result<String> {
         Ok(self.diff.borrow().clone())
+    }
+    fn file_at_rev(&self, cwd: &str, rev: &str, path: &str) -> Result<Option<String>> {
+        match rev {
+            WORKFLOW_BASE_SHA => Ok(self.files_at_base.borrow().get(path).cloned()),
+            "HEAD" => self.file_at_head(cwd, path),
+            _ => bail!("unexpected revision {rev}"),
+        }
+    }
+    fn subjects_since(&self, _cwd: &str, base: &str) -> Result<Vec<(String, String, bool)>> {
+        assert_eq!(base, WORKFLOW_BASE_SHA);
+        Ok(self.subjects.borrow().clone())
     }
 }
 
@@ -1514,7 +1531,63 @@ fn eslint_disable_blocked_with_zero_llm_tokens() -> Result<()> {
 fn block_lint_bypass_false_skips_scan() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.cfg.workflow.block_lint_bypass = false;
+    f.cfg.workflow.require_commit_prefix = true;
     f.git.diff.replace(LINT_BYPASS_DIFF.into());
+    f.git
+        .subjects
+        .borrow_mut()
+        .push(("bad".into(), "no prefix".into(), false));
+    f.enter_gate()?;
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn config_tampering_and_bad_commit_prefix_stop_before_the_gate_command() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.require_commit_prefix = true;
+    f.git.diff.replace(
+        "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -2 +2 @@\n-dead_code = 'deny'\n+dead_code = 'allow'\n".into(),
+    );
+    f.git.files_at_base.borrow_mut().insert(
+        "Cargo.toml".into(),
+        "[lints.rust]\ndead_code = 'deny'\n".into(),
+    );
+    f.git.files_at_head.borrow_mut().insert(
+        "Cargo.toml".into(),
+        "[lints.rust]\ndead_code = 'allow'\n".into(),
+    );
+    f.git
+        .subjects
+        .borrow_mut()
+        .push(("bad".into(), "no prefix".into(), false));
+    f.enter_gate()?;
+    f.tick()?;
+    assert_eq!(f.gate.starts(), 0);
+    let error = f.row()?.last_error.unwrap();
+    assert!(error.contains("lint bypass blocked:"), "{error}");
+    assert!(
+        error.contains("Cargo.toml: lint/CI config changed"),
+        "{error}"
+    );
+    assert!(
+        error.contains("commit bad: subject must start with 'abc:'"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn valid_prefix_and_agents_only_commits_pass_the_gate() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.require_commit_prefix = true;
+    f.git.subjects.replace(vec![
+        ("code".into(), "abc: code change".into(), false),
+        ("review".into(), "review evidence".into(), true),
+    ]);
     f.enter_gate()?;
     f.gate.queue(true, "ok");
     f.tick()?;

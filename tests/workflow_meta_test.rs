@@ -1,5 +1,7 @@
 use agmag::store::TaskRun;
-use agmag::workflow::gate::lint_bypass_violations;
+use agmag::workflow::gate::{
+    Side, commit_prefix_violations, lint_bypass_violations, lint_bypass_violations_with_files,
+};
 use agmag::workflow::{GateShell, Tier, meta};
 
 #[test]
@@ -491,9 +493,9 @@ diff --git a/web/.eslintrc.json b/web/.eslintrc.json
     let found = lint_bypass_violations(diff);
     assert_eq!(found.len(), 2, "{found:#?}");
     assert!(found[0].starts_with("eslint.config.mjs:"), "{found:#?}");
-    assert!(found[0].ends_with("ESLint config changed"), "{found:#?}");
+    assert!(found[0].ends_with("lint/CI config changed"), "{found:#?}");
     assert!(found[1].starts_with("web/.eslintrc.json:"), "{found:#?}");
-    assert!(found[1].ends_with("ESLint config changed"), "{found:#?}");
+    assert!(found[1].ends_with("lint/CI config changed"), "{found:#?}");
 }
 
 #[test]
@@ -511,7 +513,7 @@ rename to lint.json
 ";
     let found = lint_bypass_violations(diff);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert_eq!(found[0], ".eslintrc.json: ESLint config changed");
+    assert_eq!(found[0], ".eslintrc.json: lint/CI config changed");
 }
 
 #[test]
@@ -527,7 +529,225 @@ index 1234567..0000000
 ";
     let found = lint_bypass_violations(diff);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert_eq!(found[0], "eslint.config.js: ESLint config changed");
+    assert_eq!(found[0], "eslint.config.js: lint/CI config changed");
+}
+
+#[test]
+fn lint_bypass_flags_whole_file_configs() {
+    for path in [
+        "tsconfig.json",
+        "web/tsconfig.build.json",
+        "tsconfig-base.json",
+        "ruff.toml",
+        "tools/.ruff.toml",
+        "clippy.toml",
+        ".clippy.toml",
+        "rustfmt.toml",
+        ".rustfmt.toml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
+    ] {
+        let diff = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+        assert_eq!(
+            lint_bypass_violations(&diff),
+            [format!("{path}: lint/CI config changed")]
+        );
+    }
+    for path in [
+        "tsconfig.json.bak",
+        "my-ruff.toml",
+        ".github/workflows/README.md",
+        ".github/workflows/examples/ci.yml",
+        "docs/.github/workflows/ci.yml",
+    ] {
+        let diff = format!("diff --git a/{path} b/{path}\n");
+        assert!(lint_bypass_violations(&diff).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn lint_bypass_checks_both_rename_paths() {
+    let diff = r#"diff --git a/.ruff.toml b/note.txt
+similarity index 100%
+rename from .ruff.toml
+rename to note.txt
+diff --git a/notes.txt b/.github/workflows/ci.yml
+similarity index 100%
+rename from notes.txt
+rename to .github/workflows/ci.yml
+diff --git "a/.ua/old\tname" b/.agents/memory/published/new
+similarity index 100%
+rename from ".ua/old\tname"
+rename to .agents/memory/published/new
+"#;
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            ".ruff.toml: lint/CI config changed",
+            ".github/workflows/ci.yml: lint/CI config changed",
+            ".ua/old\tname: protected path changed",
+            ".agents/memory/published/new: protected path changed",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_protected_paths_respect_directory_boundaries() {
+    let diff = "\
+diff --git a/.ua/graph.json b/.ua/graph.json
+deleted file mode 100644
+diff --git a/.agents/memory/published/notes.md b/.agents/memory/published/notes.md
+new file mode 100644
+diff --git a/.ua-old/graph.json b/.ua-old/graph.json
+diff --git a/.agents/memory/published-old/notes.md b/.agents/memory/published-old/notes.md
+diff --git a/.agents/reviews/review.md b/.agents/reviews/review.md
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            ".ua/graph.json: protected path changed",
+            ".agents/memory/published/notes.md: protected path changed",
+        ]
+    );
+}
+
+fn scoped_findings(path: &str, base: &str, head: &str, hunks: &str) -> Vec<String> {
+    let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}");
+    lint_bypass_violations_with_files(&diff, |side, requested| {
+        assert_eq!(requested, path);
+        Some(
+            match side {
+                Side::Base => base,
+                Side::Head => head,
+            }
+            .into(),
+        )
+    })
+}
+
+#[test]
+fn lint_bypass_scopes_toml_checks_to_changed_lines_on_both_sides() {
+    for (path, section) in [
+        ("crates/child/Cargo.toml", "lints.clippy"),
+        ("Cargo.toml", "workspace.lints.rust"),
+        ("pyproject.toml", "tool.ruff.lint"),
+        ("pyproject.toml", "tool.mypy"),
+        ("pyproject.toml", "tool.pyright"),
+        ("pyproject.toml", "tool.pytest.ini_options"),
+    ] {
+        let base = format!(
+            "[{section}] # verification settings\nsetting = true\n[project]\nversion = '1'\n"
+        );
+        let head = base.replace("setting = true\n", "");
+        assert_eq!(
+            scoped_findings(path, &base, &head, "@@ -2 +1,0 @@\n-setting = true\n"),
+            [format!("{path}: lint/CI config changed")],
+        );
+        assert_eq!(
+            scoped_findings(path, &head, &base, "@@ -1,0 +2 @@\n+setting = true\n"),
+            [format!("{path}: lint/CI config changed")],
+        );
+        assert!(
+            scoped_findings(
+                path,
+                &base,
+                &base.replace("'1'", "'2'"),
+                "@@ -4 +4 @@\n-version = '1'\n+version = '2'\n",
+            )
+            .is_empty(),
+            "{path} [{section}]",
+        );
+    }
+    let base = "[lints.clippy]\nrestriction = 'warn'\n\n[dependencies]\nserde = '1'\n";
+    let head = base.replace("serde = '1'", "serde = '2'");
+    assert!(
+        scoped_findings(
+            "Cargo.toml",
+            base,
+            &head,
+            "@@ -1,5 +1,5 @@\n [lints.clippy]\n restriction = 'warn'\n \n [dependencies]\n-serde = '1'\n+serde = '2'\n",
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn lint_bypass_scopes_package_scripts_to_the_verification_keys() {
+    let path = "package.json";
+    for key in [
+        "lint",
+        "typecheck",
+        "test",
+        "verify",
+        "check",
+        "lint:fix",
+        "build",
+    ] {
+        let base = format!(
+            "{{\n  \"scripts\": {{\n    \"{key}\": \"run }} with \\\"quotes\\\"\",\n    \"start\": \"start\"\n  }},\n  \"dependencies\": {{ \"lint\": \"1\" }}\n}}"
+        );
+        let head = base.replace("run }", "skip }");
+        let diff = format!(
+            "@@ -3 +3 @@\n-{}\n+{}\n",
+            base.lines().nth(2).unwrap(),
+            head.lines().nth(2).unwrap(),
+        );
+        let found = scoped_findings(path, &base, &head, &diff);
+        if matches!(key, "lint:fix" | "build") {
+            assert!(found.is_empty(), "{key}: {found:?}");
+        } else {
+            assert_eq!(found, ["package.json: lint/CI config changed"], "{key}");
+        }
+        let head = base.replace("\"1\"", "\"2\"");
+        assert!(
+            scoped_findings(
+                path,
+                &base,
+                &head,
+                "@@ -6 +6 @@\n-  \"dependencies\": { \"lint\": \"1\" }\n+  \"dependencies\": { \"lint\": \"2\" }\n",
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn lint_bypass_flags_removal_of_a_multiline_package_script() {
+    let base = "{\n \"scripts\": { \"lint\":\n \"run-lint\",\n \"start\": \"run-start\" }\n}\n";
+    let head = "{\n \"scripts\": {\n \"start\": \"run-start\" }\n}\n";
+    let hunks = "@@ -2,2 +2 @@\n- \"scripts\": { \"lint\":\n- \"run-lint\",\n+ \"scripts\": {\n";
+    assert_eq!(
+        scoped_findings("package.json", base, head, hunks),
+        ["package.json: lint/CI config changed"],
+    );
+    let head = base.replace("\"scripts\"", "\"old-scripts\"");
+    assert_eq!(
+        scoped_findings(
+            "package.json",
+            base,
+            &head,
+            "@@ -2 +2 @@\n- \"scripts\": { \"lint\":\n+ \"old-scripts\": { \"lint\":\n",
+        ),
+        ["package.json: lint/CI config changed"],
+    );
+}
+
+#[test]
+fn commit_prefix_checks_every_subject_and_exempts_only_agent_changes() {
+    let subjects = [
+        ("1".into(), "abc: first change".into(), false),
+        ("2".into(), "abcd: other task".into(), false),
+        ("3".into(), "review evidence".into(), true),
+        ("4".into(), "fix for abc:".into(), false),
+        ("5".into(), "abc:".into(), false),
+    ];
+    assert_eq!(
+        commit_prefix_violations("abc", &subjects),
+        [
+            "commit 2: subject must start with 'abc:'",
+            "commit 4: subject must start with 'abc:'",
+        ]
+    );
 }
 
 #[test]

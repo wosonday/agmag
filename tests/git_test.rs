@@ -96,6 +96,73 @@ fn file_at_head_reads_committed_files_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn file_at_rev_preserves_text_and_distinguishes_missing_paths_from_bad_revisions()
+-> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let base = GitCli.head(&cwd)?;
+    fs::write(d.join(" a[1].txt"), "\n  first\n\n")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "add file"]);
+    assert_eq!(GitCli.file_at_rev(&cwd, &base, " a[1].txt")?, None);
+    assert_eq!(
+        GitCli.file_at_rev(&cwd, "HEAD", " a[1].txt")?,
+        Some("\n  first\n\n".into()),
+    );
+    assert!(
+        GitCli
+            .file_at_rev(&cwd, "missing-rev", " a[1].txt")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn subjects_since_exempts_only_commits_that_touch_agent_paths() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let base = GitCli.head(&cwd)?;
+    fs::create_dir_all(d.join(".agents/reviews"))?;
+    fs::write(d.join(".agents/reviews/é.md"), "review")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "review"]);
+    let review = GitCli.head(&cwd)?;
+    fs::rename(d.join("a.txt"), d.join(".agents/a.txt"))?;
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "move code"]);
+    let code = GitCli.head(&cwd)?;
+    fs::create_dir(d.join(" .agents"))?;
+    fs::write(d.join(" .agents/note"), "outside .agents")?;
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "outside agents"]);
+    let outside = GitCli.head(&cwd)?;
+    git(
+        d,
+        &[
+            "commit",
+            "--allow-empty",
+            "--allow-empty-message",
+            "-qm",
+            "",
+        ],
+    );
+    let empty = GitCli.head(&cwd)?;
+    assert_eq!(
+        GitCli.subjects_since(&cwd, &base)?,
+        [
+            (empty, String::new(), false),
+            (outside, "outside agents".into(), false),
+            (code, "move code".into(), false),
+            (review, "review".into(), true),
+        ],
+    );
+    assert!(GitCli.subjects_since(&cwd, "missing-rev").is_err());
+    Ok(())
+}
+
 fn git_out(dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     assert!(out.status.success(), "git {args:?}");

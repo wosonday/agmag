@@ -342,6 +342,7 @@ pub struct WorkflowCfg {
     #[serde(default)]
     pub gate_allow: Vec<String>,
     pub block_lint_bypass: bool,
+    pub require_commit_prefix: bool,
     pub retire_workers: bool,
     pub max_review_rounds: u32,
     pub stage_timeout_min: u64,
@@ -364,6 +365,7 @@ impl Default for WorkflowCfg {
             default_gate: String::new(),
             gate_allow: Vec::new(),
             block_lint_bypass: true,
+            require_commit_prefix: false,
             retire_workers: true,
             max_review_rounds: 3,
             stage_timeout_min: 120,

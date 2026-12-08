@@ -166,6 +166,12 @@ impl Default for WfGit {
 }
 
 impl Git for WfGit {
+    fn is_ancestor(&self, _: &str, _: &str, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+    fn files_at_rev(&self, _: &str, _: &str) -> Result<Vec<String>> {
+        Ok(self.files_at_head.borrow().keys().cloned().collect())
+    }
     fn head(&self, _cwd: &str) -> Result<String> {
         Ok(self.head.borrow().clone())
     }
@@ -216,6 +222,7 @@ impl Git for WfGit {
         match rev {
             WORKFLOW_BASE_SHA => Ok(self.files_at_base.borrow().get(path).cloned()),
             "HEAD" => self.file_at_head(cwd, path),
+            _ if rev == *self.head.borrow() => self.file_at_head(cwd, path),
             _ => bail!("unexpected revision {rev}"),
         }
     }
@@ -1411,6 +1418,75 @@ impl GateFixture {
 }
 
 #[test]
+fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.git
+        .files_at_head
+        .borrow_mut()
+        .insert("Cargo.toml".into(), "config".into());
+    f.pass_gate()?;
+    let row = f.row()?;
+    let receipt = f.store.audit_receipt("abc")?.expect("passing gate receipt");
+    assert_eq!(receipt.head_sha, *f.git.head.borrow());
+    assert_eq!(receipt.base_sha, row.base_sha);
+    assert_eq!(
+        receipt.config_hash,
+        agmag::workflow::receipt::config_hash([("Cargo.toml", "config")])
+    );
+    assert!(receipt.guard_ok);
+    assert_eq!(receipt.gate_exit, 0);
+    assert_eq!(receipt.finished_ms, f.now);
+    let export = Path::new(&row.repo_cwd).join(".agents/.runtime/audit/abc.json");
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    assert_eq!(json, serde_json::to_value(receipt)?);
+    assert!(
+        !Path::new(&row.worktree_path)
+            .join(".agents/.runtime/audit/abc.json")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn receipt_export_failure_keeps_gate_retryable() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    let export = Path::new(&f.row()?.repo_cwd).join(".agents/.runtime/audit/abc.json");
+    std::fs::create_dir_all(&export)?;
+    f.pass_gate()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    assert_eq!(f.store.audit_receipt("abc")?, None);
+    std::fs::remove_dir(&export)?;
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    assert_eq!(f.row()?.state, "reviewing");
+    assert!(f.store.audit_receipt("abc")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn failed_gate_or_guard_does_not_issue_receipt() -> Result<()> {
+    for guard_failure in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.enter_gate()?;
+        if guard_failure {
+            f.git.diff.replace(LINT_BYPASS_DIFF.into());
+        }
+        f.gate.queue(false, "failed");
+        f.tick()?;
+        assert_eq!(f.store.audit_receipt("abc")?, None);
+        assert!(
+            !Path::new(&f.row()?.repo_cwd)
+                .join(".agents/.runtime/audit/abc.json")
+                .exists()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn engine_passes_gate_shell_to_job() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     let mut row = f.row()?;
@@ -1764,6 +1840,30 @@ fn retirement_requires_fresh_opencode_status() -> Result<()> {
             assert!(detail.contains(fresh_app.unwrap_or("missing t1")));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn head_moving_during_gate_cannot_receive_a_passing_receipt() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.tick()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    f.gate
+        .0
+        .sender
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .send(GateOutcome {
+            ok: true,
+            output: "ok".into(),
+        })?;
+    f.tick()?;
+    assert_eq!(f.store.audit_receipt("abc")?, None);
+    assert!(f.row()?.last_error.unwrap().contains("HEAD"));
     Ok(())
 }
 

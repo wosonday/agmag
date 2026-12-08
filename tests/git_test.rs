@@ -78,6 +78,40 @@ fn repo() -> anyhow::Result<tempfile::TempDir> {
 }
 
 #[test]
+fn audit_configs_use_committed_snapshot_and_require_real_ancestry() -> anyhow::Result<()> {
+    use agmag::workflow::receipt::{config_hash, config_hash_at};
+
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    fs::create_dir_all(d.join("nested"))?;
+    fs::write(d.join("nested/ruff.toml"), "line-length = 88\n")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "config"]);
+    let base = GitCli.head(&cwd)?;
+    let hash = config_hash_at(&GitCli, &cwd, &base)?;
+    assert_eq!(
+        hash,
+        config_hash([("nested/ruff.toml", "line-length = 88\n")])
+    );
+    // Uncommitted content and new files are not part of a receipt.
+    fs::write(d.join("nested/ruff.toml"), "line-length = 99\n")?;
+    fs::write(d.join("package.json"), "{}")?;
+    assert_eq!(config_hash_at(&GitCli, &cwd, &base)?, hash);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "changed config"]);
+    let head = GitCli.head(&cwd)?;
+    assert_ne!(config_hash_at(&GitCli, &cwd, &head)?, hash);
+    assert!(GitCli.is_ancestor(&cwd, &base, &head)?);
+    assert!(GitCli.is_ancestor(&cwd, &head, &head)?);
+    assert!(!GitCli.is_ancestor(&cwd, &head, &base)?);
+    assert!(GitCli.is_ancestor(&cwd, "missing", &head).is_err());
+    assert!(GitCli.files_at_rev(&cwd, "missing").is_err());
+    assert!(config_hash_at(&GitCli, &cwd, "missing").is_err());
+    Ok(())
+}
+
+#[test]
 fn file_at_head_reads_committed_files_only() -> anyhow::Result<()> {
     let tmp = repo()?;
     let d = tmp.path();

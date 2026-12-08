@@ -26,7 +26,7 @@ use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, 
 
 pub struct Engine {
     exec: Box<dyn GateExec>,
-    pending: HashMap<String, Receiver<GateOutcome>>,
+    pending: HashMap<String, (Receiver<GateOutcome>, String)>,
 }
 
 impl Engine {
@@ -55,7 +55,7 @@ impl Engine {
         });
         for mut run in runs {
             let result = if run.state == "gate_checking" {
-                self.check_gate(cfg, git, &run).and_then(|outcome| {
+                self.check_gate(cfg, git, &mut run).and_then(|outcome| {
                     if let Some(outcome) = outcome {
                         apply_gate_outcome(store, cfg, hc, git, &mut run, outcome, now)?;
                     }
@@ -87,18 +87,19 @@ impl Engine {
         &mut self,
         cfg: &Config,
         git: &dyn Git,
-        run: &TaskRun,
+        run: &mut TaskRun,
     ) -> Result<Option<GateOutcome>> {
-        if let Some(rx) = self.pending.remove(&run.task_id) {
+        if let Some((rx, head)) = self.pending.remove(&run.task_id) {
             match rx.try_recv() {
-                Ok(outcome) => return Ok(Some(outcome)),
+                Ok(outcome) => return checked_gate_outcome(git, run, &head, outcome).map(Some),
                 Err(TryRecvError::Empty) => {
-                    self.pending.insert(run.task_id.clone(), rx);
+                    self.pending.insert(run.task_id.clone(), (rx, head));
                     return Ok(None);
                 }
                 Err(TryRecvError::Disconnected) => {}
             }
         }
+        let head = git.head(&run.worktree_path)?;
         if !git.is_clean(&run.worktree_path)? {
             return Ok(Some(GateOutcome {
                 ok: false,
@@ -147,14 +148,32 @@ impl Engine {
             timeout: Duration::from_secs(cfg.workflow.gate_timeout_min.saturating_mul(60)),
         });
         match rx.try_recv() {
-            Ok(outcome) => Ok(Some(outcome)),
+            Ok(outcome) => checked_gate_outcome(git, run, &head, outcome).map(Some),
             Err(TryRecvError::Empty) => {
-                self.pending.insert(run.task_id.clone(), rx);
+                self.pending.insert(run.task_id.clone(), (rx, head));
                 Ok(None)
             }
             Err(TryRecvError::Disconnected) => Ok(None),
         }
     }
+}
+
+fn checked_gate_outcome(
+    git: &dyn Git,
+    run: &mut TaskRun,
+    head: &str,
+    outcome: GateOutcome,
+) -> Result<GateOutcome> {
+    if outcome.ok && git.head(&run.worktree_path)? != head {
+        return Ok(GateOutcome {
+            ok: false,
+            output: "HEAD moved during gate: re-run the gate".into(),
+        });
+    }
+    if outcome.ok {
+        run.head_sha = Some(head.into());
+    }
+    Ok(outcome)
 }
 
 fn record_resource_wait(
@@ -635,7 +654,6 @@ fn apply_gate_outcome(
         .then(|| format!("gate failed after docs stage: {first_line}"));
     let detail = if outcome.ok {
         run.last_error = None;
-        run.head_sha = Some(git.head(&run.worktree_path)?);
         let role = match (run.docs_done, run.review_tpl.is_some()) {
             (true, _) => None,
             (false, true) => Some("reviewer"),
@@ -689,6 +707,25 @@ fn apply_gate_outcome(
     if !save_stage(store, run, "gate_checking", now)? {
         return Ok(());
     }
+    let receipt = if outcome.ok {
+        let head = run
+            .head_sha
+            .as_deref()
+            .context("passing gate has no head")?;
+        let receipt = super::receipt::AuditReceipt {
+            task_id: run.task_id.clone(),
+            head_sha: head.into(),
+            base_sha: run.base_sha.clone(),
+            config_hash: super::receipt::config_hash_at(git, &run.worktree_path, head)?,
+            guard_ok: true,
+            gate_exit: 0,
+            finished_ms: now,
+        };
+        store.save_audit_receipt(&receipt)?;
+        Some(receipt)
+    } else {
+        None
+    };
     store.log_action(
         WORKFLOW_ACTOR,
         "workflow_gate",
@@ -706,6 +743,9 @@ fn apply_gate_outcome(
             true,
             now,
         )?;
+    }
+    if let Some(receipt) = receipt {
+        receipt.export(Path::new(&run.repo_cwd))?;
     }
     tx.commit()?;
     if let Some(reason) = attention

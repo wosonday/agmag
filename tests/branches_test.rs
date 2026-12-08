@@ -165,6 +165,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 struct FakeGit {
+    receipt_ancestor: bool,
     head: String,
     clean: bool,
     /// Nội dung tệp review ở HEAD (None = HEAD không chứa tệp).
@@ -174,6 +175,9 @@ struct FakeGit {
 }
 
 impl Git for FakeGit {
+    fn is_ancestor(&self, _: &str, _: &str, _: &str) -> anyhow::Result<bool> {
+        Ok(self.receipt_ancestor)
+    }
     fn head(&self, _: &str) -> anyhow::Result<String> {
         Ok(self.head.clone())
     }
@@ -197,6 +201,7 @@ const REVIEW: &str = ".agents/reviews/x-1.md@aaaa11112222";
 
 fn fake(clean: bool) -> FakeGit {
     FakeGit {
+        receipt_ancestor: true,
         head: "deadbeef0000ffff".into(),
         clean,
         review_text: Some("verdict: PASS\n- Đối tượng: HEAD `aaaa11112222`\n".into()),
@@ -214,6 +219,83 @@ fn req(file: &Path, entry: &str, fields: &[(&str, &str)], wt: Option<&str>) -> B
 }
 
 const T: Duration = Duration::from_secs(5);
+
+fn save_receipt(store: &Store, task: &str, head: &str) {
+    store
+        .save_audit_receipt(&agmag::workflow::receipt::AuditReceipt {
+            task_id: task.into(),
+            head_sha: head.into(),
+            base_sha: "base".into(),
+            config_hash: "cbf29ce484222325".into(),
+            guard_ok: true,
+            gate_exit: 0,
+            finished_ms: 1,
+        })
+        .unwrap();
+}
+
+#[test]
+fn ready_requires_store_receipt_even_when_verdict_check_is_disabled() {
+    for (workflow, receipt_head, ancestor, changed, accepted) in [
+        (false, None, true, false, true),
+        (true, None, true, false, false),
+        (true, Some("deadbeef0000ffff"), false, false, true),
+        (true, Some("bbbb11112222"), true, false, true),
+        (true, Some("bbbb11112222"), false, false, false),
+        (true, Some("bbbb11112222"), true, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("BRANCHES.md");
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        if workflow {
+            store
+                .insert_task_run(&agmag::store::TaskRun {
+                    task_id: "x".into(),
+                    repo_cwd: "/a".into(), // Exercise the default branch-entry lookup too.
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        if let Some(head) = receipt_head {
+            save_receipt(&store, "x", head);
+        }
+        // A worker-writable export cannot stand in for the store receipt.
+        std::fs::create_dir_all(dir.path().join(".agents/.runtime/audit")).unwrap();
+        std::fs::write(
+            dir.path().join(".agents/.runtime/audit/x.json"),
+            r#"{"head_sha":"deadbeef0000ffff","guard_ok":true,"gate_exit":0}"#,
+        )
+        .unwrap();
+        let git = FakeGit {
+            receipt_ancestor: ancestor,
+            changed: if changed {
+                vec!["src/lib.rs".into()]
+            } else {
+                vec![]
+            },
+            ..fake(true)
+        };
+        let result = agmag::branches::update(
+            &agmag::config::BranchesCfg {
+                require_verdict: false,
+            },
+            &store,
+            &git,
+            None,
+            &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+            T,
+            1,
+        );
+        if accepted {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("gate"), "{error}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Branches\n");
+        }
+    }
+}
 
 fn update(
     store: &Store,
@@ -250,6 +332,7 @@ fn disabling_verdict_keeps_old_review_checks_but_skips_new_checks() {
     let cfg = agmag::config::BranchesCfg {
         require_verdict: false,
     };
+    save_receipt(&store, "x", "deadbeef0000ffff");
     for (text, changed, accepted) in [
         ("sha: aaaa11112222", vec![], true),
         ("verdict: FAIL\nsha: aaaa11112222", vec![], true),
@@ -1035,6 +1118,7 @@ fn ready_requires_workflow_pass_review_reference_to_match() {
         ..Default::default()
     };
     store.insert_task_run(&run).unwrap();
+    save_receipt(&store, "x", "deadbeef0000ffff");
     for reference in [
         ".agents/reviews/other-1.md@aaaa11112222",
         ".agents/reviews/x-1.md@bbbb11112222",
@@ -1252,6 +1336,7 @@ fn ready_uses_latest_workflow_run_for_review_cross_check() {
             ..Default::default()
         })
         .unwrap();
+    save_receipt(&store, "x-new", "deadbeef0000ffff");
     std::fs::write(&file, "# Branches\n").unwrap();
     let result = update(
         &store,
@@ -1279,6 +1364,7 @@ fn ready_rejects_when_latest_workflow_run_mismatches_review() {
             ..Default::default()
         })
         .unwrap();
+    save_receipt(&store, "x", "deadbeef0000ffff");
     std::fs::write(&file, "# Branches\n").unwrap();
     let error = update(
         &store,

@@ -416,6 +416,7 @@ struct GitSnapshot {
     head: String,
     review: Option<ReviewEvidence>,
     workflow_reviews: Vec<String>,
+    workflow_receipt: Option<(String, bool)>,
 }
 
 /// Những gì git nói về tệp review mà trường `review` trỏ tới.
@@ -617,6 +618,11 @@ fn check_ready(merged: &[(String, String)], snap: Option<&GitSnapshot>) -> Resul
             snap.head
         );
     }
+    if let Some((task_id, false)) = &snap.workflow_receipt {
+        bail!(
+            "không thể đặt ready: thiếu audit receipt hoặc receipt đã cũ cho {task_id} — chạy lại gate"
+        );
+    }
     check_review(merged, snap)
 }
 
@@ -704,6 +710,38 @@ fn do_update(
     }
     let snap = match req.worktree.as_deref() {
         Some(wt) if may_guard => {
+            let head = git.head(wt)?;
+            let workflow_runs: Vec<_> = store
+                .task_runs(false)?
+                .into_iter()
+                .filter(|run| run.state != "cancelled")
+                .filter(|run| {
+                    run.branch_entry.as_deref().map_or_else(
+                        || {
+                            crate::workflow::default_branch_entry(&run.repo_cwd, &run.task_id)
+                                == req.entry
+                        },
+                        |entry| entry == req.entry,
+                    )
+                })
+                .collect();
+            let workflow_receipt = workflow_runs
+                .last()
+                .map(|run| -> Result<_> {
+                    let valid = store.audit_receipt(&run.task_id)?.is_some_and(|receipt| {
+                        receipt.guard_ok
+                            && receipt.gate_exit == 0
+                            && (receipt.head_sha == head
+                                || (git
+                                    .is_ancestor(wt, &receipt.head_sha, &head)
+                                    .unwrap_or(false)
+                                    && git
+                                        .changed_outside_agents(wt, &receipt.head_sha)
+                                        .is_ok_and(|files| files.is_empty())))
+                    });
+                    Ok((run.task_id.clone(), valid))
+                })
+                .transpose()?;
             // review mới trong lệnh, không thì giá trị đang có (đọc không khóa; so lại trong khóa)
             let review = match field(&req.fields, "review") {
                 Some(v) => Some(v.to_string()),
@@ -725,24 +763,12 @@ fn do_update(
                 require_verdict: cfg.require_verdict,
                 wt: wt.to_string(),
                 clean: git.is_clean(wt)?,
-                head: git.head(wt)?,
+                head,
                 review,
+                workflow_receipt,
                 workflow_reviews: if cfg.require_verdict {
-                    store
-                        .task_runs(false)?
+                    workflow_runs
                         .into_iter()
-                        .filter(|run| run.state != "cancelled")
-                        .filter(|run| {
-                            run.branch_entry.as_deref().map_or_else(
-                                || {
-                                    crate::workflow::default_branch_entry(
-                                        &run.repo_cwd,
-                                        &run.task_id,
-                                    ) == req.entry
-                                },
-                                |entry| entry == req.entry,
-                            )
-                        })
                         .filter_map(|run| run.review_ref)
                         .next_back()
                         .into_iter()

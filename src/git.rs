@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 pub trait Git {
     fn head(&self, cwd: &str) -> Result<String>;
@@ -106,11 +106,12 @@ impl Git for GitCli {
         else {
             return Ok(None);
         };
-        if fields.split(' ').nth(1) != Some("blob") || listed_path != path.trim_start_matches("./")
-        {
+        let mut fields = fields.split(' ').skip(1);
+        if fields.next() != Some("blob") || listed_path != path.trim_start_matches("./") {
             return Ok(None);
         }
-        git_raw(cwd, &["cat-file", "blob", &format!("{sha}:{path}")]).map(Some)
+        let oid = fields.next().context("git ls-tree: thiếu blob OID")?;
+        git_raw(cwd, &["cat-file", "blob", oid]).map(Some)
     }
 
     fn subjects_since(&self, cwd: &str, base: &str) -> Result<Vec<(String, String, bool)>> {

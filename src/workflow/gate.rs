@@ -5,7 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use serde::de::IgnoredAny;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value as JsonValue;
 
 use crate::proc::{self, KillReport};
 
@@ -211,8 +213,10 @@ pub fn lint_bypass_violations_with_files(
             if is_protected_path(path) {
                 out.push(format!("{path}: protected path changed"));
             }
-            if is_whole_file_config(path)
-                || scoped_config_changed(path, |side| {
+            let config_violation = if is_whole_file_config(path) {
+                Some("lint/CI config changed")
+            } else {
+                scoped_config_violation(path, |side| {
                     let side_path = match side {
                         Side::Base => old,
                         Side::Head => new,
@@ -221,8 +225,9 @@ pub fn lint_bypass_violations_with_files(
                         .filter(|&p| p == path)
                         .and_then(|p| file_at(side, p))
                 })
-            {
-                out.push(format!("{path}: lint/CI config changed"));
+            };
+            if let Some(message) = config_violation {
+                out.push(format!("{path}: {message}"));
             }
         }
         if let Some(path) = new_path {
@@ -271,9 +276,12 @@ pub fn commit_prefix_violations(task_id: &str, commits: &[(String, String, bool)
         .collect()
 }
 
-fn scoped_config_changed(path: &str, mut file_at: impl FnMut(Side) -> Option<String>) -> bool {
+fn scoped_config_violation(
+    path: &str,
+    mut file_at: impl FnMut(Side) -> Option<String>,
+) -> Option<&'static str> {
     let name = file_name(path);
-    let prefixes: &[&[&str]] = match name {
+    let subtrees: &[&[&str]] = match name {
         "Cargo.toml" => &[&["lints"], &["workspace", "lints"]],
         "pyproject.toml" => &[
             &["tool", "ruff"],
@@ -282,212 +290,163 @@ fn scoped_config_changed(path: &str, mut file_at: impl FnMut(Side) -> Option<Str
             &["tool", "pytest"],
         ],
         "package.json" => &[],
-        _ => return false,
+        _ => return None,
     };
     let base = file_at(Side::Base);
     let head = file_at(Side::Head);
-    if base == head {
-        return false;
-    }
-    let base = base.as_deref().unwrap_or_default();
-    let head = head.as_deref().unwrap_or_default();
-    if name == "package.json" {
-        return package_scripts(base) != package_scripts(head);
-    }
-    match (
-        protected_toml_entries(base, prefixes),
-        protected_toml_entries(head, prefixes),
-    ) {
-        (Some(base), Some(head)) => base != head,
-        _ => true,
-    }
-}
-
-type TomlEntry = (Vec<String>, String);
-
-fn protected_toml_entries(text: &str, prefixes: &[&[&str]]) -> Option<Vec<TomlEntry>> {
-    let is_protected = |path: &[String]| {
-        prefixes.iter().any(|prefix| {
-            path.get(..prefix.len())
-                .is_some_and(|start| start == *prefix)
-        })
-    };
-    let mut entries: Vec<TomlEntry> = Vec::new();
-    let mut table = Vec::new();
-    let mut protected_table = false;
-    let mut after_protected_table = false;
-    let mut protected_key = false;
-    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
-    while let Some(raw) = rest.split_inclusive('\n').next() {
-        let line = raw.trim();
-        if let Some((path, marker)) = toml_header(line) {
-            after_protected_table = protected_table;
-            protected_table = is_protected(&path);
-            table = path;
-            if protected_table {
-                entries.push((table.clone(), marker.into()));
-            }
-            protected_key = false;
-        } else if let Some((key, equals)) = toml_key(raw) {
-            let path: Vec<_> = table.iter().cloned().chain(key).collect();
-            protected_key = is_protected(&path);
-            let value = rest[equals + 1..].trim_start_matches([' ', '\t']);
-            let value_end = toml_value_end(value);
-            if toml::de::DeValue::parse(value[..value_end].trim_end()).is_err() {
-                if protected_key || protected_table || after_protected_table {
-                    return None;
-                }
-            } else {
-                let suffix_len = value[value_end..]
-                    .split_inclusive('\n')
-                    .next()
-                    .map_or(0, str::len);
-                let end = rest.len() - value.len() + value_end + suffix_len;
-                if protected_key {
-                    // Keep the source formatting within each entry, apart from trailing whitespace.
-                    let value = rest[..end]
-                        .lines()
-                        .map(str::trim_end)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    entries.push((path, value));
-                }
-                after_protected_table = false;
-                rest = &rest[end..];
-                continue;
-            }
-        } else if !line.is_empty()
-            && !line.starts_with('#')
-            && (protected_table || after_protected_table)
-        {
-            return None;
-        } else if protected_key && let Some((_, value)) = entries.last_mut() {
-            value.push('\n');
-            value.push_str(raw.trim_end());
-        }
-        rest = &rest[raw.len()..];
-    }
-    entries.sort_unstable();
-    Some(entries)
-}
-
-fn toml_header(line: &str) -> Option<(Vec<String>, &'static str)> {
-    let (body, close, marker) = if let Some(body) = line.strip_prefix("[[") {
-        (body, "]]", "[[]]")
+    let changed = if name == "package.json" {
+        package_scripts_changed(base.as_deref(), head.as_deref())
+    } else if base != head {
+        protected_toml_changed(base.as_deref(), head.as_deref(), subtrees)
     } else {
-        (line.strip_prefix('[')?, "]", "[]")
+        Some(false)
     };
-    body.match_indices(close).find_map(|(end, _)| {
-        let tail = body[end + close.len()..].trim_start();
-        if tail.is_empty() || tail.starts_with('#') {
-            toml_path(&body[..end]).map(|path| (path, marker))
-        } else {
-            None
-        }
-    })
-}
-
-fn toml_key(line: &str) -> Option<(Vec<String>, usize)> {
-    line.match_indices('=')
-        .find_map(|(end, _)| toml_path(&line[..end]).map(|path| (path, end)))
-}
-
-fn toml_path(key: &str) -> Option<Vec<String>> {
-    // A dummy assignment lets the TOML parser decode quoted and dotted keys.
-    use toml::de::{DeTable, DeValue};
-
-    let assignment = format!("{key} = true");
-    let mut table = DeTable::parse(&assignment).ok()?.into_inner();
-    let mut path = Vec::new();
-    while table.len() == 1 {
-        let (segment, value) = table.into_iter().next()?;
-        path.push(segment.into_inner().into_owned());
-        let span = value.span();
-        match value.into_inner() {
-            DeValue::Table(nested) => table = nested,
-            DeValue::Boolean(true) if span.end == assignment.len() => return Some(path),
-            _ => return None,
-        }
+    match changed {
+        Some(true) => Some("lint/CI config changed"),
+        None if base != head => Some("lint/CI config changed (unparseable)"),
+        _ => None,
     }
-    None
 }
 
-/// Find the end of the value's last line without treating its contents as statements.
-fn toml_value_end(value: &str) -> usize {
-    let mut bytes = value.bytes().enumerate().peekable();
-    let mut depth = 0usize;
-    while let Some((offset, byte)) = bytes.next() {
-        match byte {
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            b'\n' | b'#' if depth == 0 => return offset,
-            b'#' => while bytes.next_if(|&(_, byte)| byte != b'\n').is_some() {},
-            quote @ (b'\'' | b'"') => {
-                let triple = [quote; 3];
-                let multiline = value.as_bytes()[offset..].starts_with(&triple);
-                if multiline {
-                    bytes.nth(1);
-                }
-                while let Some((index, byte)) = bytes.next_if(|&(_, b)| multiline || b != b'\n') {
-                    if byte == b'\\' && quote == b'"' {
-                        bytes.next_if(|&(_, b)| multiline || b != b'\n');
-                    } else if byte == quote {
-                        if !multiline {
-                            break;
-                        }
-                        if value.as_bytes()[index..].starts_with(&triple) {
-                            while bytes.next_if(|&(_, byte)| byte == quote).is_some() {}
-                            break;
-                        }
-                    }
+fn protected_toml_changed(
+    base: Option<&str>,
+    head: Option<&str>,
+    paths: &[&[&str]],
+) -> Option<bool> {
+    let base = toml::from_str::<toml::Table>(base.unwrap_or_default()).ok()?;
+    let head = toml::from_str::<toml::Table>(head.unwrap_or_default()).ok()?;
+    Some(
+        paths
+            .iter()
+            .any(|path| toml_subtree(&base, path) != toml_subtree(&head, path)),
+    )
+}
+
+fn toml_subtree<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter()
+        .try_fold(table.get(*first)?, |value, key| value.get(*key))
+}
+
+const SCRIPT_KEYS: [&str; 5] = ["lint", "typecheck", "test", "verify", "check"];
+
+fn package_scripts_changed(base: Option<&str>, head: Option<&str>) -> Option<bool> {
+    let head = parse_package_json(head).ok()?;
+    let base = parse_package_json(base).ok()?;
+    let (head_has_duplicates, head_scripts) = head.protected_scripts();
+    Some(head_has_duplicates || head_scripts != base.protected_scripts().1)
+}
+
+fn parse_package_json(text: Option<&str>) -> serde_json::Result<PackageJson> {
+    let text = text.unwrap_or("{}");
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+type JsonMembers = Vec<(String, JsonValue)>;
+
+#[derive(Default)]
+struct PackageJson {
+    members: JsonMembers,
+    // The JSON maps in members collapse duplicates, so keep script entries in source order.
+    script_objects: Vec<JsonMembers>,
+}
+
+impl PackageJson {
+    fn protected_scripts(&self) -> (bool, [Option<&JsonValue>; SCRIPT_KEYS.len()]) {
+        let mut scripts = self
+            .members
+            .iter()
+            .rev()
+            .filter(|(key, _)| key == "scripts");
+        let effective = scripts.next();
+        let mut duplicate = scripts.next().is_some();
+        let mut values = [None; SCRIPT_KEYS.len()];
+        if effective.is_some_and(|(_, value)| value.is_object())
+            && let Some(entries) = self.script_objects.last()
+        {
+            for (key, value) in entries {
+                if let Some(index) = SCRIPT_KEYS.iter().position(|&protected| protected == key) {
+                    duplicate |= values[index].replace(value).is_some();
                 }
             }
-            _ => {}
         }
+        (duplicate, values)
     }
-    value.len()
 }
 
-type ScriptValue<'a> = Result<serde_json::Value, &'a str>;
+impl<'de> Deserialize<'de> for PackageJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct PackageVisitor;
 
-fn package_scripts(text: &str) -> (usize, [Option<ScriptValue<'_>>; 5]) {
-    const KEYS: [&str; 5] = ["lint", "typecheck", "test", "verify", "check"];
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut count = 0;
-    let mut effective = "";
-    for (_, value) in json_members(text).filter(|(key, _)| key == "scripts") {
-        count += 1;
-        effective = value;
-    }
-    let mut scripts = [const { None }; KEYS.len()];
-    for (key, value) in json_members(effective) {
-        if let Some(index) = KEYS.iter().position(|&protected| protected == key) {
-            scripts[index] = Some(serde_json::from_str(value).map_err(|_| value));
+        impl<'de> Visitor<'de> for PackageVisitor {
+            type Value = PackageJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a package.json object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut package = PackageJson::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = if key == "scripts" {
+                        match map.next_value::<ScriptsMember>()? {
+                            ScriptsMember::Object(ScriptObject(entries)) => {
+                                let object = JsonValue::Object(entries.iter().cloned().collect());
+                                package.script_objects.push(entries);
+                                object
+                            }
+                            ScriptsMember::Other(value) => value,
+                        }
+                    } else {
+                        map.next_value()?
+                    };
+                    package.members.push((key, value));
+                }
+                Ok(package)
+            }
         }
+
+        deserializer.deserialize_map(PackageVisitor)
     }
-    (count, scripts)
 }
 
-/// Top-level object members in source order, including duplicate keys.
-fn json_members(text: &str) -> impl Iterator<Item = (String, &str)> {
-    let mut rest = text.trim_start().strip_prefix('{').unwrap_or_default();
-    std::iter::from_fn(move || {
-        rest = rest.trim_start();
-        let mut key_parser = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-        let key = key_parser.next()?.ok()?;
-        let value_text = rest[key_parser.byte_offset()..]
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start();
-        let mut parser = serde_json::Deserializer::from_str(value_text).into_iter::<IgnoredAny>();
-        parser.next()?.ok()?;
-        let value_len = parser.byte_offset();
-        rest = value_text[value_len..]
-            .trim_start()
-            .strip_prefix(',')
-            .unwrap_or_default();
-        Some((key, &value_text[..value_len]))
-    })
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScriptsMember {
+    Object(ScriptObject),
+    Other(JsonValue),
+}
+
+struct ScriptObject(JsonMembers);
+
+impl<'de> Deserialize<'de> for ScriptObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ScriptVisitor;
+
+        impl<'de> Visitor<'de> for ScriptVisitor {
+            type Value = ScriptObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object containing package scripts")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(ScriptObject(entries))
+            }
+        }
+
+        deserializer.deserialize_map(ScriptVisitor)
+    }
 }
 
 fn has_python_suppression(line: &str) -> bool {

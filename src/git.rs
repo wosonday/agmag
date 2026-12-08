@@ -96,23 +96,21 @@ impl Git for GitCli {
 
     fn file_at_rev(&self, cwd: &str, rev: &str, path: &str) -> Result<Option<String>> {
         let sha = self.rev_parse(cwd, rev)?;
-        if git_raw(
+        let entry = git_raw(
             cwd,
-            &[
-                "--literal-pathspecs",
-                "ls-tree",
-                "--name-only",
-                "-z",
-                &sha,
-                "--",
-                path,
-            ],
-        )?
-        .is_empty()
+            &["--literal-pathspecs", "ls-tree", "-z", &sha, "--", path],
+        )?;
+        let Some((fields, listed_path)) = entry
+            .strip_suffix('\0')
+            .and_then(|entry| entry.split_once('\t'))
+        else {
+            return Ok(None);
+        };
+        if fields.split(' ').nth(1) != Some("blob") || listed_path != path.trim_start_matches("./")
         {
             return Ok(None);
         }
-        git_raw(cwd, &["show", &format!("{sha}:{path}")]).map(Some)
+        git_raw(cwd, &["cat-file", "blob", &format!("{sha}:{path}")]).map(Some)
     }
 
     fn subjects_since(&self, cwd: &str, base: &str) -> Result<Vec<(String, String, bool)>> {

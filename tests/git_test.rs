@@ -120,6 +120,54 @@ fn file_at_rev_preserves_text_and_distinguishes_missing_paths_from_bad_revisions
 }
 
 #[test]
+fn file_at_rev_skips_directories() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    fs::create_dir(d.join("Cargo.toml"))?;
+    fs::write(d.join("Cargo.toml/entry"), "nested")?;
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "add directory"]);
+    for path in ["Cargo.toml", "Cargo.toml/"] {
+        assert_eq!(
+            GitCli.file_at_rev(&d.to_string_lossy(), "HEAD", path)?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn file_at_rev_skips_gitlinks() -> anyhow::Result<()> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let sha = GitCli.head(&cwd)?;
+    git(
+        d,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},package.json"),
+        ],
+    );
+    git(
+        d,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},missing-link", "1".repeat(sha.len())),
+        ],
+    );
+    git(d, &["commit", "-qm", "add gitlink"]);
+    for path in ["package.json", "missing-link"] {
+        assert_eq!(GitCli.file_at_rev(&cwd, "HEAD", path)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn subjects_since_exempts_only_commits_that_touch_agent_paths() -> anyhow::Result<()> {
     let tmp = repo()?;
     let d = tmp.path();

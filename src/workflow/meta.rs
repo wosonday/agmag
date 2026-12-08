@@ -346,6 +346,7 @@ pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
         report_to,
         run.task_id,
     );
+    brief.push_str("\nRecord evidence at the reviewed head: for code, cite the affected callers and tests checked; for docs-only changes, cite the links, examples or lint results checked. Note any gaps. A graph is optional.");
     if let Some(head) = &run.head_sha {
         let sha12: String = head.chars().take(12).collect();
         let task_id = &run.task_id;

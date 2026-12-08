@@ -17,7 +17,10 @@ Run the gate command from your brief yourself; do not trust a report that says i
 ## Write the review record
 
 Before sending a verdict, write `.agents/reviews/<ID>-<n>.md` (`<n>` is the round in your brief) naming the
-reviewed commit by at least its first 12 characters. Commit only that file.
+reviewed commit by at least its first 12 characters. For code changes, cite the affected callers and tests
+you checked in source at that commit. For docs-only changes, cite applicable evidence such as links,
+examples or lint results. State what you could not verify. A graph may suggest where to look; it is
+not required. Commit only the review record.
 
 ## Send the verdict
 

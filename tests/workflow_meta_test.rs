@@ -282,6 +282,16 @@ fn reviewer_brief_names_review_record() {
         ..Default::default()
     };
     let brief = meta::reviewer_brief(&run, "user");
+    for instruction in [
+        "callers and tests checked",
+        "docs-only changes",
+        "Note any gaps",
+    ] {
+        assert!(
+            brief.contains(instruction),
+            "missing {instruction}: {brief}"
+        );
+    }
     assert!(brief.ends_with(
         "Review record: before sending your verdict, write .agents/reviews/abc-2.md that names commit 0123456789ab, and commit only that file."
     ));

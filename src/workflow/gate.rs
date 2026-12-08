@@ -168,7 +168,8 @@ fn read_tail(mut reader: impl Read) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
-/// Added lint-bypass lines in JS/TS sources and any change to an ESLint config.
+/// Added lint suppressions in JS/TS, Python, and Rust sources, plus ESLint config changes.
+/// Matching is textual, so a suppression token inside a string literal also counts.
 pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
     const BAD: [&str; 3] = ["eslint-disable", "@ts-ignore", "@ts-nocheck"];
     const JS_TS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
@@ -177,10 +178,12 @@ pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
     let mut new_path: Option<String> = None;
     let mut in_hunk = false;
     let mut config_flagged = false;
+    let mut pending_cfg_attr = None;
 
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             in_hunk = false;
+            pending_cfg_attr = None;
             let (old_path, new) = diff_header_paths(rest);
             let old_cfg = old_path.as_deref().is_some_and(is_eslint_config);
             let new_cfg = new != old_path && new.as_deref().is_some_and(is_eslint_config);
@@ -196,16 +199,25 @@ pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
         }
         if in_hunk {
             // Inside a hunk, `+++`/`---` are content, not paths.
-            if line.starts_with("@@") {
+            let Some(added) = line.strip_prefix('+') else {
+                if !line.starts_with(['-', '\\']) {
+                    pending_cfg_attr = None;
+                }
                 continue;
-            }
-            if line.starts_with('+')
-                && let Some(path) = &new_path
-                && JS_TS.iter().any(|ext| path.ends_with(ext))
-                && BAD.iter().any(|token| line.contains(token))
-            {
-                let text: String = line[1..].trim().chars().take(200).collect();
+            };
+            let Some(path) = &new_path else { continue };
+            let mut report = |line: &str| {
+                let text: String = line.trim().chars().take(200).collect();
                 out.push(format!("{path}: {text}"));
+            };
+            if path.ends_with(".rs") {
+                scan_rust_suppressions(added, &mut pending_cfg_attr, report);
+            } else if (JS_TS.iter().any(|ext| path.ends_with(ext))
+                && BAD.iter().any(|token| added.contains(token)))
+                || ((path.ends_with(".py") || path.ends_with(".pyi"))
+                    && has_python_suppression(added))
+            {
+                report(added);
             }
             continue;
         }
@@ -233,6 +245,77 @@ pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn has_python_suppression(line: &str) -> bool {
+    line.split('#').skip(1).any(|comment| {
+        let comment = comment.trim_start();
+        let (directive, expected) = if let Some(rest) = comment
+            .strip_prefix("type:")
+            .or_else(|| comment.strip_prefix("pyright:"))
+        {
+            (rest, "ignore")
+        } else {
+            (comment.strip_prefix("ruff:").unwrap_or(comment), "noqa")
+        };
+        directive
+            .trim_start()
+            .split(|ch: char| !is_word_char(ch))
+            .next()
+            .is_some_and(|word| {
+                word == expected || expected == "noqa" && word.eq_ignore_ascii_case(expected)
+            })
+    })
+}
+
+fn scan_rust_suppressions<'a>(
+    line: &'a str,
+    pending_cfg_attr: &mut Option<&'a str>,
+    mut report: impl FnMut(&str),
+) {
+    for (index, part) in line.split('#').enumerate() {
+        let mut arguments = part;
+        if index > 0
+            && let Some((name, body)) = part
+                .strip_prefix('!')
+                .unwrap_or(part)
+                .strip_prefix('[')
+                .and_then(|attribute| attribute.split_once('('))
+        {
+            match name.trim() {
+                "allow" | "expect" => report(line),
+                "cfg_attr" => {
+                    *pending_cfg_attr = Some(line);
+                    arguments = body;
+                }
+                _ => {}
+            }
+        }
+        if let Some(opening) = *pending_cfg_attr {
+            let closing = arguments.match_indices(']').find_map(|(index, _)| {
+                let before = arguments[..index].trim_end();
+                (before.is_empty() || before.ends_with(')')).then_some(index)
+            });
+            let body = &arguments[..closing.unwrap_or(arguments.len())];
+            let suppressed = body.match_indices('(').any(|(index, _)| {
+                let name = body[..index]
+                    .trim_end()
+                    .rsplit(|ch: char| !is_word_char(ch))
+                    .next();
+                matches!(name, Some("allow" | "expect"))
+            });
+            if suppressed {
+                report(opening);
+            }
+            if suppressed || closing.is_some() {
+                *pending_cfg_attr = None;
+            }
+        }
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 /// Path pair from a `diff --git a/<old> b/<new>` line, honouring C-quoted paths.

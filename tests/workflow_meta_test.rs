@@ -334,6 +334,147 @@ diff --git a/d.ts b/d.ts
 }
 
 #[test]
+fn lint_bypass_flags_python_suppressions() {
+    let diff = "\
+diff --git a/module.py b/module.py
+--- a/module.py
++++ b/module.py
+@@ -1 +1,3 @@
+-import old  # noqa
++    import os  #NoQa: F401
++import sys  #     ruff: nOqA
++text = '# type: ignore'  # example
+diff --git a/module.pyi b/module.pyi
+--- a/module.pyi
++++ b/module.pyi
+@@ -0,0 +1 @@
++from optional import X  # pyright: ignore[reportMissingImports]
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            "module.py: import os  #NoQa: F401",
+            "module.py: import sys  #     ruff: nOqA",
+            "module.py: text = '# type: ignore'  # example",
+            "module.pyi: from optional import X  # pyright: ignore[reportMissingImports]",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_flags_rust_suppressions() {
+    let diff = r##"diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -1 +1,7 @@
+-#[allow(unused_imports)]
++#![allow(dead_code)]
++#![expect(unused_variables)]
++#[allow(dead_code)]
++#[expect(unused_variables)]
++#[cfg_attr(test, allow(dead_code), expect(unused_variables))]
++#![cfg_attr(test, expect(dead_code))]
++const EXAMPLE: &str = "#[allow(dead_code)]";
+"##;
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            "lib.rs: #![allow(dead_code)]",
+            "lib.rs: #![expect(unused_variables)]",
+            "lib.rs: #[allow(dead_code)]",
+            "lib.rs: #[expect(unused_variables)]",
+            "lib.rs: #[cfg_attr(test, allow(dead_code), expect(unused_variables))]",
+            "lib.rs: #![cfg_attr(test, expect(dead_code))]",
+            "lib.rs: const EXAMPLE: &str = \"#[allow(dead_code)]\";",
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_flags_each_multiline_rust_suppression_once() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,13 @@
++#[cfg_attr(
++    test,
++    allow(dead_code),
++    expect(unused_variables)
++)]
++#[allow(
++    dead_code,
++    reason = \"keep helper\"
++)]
++#![cfg_attr(
++    test,
++    expect(dead_code)
++)]
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        [
+            "lib.rs: #[cfg_attr(",
+            "lib.rs: #[allow(",
+            "lib.rs: #![cfg_attr("
+        ]
+    );
+}
+
+#[test]
+fn lint_bypass_ignores_other_languages_and_valid_directives() {
+    let diff = "\
+diff --git a/example.ts b/example.ts
+--- a/example.ts
++++ b/example.ts
+@@ -0,0 +1 @@
++// # noqa; # ruff: noqa; # type: ignore; # pyright: ignore; #[allow(dead_code)]
+diff --git a/example.py b/example.py
+--- a/example.py
++++ b/example.py
+@@ -0,0 +3 @@
++# #[allow(dead_code)] #![expect(dead_code)] #[cfg_attr(test, allow(dead_code))]
++# noqa_example; # type: ignored; # pyright: ignored; # ruff: noqab
++# eslint-disable-next-line
+diff --git a/example.rs b/example.rs
+--- a/example.rs
++++ b/example.rs
+@@ -1 +1,6 @@
+-#[expect(dead_code)]
++// # noqa; # ruff: noqa; # type: ignore; # pyright: ignore; @ts-ignore
++#[derive(Debug)]
++#[cfg(test)]
++#[cfg_attr(test, derive(Debug))] // allow(dead_code)
++#[cfg_attr(test, disallow(dead_code))]
++#[cfg_attr(test, derive(Debug))]
+";
+    assert!(lint_bypass_violations(diff).is_empty());
+}
+
+#[test]
+fn lint_bypass_does_not_join_rust_attributes_across_hunks_or_files() {
+    let diff = "\
+diff --git a/first.rs b/first.rs
+--- a/first.rs
++++ b/first.rs
+@@ -0,0 +1 @@
++#[cfg_attr(
+@@ -5,0 +7,4 @@
++    allow(dead_code)
++)]
++#[cfg_attr(
++    test,
+diff --git a/second.rs b/second.rs
+--- a/second.rs
++++ b/second.rs
+@@ -0,0 +1,2 @@
++    expect(dead_code)
++)]
+";
+    assert!(lint_bypass_violations(diff).is_empty());
+}
+
+#[test]
 fn lint_bypass_flags_eslint_config_changes() {
     let diff = "\
 diff --git a/eslint.config.mjs b/eslint.config.mjs

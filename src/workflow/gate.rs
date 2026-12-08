@@ -405,39 +405,63 @@ fn scoped_config_violation(
     };
     match changed {
         Some(true) => Some("lint/CI config changed"),
-        None if base != head => Some("lint/CI config changed (unparseable)"),
+        None if base != head || matches!(name, "setup.cfg" | "tox.ini") => {
+            Some("lint/CI config changed (unparseable)")
+        }
         _ => None,
     }
 }
 
-fn protected_ini_sections<'a>(name: &str, text: Option<&'a str>) -> Option<Vec<Vec<&'a str>>> {
+fn protected_ini_sections(name: &str, text: Option<&str>) -> Option<Vec<Vec<String>>> {
     let text = text.unwrap_or_default();
     // shortcut: lossy Git text also rejects literal U+FFFD; use raw blobs if that must be supported.
     if text.contains('\u{fffd}') {
         return None;
     }
-    let mut sections = Vec::new();
-    let mut protected = false;
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('[') {
-            let section = header.strip_suffix(']')?.trim();
-            protected = if name == "setup.cfg" {
-                matches!(section, "mypy" | "tool:pytest" | "flake8") || section.starts_with("mypy-")
-            } else {
-                matches!(section, "pytest" | "flake8") || section.starts_with("testenv")
-            };
-            if protected {
-                sections.push(Vec::new());
-            }
-        }
-        if protected {
-            sections.last_mut()?.push(line);
+    let text = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut blocks = vec![("", Vec::new())];
+    for line in text.split('\n') {
+        let header = line
+            .trim_end_matches([' ', '\t'])
+            .strip_prefix('[')
+            .and_then(|header| header.strip_suffix(']'))
+            .filter(|header| !header.is_empty() && !header.contains(['[', ']']));
+        if let Some(header) = header {
+            blocks.push((header, Vec::new()));
+        } else {
+            blocks.last_mut()?.1.push(line);
         }
     }
-    Some(sections)
+    Some(
+        blocks
+            .into_iter()
+            .filter(|(section, body)| {
+                section.is_empty()
+                    || section.eq_ignore_ascii_case("DEFAULT")
+                    || (if name == "setup.cfg" {
+                        matches!(*section, "mypy" | "tool:pytest" | "flake8")
+                            || section.starts_with("mypy-")
+                    } else {
+                        matches!(*section, "pytest" | "flake8") || section.starts_with("testenv")
+                    })
+                    || body.iter().any(|line| line.trim_start().starts_with('['))
+            })
+            .map(|(section, body)| {
+                std::iter::once(section)
+                    .chain(body.into_iter().filter_map(|line| {
+                        let line = line.trim_end();
+                        (!line.is_empty() && !line.trim_start().starts_with(['#', ';']))
+                            .then_some(line)
+                    }))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
 fn protected_toml_changed(
@@ -466,7 +490,14 @@ fn package_scripts_changed(base: Option<&str>, head: Option<&str>) -> Option<boo
     let head = parse_package_json(head).ok()?;
     let base = parse_package_json(base).ok()?;
     let (head_has_duplicates, head_scripts) = head.protected_scripts();
-    Some(head_has_duplicates || head_scripts != base.protected_scripts().1)
+    let (_, base_scripts) = base.protected_scripts();
+    let changed = if head_scripts.len() <= 1 && base_scripts.len() <= 1 {
+        head_scripts.first().unwrap_or(&[None; SCRIPT_KEYS.len()])
+            != base_scripts.first().unwrap_or(&[None; SCRIPT_KEYS.len()])
+    } else {
+        head_scripts != base_scripts
+    };
+    Some(head_has_duplicates || changed)
 }
 
 fn parse_package_json(text: Option<&str>) -> serde_json::Result<PackageJson> {

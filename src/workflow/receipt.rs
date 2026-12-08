@@ -57,7 +57,8 @@ pub fn config_hash<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
     let mut hash = 0xcbf29ce484222325u64;
     for (path, content) in files {
         for field in [path, content] {
-            for byte in (field.len() as u64)
+            for byte in u64::try_from(field.len())
+                .expect("receipt field length fits u64")
                 .to_le_bytes()
                 .into_iter()
                 .chain(field.bytes())

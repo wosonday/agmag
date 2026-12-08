@@ -906,8 +906,104 @@ fn tox_testenv_change_is_blocked() {
 #[test]
 fn tox_comment_only_change_passes() {
     let base = "[testenv]\ncommands = pytest\n[tox]\nenvlist = py312\n";
-    let head = " ; [testenv:ignored]\r\n [testenv] \r\n # comment\r\n  commands = pytest \r\n\r\n[tox]\nenvlist = py313\n";
+    let head = " ; [testenv:ignored]\r\n[testenv] \t\r\n # comment\r\ncommands = pytest \r\n\r\n[tox]\nenvlist = py313\n";
     assert!(scoped_replacement("tox.ini", base, head).is_empty());
+}
+
+#[test]
+fn ini_review_bypasses_are_blocked() {
+    for (path, base, head) in [
+        (
+            "setup.cfg",
+            "[metadata]\nname = app\n",
+            "[metadata]\nname = app\n[mypy] [x]\nignore_errors = True\n",
+        ),
+        (
+            "tox.ini",
+            "[testenv]\ndescription =\n    [note]\ncommands = pytest\n",
+            "[testenv]\ndescription =\n    [note]\ncommands = true\n",
+        ),
+        (
+            "tox.ini",
+            "[testenv]\ndescription = run tests\ncommands = pytest\n",
+            "[testenv]\ndescription = run tests\n    commands = pytest\n",
+        ),
+        (
+            "setup.cfg",
+            "",
+            "\u{feff}[tool:pytest]\naddopts = -k nonexistent\n",
+        ),
+        (
+            "setup.cfg",
+            "[metadata]\nname = app\n",
+            "[metadata]\nname = app\r[mypy]\rignore_errors = True\n",
+        ),
+        (
+            "setup.cfg",
+            "[mypy]\nstrict = True\n",
+            "[DEFAULT]\nignore_errors = True\n[mypy]\nstrict = True\n",
+        ),
+    ] {
+        assert_eq!(
+            scoped_replacement(path, base, head),
+            [format!("{path}: lint/CI config changed")],
+            "{head:?}",
+        );
+    }
+}
+
+#[test]
+fn ini_protected_blocks_keep_identity_order_and_indentation() {
+    let base = "[mypy]\nstrict = True\n[mypy]\nfiles = src\n[metadata]\nname = app\n";
+    assert!(scoped_replacement("setup.cfg", base, &base.replace("app", "new")).is_empty());
+    for head in [
+        base.replace("files = src", "files = other"),
+        base.replacen("[mypy]", "[MYPY]", 1),
+        base.replacen("[mypy]\n", "", 1),
+        base.replace("[metadata]\n", ""),
+        format!("{base}[mypy]\n"),
+    ] {
+        assert_eq!(
+            scoped_replacement("setup.cfg", base, &head),
+            ["setup.cfg: lint/CI config changed"],
+            "{head:?}",
+        );
+    }
+}
+
+#[test]
+fn ini_ambiguous_free_blocks_and_preamble_are_protected() {
+    for base in [
+        "key = old\n[metadata]\nname = app\n",
+        "[metadata]\nvalue = old\n    [note]\n",
+        "[metadata]\nvalue = old\n    [ -f foo ] && pytest\n",
+        "[metadata]\nvalue = old\n[bad] trailing\n",
+        "[default]\nvalue = old\n",
+    ] {
+        for path in ["setup.cfg", "tox.ini"] {
+            assert_eq!(
+                scoped_replacement(path, base, &base.replace("old", "new")),
+                [format!("{path}: lint/CI config changed")],
+            );
+        }
+    }
+}
+
+#[test]
+fn ini_normalizes_bom_and_universal_newlines() {
+    let base = "[mypy]\nstrict = True\n";
+    for head in [
+        format!("\u{feff}{base}"),
+        base.replace('\n', "\r\n"),
+        base.replace('\n', "\r"),
+    ] {
+        assert!(scoped_replacement("setup.cfg", base, &head).is_empty());
+    }
+    let diff = "diff --git a/setup.cfg b/setup.cfg\nold mode 100644\nnew mode 100755\n";
+    assert_eq!(
+        lint_bypass_violations_with_files(diff, |_, _| Some("\u{fffd}".into())),
+        ["setup.cfg: lint/CI config changed (unparseable)"],
+    );
 }
 
 #[test]
@@ -1292,6 +1388,14 @@ fn package_json_duplicate_scripts_changed_is_blocked() {
             ["package.json: lint/CI config changed"]
         );
     }
+    assert_eq!(
+        scoped_replacement(
+            "package.json",
+            r#"{"scripts":{"lint":"eslint ."}}"#,
+            r#"{"scripts":{"lint":"eslint ."},"scripts":{"build":"tsc"}}"#,
+        ),
+        ["package.json: lint/CI config changed"],
+    );
 }
 
 #[test]
@@ -1376,7 +1480,7 @@ fn lint_bypass_rejects_duplicate_protected_scripts_in_head() {
 #[test]
 fn lint_bypass_allows_non_verification_scripts() {
     let path = "package.json";
-    let base = r#"{"name":"app","scripts":{}}"#;
+    let base = r#"{"name":"app"}"#;
     for head in [
         r#"{"name":"app","scripts":{}}"#,
         r#"{"name":"app","scripts":{"build":"tsc","build":"node build.js"}}"#,
@@ -1403,10 +1507,7 @@ fn lint_bypass_compares_added_or_deleted_package_json_to_an_empty_object() {
             })
         };
         assert!(findings(r#"{"name":"app"}"#).is_empty());
-        assert_eq!(
-            findings(r#"{"scripts":{"build":"tsc"}}"#),
-            ["package.json: lint/CI config changed"],
-        );
+        assert!(findings(r#"{"scripts":{"build":"tsc"}}"#).is_empty());
         assert_eq!(
             findings(r#"{"scripts":{"lint":"run"}}"#),
             ["package.json: lint/CI config changed"],

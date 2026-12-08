@@ -140,6 +140,7 @@ struct WfGit {
     diff: RefCell<String>,
     head: RefCell<String>,
     head_on_clean_check: RefCell<Option<String>>,
+    on_files_at_rev: Option<Box<dyn Fn() -> Result<()>>>,
     outside: RefCell<Result<Vec<String>, String>>,
     files_at_head: RefCell<HashMap<String, String>>,
     files_at_base: RefCell<HashMap<String, String>>,
@@ -155,6 +156,7 @@ impl Default for WfGit {
             diff: RefCell::new(String::new()),
             head: RefCell::new(WORKFLOW_BASE_SHA.into()),
             head_on_clean_check: RefCell::new(None),
+            on_files_at_rev: None,
             outside: RefCell::new(Ok(vec!["src/lib.rs".into()])),
             files_at_head: RefCell::new(HashMap::new()),
             files_at_base: RefCell::new(HashMap::new()),
@@ -170,6 +172,9 @@ impl Git for WfGit {
         Ok(true)
     }
     fn files_at_rev(&self, _: &str, _: &str) -> Result<Vec<String>> {
+        if let Some(on_files_at_rev) = &self.on_files_at_rev {
+            on_files_at_rev()?;
+        }
         Ok(self.files_at_head.borrow().keys().cloned().collect())
     }
     fn head(&self, _cwd: &str) -> Result<String> {
@@ -1414,7 +1419,7 @@ fn attention_notifies_manager_but_never_sends_to_user() -> Result<()> {
 }
 
 struct GateFixture {
-    store: Store,
+    store: Rc<Store>,
     cfg: Config,
     git: WfGit,
     hc: WfHc,
@@ -1446,7 +1451,7 @@ impl GateFixture {
         assert!(store.cas_task_run(&row, "queued")?);
         let gate = FakeGate::default();
         let mut f = Self {
-            store,
+            store: Rc::new(store),
             cfg,
             git,
             hc,
@@ -1541,20 +1546,27 @@ fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
 fn lost_cas_stores_no_receipt_and_no_export() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_gate()?;
-    f.store.conn().execute_batch(
-        "CREATE TRIGGER winning_cancel BEFORE UPDATE ON task_runs
-         WHEN OLD.state = 'gate_checking' AND NEW.state != 'cancelled'
-         BEGIN
-           UPDATE task_runs SET state = 'cancelled' WHERE task_id = OLD.task_id;
-           SELECT RAISE(IGNORE);
-         END;",
-    )?;
+    let store = Rc::clone(&f.store);
+    f.git.on_files_at_rev = Some(Box::new(move || {
+        assert!(store.conn().is_autocommit());
+        let mut row = store.task_run("abc")?.unwrap();
+        row.state = "cancelled".into();
+        assert!(store.cas_task_run(&row, "gate_checking")?);
+        Ok(())
+    }));
     f.gate.queue(true, "ok");
     f.tick()?;
     let row = f.row()?;
+    assert_eq!(row.state, "cancelled");
     assert_eq!(row.attempt, 0, "passing gate must lose the run CAS");
     assert_eq!(f.gate.starts(), 1);
     assert_eq!(f.store.audit_receipt("abc")?, None);
+    let actions: i64 = f.store.conn().query_row(
+        "SELECT count(*) FROM actions WHERE kind IN ('workflow_gate', 'workflow_error')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(actions, 0);
     for cwd in [&row.repo_cwd, &row.worktree_path] {
         assert!(
             !Path::new(cwd)

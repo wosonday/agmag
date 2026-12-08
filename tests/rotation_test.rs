@@ -1781,6 +1781,29 @@ fn busy_pending_before_timeout_no_warning() -> Result<()> {
 }
 
 #[test]
+fn idle_pending_blocked_by_provider_never_warns_waiting_idle() -> Result<()> {
+    let (store, _, _tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    go_idle(&store, 5);
+    let cfg = Config::builtin();
+    let hc = interactive_hc("claude-code", "idle");
+    let git = FakeGit::default();
+    let deadline = 1_000 + i64::try_from(cfg.policy.handoff_timeout_min)? * MIN;
+    for now in [1_000, deadline + 1, 2 * deadline] {
+        block_claude_successor(&store, now)?;
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "pending");
+    }
+    assert!(hc.calls.borrow().is_empty());
+    assert!(
+        !store
+            .inbox(true)?
+            .iter()
+            .any(|i| i.kind.as_deref() == Some("waiting_idle"))
+    );
+    Ok(())
+}
+
+#[test]
 fn pending_wait_detail_keeps_first_seen_for_busy_warning() -> Result<()> {
     let (store, _, _tmp) = managed_at("claude-code", Source::Claude, 80)?;
     let cfg = Config::builtin();

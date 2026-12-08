@@ -610,7 +610,7 @@ fn advance_interactive(
                 return warn_waiting_idle(store, cfg, r, now);
             };
             if let Some(reason) = successor_blocked(store, cfg, app, now)? {
-                warn_waiting_idle(store, cfg, r, now)?;
+                // The source is idle here: the wait is on the provider, not on the agent (R3 is busy-only).
                 return rotation_wait(store, r, &reason, now);
             }
             let Some(cwd) = r

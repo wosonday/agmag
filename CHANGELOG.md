@@ -8,7 +8,7 @@
 
 - Gate chặn thay đổi các tệp cấu hình ESLint, TypeScript, Ruff, Clippy, rustfmt và GitHub Actions được bảo vệ. Với `pyproject.toml`, `Cargo.toml` và `package.json`, gate so sánh các mục lint và script được bảo vệ để vẫn cho phép cập nhật phiên bản và dependency ở các mục khác.
 - Gate bảo vệ `.agents/memory/published/` và `.ua/`. Bật `[workflow].require_commit_prefix` để yêu cầu tiền tố `<ID task>:` trên tiêu đề commit. Mặc định tắt. Quy tắc này chạy khi bật `block_lint_bypass` và miễn cho commit chỉ sửa tệp trong `.agents/`.
-- Khi gate đạt, agm lưu biên nhận vào CSDL kèm SHA và dấu vân tay cấu hình, rồi xuất bản sao JSON ra `.agents/.runtime/audit/<ID>.json` trong repo chính. Với mục gắn với workflow, guard `ready` yêu cầu biên nhận khớp HEAD hoặc một tổ tiên chỉ có thay đổi trong `.agents/` kể từ lần gate đạt.
+- Khi gate đạt, agm lưu biên nhận vào CSDL kèm SHA và dấu vân tay cấu hình, rồi xuất bản sao JSON ra `.agents/.runtime/audit/<ID>.json` trong repo chính. Với mục gắn với workflow, guard `ready` yêu cầu biên nhận khớp HEAD hoặc một tổ tiên chỉ có thay đổi trong `.agents/` kể từ lần gate đạt. Biên nhận chỉ cấp khi worktree sạch sau gate và ghi rõ guard có chạy hay không; lỗi ghi bản sao JSON chỉ cảnh báo, không làm gate thất bại. CSDL lên schema v10 (bảng `audit_receipts`).
 
 ### Thay đổi
 

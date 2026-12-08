@@ -123,7 +123,8 @@ impl Engine {
         };
         if let Some(raw) = &run.files_allowed {
             let patterns = raw
-                .split(", ")
+                .split(',')
+                .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>();

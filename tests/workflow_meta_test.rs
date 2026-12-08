@@ -385,6 +385,66 @@ fn submodule_log_paths_are_checked() {
 }
 
 #[test]
+fn submodule_log_lines_are_each_checked() {
+    let scope = ["src/a.rs".to_string(), "vendor/ok".to_string()];
+    let mixed = "diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-a
++b
+Submodule vendor/sub 1111111..2222222:
+  > bump
+";
+    assert_eq!(out_of_scope_paths(mixed, &scope), ["vendor/sub"]);
+    let several = "Submodule vendor/evil 1111111..2222222:
+  > a
+Submodule vendor/ok 3333333..4444444:
+  > b
+";
+    assert_eq!(out_of_scope_paths(several, &scope), ["vendor/evil"]);
+    let suffixed = "Submodule vendor/ok 2222222...1111111 (rewind):
+Submodule vendor/ok 0000000...2222222 (new submodule)
+";
+    assert!(out_of_scope_paths(suffixed, &scope).is_empty());
+    assert_eq!(
+        out_of_scope_paths(
+            "Submodule vendor/ok contains modified content
+",
+            &scope
+        ),
+        ["<unreadable diff entry>"]
+    );
+}
+
+#[test]
+fn binary_mode_only_and_empty_new_files_are_readable() {
+    let scope = ["src/**".to_string()];
+    for diff in [
+        "diff --git a/src/a.png b/src/a.png
+new file mode 100644
+index 0000000..1111111
+Binary files /dev/null and b/src/a.png differ
+",
+        "diff --git a/src/run.sh b/src/run.sh
+old mode 100644
+new mode 100755
+",
+        "diff --git a/src/empty.rs b/src/empty.rs
+new file mode 100644
+index 0000000..e69de29
+",
+    ] {
+        assert!(out_of_scope_paths(diff, &scope).is_empty(), "{diff}");
+        assert_eq!(
+            out_of_scope_paths(&diff.replace("src/", "lib/"), &scope).len(),
+            1,
+            "{diff}"
+        );
+    }
+}
+
+#[test]
 fn gitlinks_and_symlinks_obey_scope() {
     for mode in ["160000", "120000"] {
         let diff = format!(

@@ -242,7 +242,24 @@ pub fn out_of_scope_paths(diff: &str, patterns: &[String]) -> Vec<String> {
     let mut outside = BTreeSet::new();
     for file in diff_files(diff) {
         let (old, new) = read_diff_paths(&mut file.lines().peekable());
-        if old.is_none() && new.is_none() && !file.trim().is_empty() {
+        // `--submodule=log` output has no `diff --git` header and may list several submodules.
+        let mut submodules = 0;
+        for rest in file
+            .lines()
+            .filter_map(|line| line.strip_prefix("Submodule "))
+        {
+            submodules += 1;
+            match submodule_path(rest) {
+                Some(path) if path_allowed(patterns, &path) => {}
+                Some(path) => {
+                    outside.insert(path);
+                }
+                None => {
+                    outside.insert("<unreadable diff entry>".into());
+                }
+            }
+        }
+        if old.is_none() && new.is_none() && submodules == 0 && !file.trim().is_empty() {
             outside.insert("<unreadable diff entry>".into());
         }
         outside.extend(
@@ -301,6 +318,15 @@ pub fn lint_bypass_violations_with_files(
     out
 }
 
+/// Path from `Submodule <path> <sha>..<sha>[:| (suffix)]`: the text before the first ` <hex>..` token.
+fn submodule_path(rest: &str) -> Option<String> {
+    rest.match_indices(' ').find_map(|(at, _)| {
+        let tail = &rest[at + 1..];
+        let hex = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+        (hex >= 7 && tail[hex..].starts_with("..")).then(|| decode_path(&rest[..at]))?
+    })
+}
+
 fn diff_files(diff: &str) -> impl Iterator<Item = &str> {
     diff.strip_prefix("diff --git ")
         .unwrap_or(diff)
@@ -325,11 +351,6 @@ fn read_diff_paths(lines: &mut Peekable<Lines<'_>>) -> (Option<String>, Option<S
             .or_else(|| line.strip_prefix("copy to "))
         {
             new_path = decode_path(rest);
-        } else if let Some(rest) = line.strip_prefix("Submodule ")
-            && let Some((path, _)) = rest.rsplit_once(' ')
-        {
-            old_path = decode_path(path);
-            new_path = old_path.clone();
         }
     }
     (old_path, new_path)

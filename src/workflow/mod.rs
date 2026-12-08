@@ -1,3 +1,4 @@
+pub mod brief;
 pub mod engine;
 pub mod gate;
 pub mod meta;

@@ -504,6 +504,86 @@ fn submit_refuses_unknown_skill_or_missing_ref() -> Result<()> {
 }
 
 #[test]
+fn submit_rejects_underpowered_snc_without_writing_run() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    task_file(repo.path(), "snc: 0/0/2\ntier: fast\n");
+    let store = Store::open_in_memory()?;
+    let err = submit(
+        &store,
+        &Config::builtin(),
+        &WfGit::default(),
+        &request(repo.path()),
+        &USER,
+        "ceo",
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().starts_with("brief check failed:\n"),
+        "{err}"
+    );
+    assert!(store.task_run("abc")?.is_none());
+    assert!(action_kinds(&store).is_empty());
+    Ok(())
+}
+
+#[test]
+fn submit_snc_uses_resolved_tier() -> Result<()> {
+    for (text, explicit, expected) in [
+        ("snc: 0/0/2\ntier: fast", Some("strong"), "strong"),
+        ("snc: 0/0/2\ntier: strong", None, "strong"),
+        ("snc: 1/0/0", None, "fast"),
+        ("tier: mid\ngate: git --version\nskills: none", None, "mid"),
+    ] {
+        let repo = tempfile::tempdir()?;
+        task_file(repo.path(), text);
+        let store = Store::open_in_memory()?;
+        let mut req = request(repo.path());
+        req.tier = explicit.map(str::to_string);
+        let row = submit(
+            &store,
+            &Config::builtin(),
+            &WfGit::default(),
+            &req,
+            &USER,
+            "ceo",
+            1,
+        )?;
+        assert_eq!(row.tier, expected);
+        assert_eq!(store.task_run("abc")?, Some(row));
+    }
+    Ok(())
+}
+
+#[test]
+fn submit_strict_requires_task_file_and_complete_brief() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let mut cfg = Config::builtin();
+    cfg.workflow.strict_brief = true;
+    let store = Store::open_in_memory()?;
+    let req = request(repo.path());
+    let git = WfGit::default();
+    let err = submit(&store, &cfg, &git, &req, &USER, "ceo", 1).unwrap_err();
+    assert_eq!(err.to_string(), "brief check failed: no task file");
+    task_file(repo.path(), "tier: mid");
+    let err = submit(&store, &cfg, &git, &req, &USER, "ceo", 1).unwrap_err();
+    assert!(
+        err.to_string().contains("missing required field goal:"),
+        "{err}"
+    );
+    assert!(store.task_run("abc")?.is_none());
+    task_file(
+        repo.path(),
+        "\u{feff}task_id: abc\r\nowner: ceo\r\ntier: mid\r\nphase: implementation\r\nwork_type: feature\r\nponytail: full\r\nskills: none\r\nskill_refs: none\r\nfiles_allowed: src/\r\ngoal: x\r\nout_of_scope: other\r\nverify: git --version\r\n",
+    );
+    assert_eq!(
+        submit(&store, &cfg, &git, &req, &USER, "ceo", 1)?.tier,
+        "mid"
+    );
+    Ok(())
+}
+
+#[test]
 fn submit_reads_task_file_and_defaults() -> Result<()> {
     let repo = tempfile::tempdir()?;
     let path = task_file(repo.path(), "tier: vừa\nverify: git --version\n");

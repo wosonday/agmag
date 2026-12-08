@@ -13,6 +13,7 @@ use crate::hc::{Hc, HcFailure, terminal_row_from};
 use crate::policy;
 use crate::store::{Store, TaskRun};
 
+use super::brief::{parse_brief, validate_brief};
 use super::gate::{
     GateExec, GateJob, GateOutcome, Side, commit_prefix_violations,
     lint_bypass_violations_with_files,
@@ -1478,13 +1479,14 @@ pub fn submit_with_hc(
     } else {
         None
     };
-    let meta = match &task_file {
-        Some(path) => parse_task_file(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("read task file {}", path.display()))?,
-        ),
-        None => Default::default(),
-    };
+    let text = task_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read task file {}", path.display()))
+        })
+        .transpose()?;
+    let meta = text.as_deref().map(parse_task_file).unwrap_or_default();
     check_task_skills(&cfg.skills, &meta, repo)?;
     let tier = req
         .tier
@@ -1492,6 +1494,24 @@ pub fn submit_with_hc(
         .or(meta.tier.as_deref())
         .unwrap_or("fast");
     let tier = Tier::parse(tier).with_context(|| format!("unknown tier: {tier}"))?;
+    if let Some(text) = &text {
+        let errors = validate_brief(
+            &parse_brief(text),
+            tier,
+            &req.task_id,
+            cfg.workflow.strict_brief,
+        );
+        ensure!(
+            errors.is_empty(),
+            "brief check failed:\n{}",
+            errors.join("\n")
+        );
+    } else {
+        ensure!(
+            !cfg.workflow.strict_brief,
+            "brief check failed: no task file"
+        );
+    }
     let gate = req
         .gate
         .as_deref()

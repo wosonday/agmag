@@ -240,8 +240,8 @@ Từ 0.10.0, tệp review đã commit phải có dòng `verdict: PASS` hoặc `v
 Dòng verdict đầu tiên được dùng; thiếu dòng hoặc FAIL / CHƯA ĐẠT / CONFLICT bị từ chối.
 PASS có mục/tiêu đề Blocker là mâu thuẫn; mọi tag `class:` phải thuộc tập trong
 `agm-reviewer-protocol`. Khi workflow lưu bản ghi PASS cho mục này, `review=` phải khớp
-đường dẫn và SHA của bản ghi đó. `[branches].require_verdict = false` tắt các kiểm tra mới,
-vẫn giữ toàn bộ kiểm tra git bên dưới.
+đường dẫn và SHA của bản ghi đó. `[branches].require_verdict = false` tắt kiểm tra verdict,
+Blocker, tag `class:` và đối chiếu `review=` với bản ghi review của workflow.
 
 Bảo vệ được kích hoạt khi:
 - cập nhật đặt `status=ready`, **hoặc**
@@ -258,10 +258,11 @@ Khi đó, mọi điều kiện sau phải đúng:
 | (0.4.1) `review` có dạng `.agents/reviews/<tệp>.md@<sha>` ở token đầu, `<sha>` hex 12–40 ký tự (lấy từ lần cập nhật hoặc từ tệp) | Bị từ chối: thiếu bằng chứng review hoặc sai định dạng. |
 | (0.4.1) Tệp review đã **commit ở HEAD** và nhắc 7 ký tự đầu của `<sha>` | Bị từ chối: review chưa commit, hoặc review một commit khác. |
 | (0.4.1) Từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/` | Bị từ chối và liệt kê tệp đã đổi: mã sửa sau review, phải review lại. |
+| (0.10.0) Với mục gắn với lượt workflow chưa bị huỷ, biên nhận gate trong CSDL phải khớp HEAD. SHA cũ được chấp nhận nếu là tổ tiên của HEAD và diff tới HEAD chỉ thay đổi tệp trong `.agents/`. | Bị từ chối và yêu cầu chạy lại gate. |
 
 Khi bị từ chối, tệp **không đổi một byte**. Lần thử vẫn được ghi vào nhật ký `actions`.
 
-> Guard chứng minh Reviewer **đã chạy trên đúng mã đang `ready`**, và review **ĐẠT** (có dòng `verdict: PASS` / `kết luận: ĐẠT` được đọc; `[branches].require_verdict = false` tắt các kiểm tra đó), và không kiểm Audit (`verify` là văn bản tự do). Các lệnh git của guard (`ls-tree`, `show`, `diff`) chạy trước khi lấy khóa; SHA lạ hoặc git lỗi thì guard từ chối.
+> Guard chạy các lệnh git trước khi lấy khóa và từ chối nếu SHA sai hoặc git báo lỗi.
 
 ### 4.5. Ai được ghi
 
@@ -444,13 +445,17 @@ Lưu ý: tin gửi qua MCP mà **không có** `HC_TERMINAL_ID` sẽ mang ngườ
 | `agm workflow resume <ID>` | Tiếp tục lượt `paused`/`needs_attention`. |
 | `agm workflow cancel <ID>` | Huỷ lượt; không kill phiên Claude/Codex. |
 
-Trạng thái: `queued` → `spawning` → `working` → `reviewing` → `docs_updating` → `ready`; rẽ nhánh `paused` (có câu hỏi/chặn cần người) và `needs_attention` (hết vòng review hoặc lỗi). Gate chạy 0 token trước khi gọi reviewer: worktree phải sạch, diff không thêm `eslint-disable`/`@ts-ignore`/`@ts-nocheck` (chỉ tệp JS/TS; đổi `eslint.config.*`/`.eslintrc*` cũng bị chặn), rồi chạy `gate_cmd`. Hai lần fail cùng tier → tự nâng `fast → mid → strong`; fail ở `strong` → `needs_attention` + hộp thư. `agm policy off` dừng engine; daemon khởi động lại không spawn trùng.
+Trạng thái: `queued` → `spawning` → `working` → `reviewing` → `docs_updating` → `ready`; rẽ nhánh `paused` (có câu hỏi/chặn cần người) và `needs_attention` (hết vòng review hoặc lỗi). Gate chạy 0 token trước khi gọi reviewer và yêu cầu worktree sạch. Hai lần fail cùng tier → tự nâng `fast → mid → strong`; fail ở `strong` → `needs_attention` + hộp thư. `agm policy off` dừng engine; daemon khởi động lại không spawn trùng.
 
-Cấu hình `[workflow]` trong `providers.toml`:
+Khi `block_lint_bypass = true`, agm kiểm diff trước khi chạy `gate_cmd`. Gate chặn chỉ thị bỏ qua lint trong JS/TS, Python và Rust, thay đổi cấu hình lint/CI được bảo vệ, và thay đổi trong `.agents/memory/published/` hoặc `.ua/`. Với `pyproject.toml`, `Cargo.toml` và `package.json`, gate kiểm các mục lint và script liên quan để vẫn cho phép cập nhật phiên bản hoặc dependency ở các mục khác. Nếu bật thêm `require_commit_prefix`, commit phải có tiêu đề bắt đầu bằng `<ID task>:`. Commit chỉ sửa tệp trong `.agents/` được miễn quy tắc tiền tố.
+
+Khi gate đạt, agm lưu biên nhận trong CSDL với SHA của HEAD, SHA gốc và dấu vân tay cấu hình đã commit. Bản JSON trong `.agents/.runtime/audit/<ID>.json` của repo chính dùng để tra cứu. Guard `ready` đọc biên nhận từ CSDL (xem §4.4).
+
+Các khóa sau nằm trong `providers.toml`.
 
 ```toml
 [branches]
-require_verdict = true           # false = chỉ kiểm bằng chứng git như trước
+require_verdict = true           # kiểm verdict và đối chiếu bản ghi review của workflow nếu có
 
 [workflow]
 fast_template = "worker-fast"
@@ -461,8 +466,9 @@ docs_template = ""               # "" = không có bước docs (mặc định)
 default_gate = ""                # "" = không có; dùng khi submit không truyền gate
 gate_allow = []                  # lệnh gate đầy đủ bổ sung cho agent được submit
 block_lint_bypass = true
+require_commit_prefix = false    # chỉ áp dụng khi block_lint_bypass bật
 retire_workers = true            # chỉ dừng thợ OpenCode bị thay thế
-max_review_rounds = 2            # số verdict CHƯA ĐẠT trước needs_attention
+max_review_rounds = 2            # từ 0.10.0, mặc định đưa lượt chạy vào needs_attention sau hai review CHƯA ĐẠT
 stage_timeout_min = 120
 gate_timeout_min = 30
 worktree_root = ""               # "" = <thư mục cha của repo>/<tên repo>.wt

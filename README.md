@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.9.0** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.0** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.9.0
+agm --version                   # agm 0.10.0
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -276,7 +276,7 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 
 ### BRANCHES.md
 
-`agm branch get <ENTRY> [--file PATH]` prints one entry; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` updates it. `--file` defaults to `BRANCHES.md`, which must already exist (agm never creates it; create it with a title line first); the MCP tools need an absolute path. Entries are `### <lane>/<slug>` blocks of `- key: value` lines. Writes take the lock directory `<dir of BRANCHES.md>/.agents/.runtime/locks/branches` (agm holds it for milliseconds, waits up to 30 s and reclaims a lock older than 60 s, so do not take it by hand with `mkdir`: a manual hold over 60 s can be reclaimed and lose an update) and write via temp file + rename. Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` keeps the old git-only checks. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
+`agm branch get <ENTRY> [--file PATH]` prints one entry; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` updates it. `--file` defaults to `BRANCHES.md`, which must already exist (agm never creates it; create it with a title line first); the MCP tools need an absolute path. Entries are `### <lane>/<slug>` blocks of `- key: value` lines. Writes take the lock directory `<dir of BRANCHES.md>/.agents/.runtime/locks/branches` (agm holds it for milliseconds, waits up to 30 s and reclaims a lock older than 60 s, so do not take it by hand with `mkdir`: a manual hold over 60 s can be reclaimed and lose an update) and write via temp file + rename. Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` disables the verdict, Blocker, class tag and workflow review matching checks. If the entry is associated with a non-cancelled workflow run, agm requires a passing gate receipt in its database for the current HEAD. It accepts a receipt for an ancestor when only files in `.agents/` changed since the gate passed. If the receipt is missing or stale, re-run the gate. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
 
 ## 7. All commands
 
@@ -414,7 +414,7 @@ spawn_cpu_interval_ms = 1000    # ms between CPU samples (clamped to sysinfo's m
 # spawn_min_free_disk_gb = 5    # min free GB on every disk that blocks spawn; absent (None) = off
 
 [branches]
-require_verdict = true            # false = legacy git-only review checks
+require_verdict = true            # check the verdict and match any stored workflow review reference
 
 [workflow]
 fast_template = "worker-fast"      # tier → hc template
@@ -424,7 +424,8 @@ reviewer_template = "reviewer"     # "" = no review stage
 docs_template = ""                 # "" = no docs stage (default)
 default_gate = ""                  # "" = none; fallback when no gate is supplied
 gate_allow = []                    # additional full gate commands agents may submit
-block_lint_bypass = true
+block_lint_bypass = true           # check lint suppressions, lint/CI config and protected paths before running the gate
+require_commit_prefix = false      # with block_lint_bypass, require <task ID>: and exempt .agents/-only commits
 retire_workers = true
 max_review_rounds = 2              # CHƯA ĐẠT verdicts before needs_attention (>= 1)
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)

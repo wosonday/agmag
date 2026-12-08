@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-08
+
+### Thêm mới
+
+- Gate chặn thay đổi các tệp cấu hình ESLint, TypeScript, Ruff, Clippy, rustfmt và GitHub Actions được bảo vệ. Với `pyproject.toml`, `Cargo.toml` và `package.json`, gate so sánh các mục lint và script được bảo vệ để vẫn cho phép cập nhật phiên bản và dependency ở các mục khác.
+- Gate bảo vệ `.agents/memory/published/` và `.ua/`. Bật `[workflow].require_commit_prefix` để yêu cầu tiền tố `<ID task>:` trên tiêu đề commit. Mặc định tắt. Quy tắc này chạy khi bật `block_lint_bypass` và miễn cho commit chỉ sửa tệp trong `.agents/`.
+- Khi gate đạt, agm lưu biên nhận vào CSDL kèm SHA và dấu vân tay cấu hình, rồi xuất bản sao JSON ra `.agents/.runtime/audit/<ID>.json` trong repo chính. Với mục gắn với workflow, guard `ready` yêu cầu biên nhận khớp HEAD hoặc một tổ tiên chỉ có thay đổi trong `.agents/` kể từ lần gate đạt.
+
+### Thay đổi
+
+- Kiểm tra chỉ thị bỏ qua lint mở rộng sang Python (`noqa`, `type: ignore`, `pyright: ignore`) và Rust (`allow`, `expect`, kể cả qua `cfg_attr`).
+- Tệp review đã commit cần dòng `verdict: PASS` hoặc `verdict: ĐẠT` để đặt `ready`. agm từ chối verdict PASS có Blocker hoặc tag `class:` ngoài tập cho phép, đồng thời đối chiếu đường dẫn và SHA với bản ghi review của workflow nếu có. Đặt `[branches].require_verdict = false` để tắt các kiểm tra verdict và đối chiếu review này.
+- `[workflow].max_review_rounds` giảm mặc định từ 3 xuống 2. Lượt chạy chuyển sang `needs_attention` sau hai review CHƯA ĐẠT theo mặc định.
+
 ## [0.9.0] - 2026-12-01
 
 ### Thêm mới

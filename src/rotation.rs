@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{Transaction, TransactionBehavior, params};
 
 use crate::actions::{self, Caller, SpawnReq};
 use crate::config::Config;
@@ -216,7 +216,9 @@ pub fn start(
     } else {
         format!("{ACTIVE_STATES_SQL}, 'failed', 'needs_attention'")
     };
-    let busy: bool = store.conn().query_row(
+    // Take the write lock before checking; the guard rolls back on every early exit.
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+    let busy: bool = tx.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM rotations WHERE old_terminal = ?1 AND state IN ({states}))"
         ),
@@ -236,11 +238,12 @@ pub fn start(
         .map(|spec| spec.cwd)
         .filter(|c| !c.trim().is_empty())
         .or_else(|| t.cwd.clone().filter(|c| !c.trim().is_empty()));
-    store.conn().execute(
+    tx.execute(
         "INSERT INTO rotations (task, old_terminal, app, cwd, state, ctx_pct, updated_ms)
          VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
         params![t.task, t.address, t.app, rotation_cwd, ctx_pct, now],
     )?;
+    tx.commit()?;
     Ok(true)
 }
 

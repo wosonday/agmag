@@ -1594,7 +1594,7 @@ fn rotation_waits_for_health_before_retiring_opencode_worker() -> Result<()> {
 }
 
 #[test]
-fn rotation_cex_concurrent_start_reproduces() -> Result<()> {
+fn concurrent_start_inserts_one_rotation() -> Result<()> {
     use std::ffi::{c_int, c_void};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1647,14 +1647,55 @@ fn rotation_cex_concurrent_start_reproduces() -> Result<()> {
     start.send(())?;
     worker_waiting.recv_timeout(WAIT)?;
 
-    // The competing call has checked for an active row and is blocked at its write.
-    assert!(rotation::start(&store, "t1", Some(80.0), false, 2)?);
+    // Keep the competing call paused at its write while this connection starts first.
     writer.commit()?;
+    assert!(rotation::start(&store, "t1", Some(80.0), false, 2)?);
     resume.send(())?;
     let second = worker.join().expect("manual start worker")?;
-    // R1: SELECT and INSERT are not atomic across the two connections.
-    assert!(second);
+    assert!(!second);
+    assert_eq!(rotation_count(&store)?, 1);
+    Ok(())
+}
+
+#[test]
+fn start_on_two_terminals_inserts_two() -> Result<()> {
+    let store = setup("opencode", "idle")?;
+    store.upsert_terminal(&TerminalRow {
+        address: "t2".into(),
+        app: Some("codex".into()),
+        state: "live".into(),
+        managed: true,
+        ..Default::default()
+    })?;
+
+    assert!(rotation::start(&store, "t1", None, false, 1)?);
+    assert!(!rotation::start(&store, "t1", None, true, 2)?);
+    assert!(store.conn().is_autocommit());
+    assert!(rotation::start(&store, "t2", None, true, 3)?);
     assert_eq!(rotation_count(&store)?, 2);
+    Ok(())
+}
+
+#[test]
+fn start_rolls_back_on_insert_error() -> Result<()> {
+    let store = setup("opencode", "idle")?;
+    // FAIL preserves earlier trigger writes unless the whole transaction is rolled back.
+    store.conn().execute_batch(
+        "CREATE TEMP TRIGGER fail_rotation BEFORE INSERT ON rotations BEGIN
+             UPDATE terminals SET state = 'finished' WHERE address = NEW.old_terminal;
+             SELECT RAISE(FAIL, 'rotation insert failed');
+         END;",
+    )?;
+
+    let err = rotation::start(&store, "t1", None, true, 1).unwrap_err();
+    assert!(err.to_string().contains("rotation insert failed"), "{err}");
+    assert!(store.conn().is_autocommit());
+    assert_eq!(store.terminal("t1")?.unwrap().state, "live");
+    assert_eq!(rotation_count(&store)?, 0);
+
+    store.conn().execute_batch("DROP TRIGGER fail_rotation;")?;
+    assert!(rotation::start(&store, "t1", None, true, 2)?);
+    assert_eq!(rotation_count(&store)?, 1);
     Ok(())
 }
 

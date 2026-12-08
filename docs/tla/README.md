@@ -1,6 +1,9 @@
 # TLA+ models
 
-- `BranchesLock.tla`: historical BRANCHES.md directory-lock diagnosis.
+- `BranchesLock.tla`: retired 0.10.1 BRANCHES.md directory-lock diagnosis,
+  unchanged as the record of F1, F2 and F3.
+- `BranchesFileLock.tla`: 0.10.2 OS file-lock safety, crash release and
+  mutation checks ([mapping and commands](#0102-os-file-lock)).
 - `ManagedRotation.tla`: managed rotation, crash recovery and mutation checks
   (see [Managed rotation](#managed-rotation)).
 - `WorkflowLifecycle.tla`: workflow lifecycle, restart and policy checks
@@ -8,8 +11,8 @@
 
 ## BRANCHES.md lock model
 
-This is a bounded model of `src/branches.rs::acquire_lock_with` and the
-read/write critical section in `do_update`. It diagnoses the current lock;
+`BranchesLock.tla` is a bounded model of the retired directory-based
+`src/branches.rs::acquire_lock_with` and `do_update`. It diagnoses that lock;
 it does not propose or implement a fix. Results: [FINDINGS.md](FINDINGS.md).
 
 ## Run TLC
@@ -150,6 +153,102 @@ The F1/F2/F3 tests first failed assertions of the desired safety properties, the
 flipped to preserve today's faulty behavior, as Task 5 requires. Change those
 assertions when a separately approved lock fix lands. No production lock code
 is changed here.
+
+## 0.10.2 OS file lock
+
+`BranchesFileLock.tla` models the Task 1 algorithm, independently of its
+implementation. Three one-shot writers move through idle, waiting, opened,
+locked, cs, done, crashed or timeout. `Open` captures `pathFile` in
+`heldFile[p]`; atomic `TryLock` excludes other handles to that same identity.
+`locks` retains all kernel holders (including different identities in the
+identity-check mutation); `holder` is one representative, not the mutex
+oracle. `IdentityCheck` drops a stale handle and retries before entering CS.
+`Read` captures the content version, `Write` checks it against the latest
+version and increments it, and `Release` unlocks without deleting the file.
+`Crash` may occur at any nonterminal step and releases even a pre-check lock.
+
+There is no clock, TTL or stale reclaim. A pause is arbitrary stuttering;
+weak fairness of each non-crash action rules out permanent suspension.
+Crashes are not assumed fair. Each writer can crash once and never restarts.
+Timeouts nondeterministically permit an acquisition to give up, rather than
+modeling seconds. `WaitingWritersFinish` requires completion, crash or timeout,
+not merely a transient CS visit.
+
+`Replace` is always part of `Next`, but is enabled only with no kernel lock.
+One replacement, identity 0 -> 1, represents the open/replace/lock race;
+it preserves BRANCHES.md content because only the lock file is replaced.
+This finite replacement bound also excludes an infinite external replacement
+loop that could defeat weak-fair acquisition. Replacing/deleting a held file
+is unsupported: Windows rejects it; Unix cannot prevent an external unlink.
+The Unix identity check does not make that unsupported operation safe.
+
+`Mutex` counts every CS writer, irrespective of inode. `NoLostUpdate`
+records a stale read at any write. `CrashFreesLock`, checked with
+`TIMEOUTS = FALSE`, requires every surviving waiter after a holder crash to
+reach CS or finish; a waiter that itself crashes is excused. Thus if any
+waiter stays live, some waiter eventually enters CS. `holderCrashed` records
+an actual crash while locked, so the property is not an implication whose
+antecedent disappears when the kernel releases the lock.
+
+These are bounded protocol checks, not verification of OS syscall semantics,
+I/O error handling, repeated updates, unbounded replacements or cross-OS locks.
+The existing directory model and its historical results remain unchanged.
+
+### Reproduce checks and mutations
+
+Run from `docs/tla` with `TLA2TOOLS` set. This standard-library recipe writes
+each override `.cfg`, state directory and full log outside the repository.
+It asserts the exact violated property as well as exit status; parser errors
+cannot pass as detected mutations. The unmutated controls check the same
+properties first, with and without timeouts.
+
+```python
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+scratch = Path(tempfile.gettempdir()) / "opencode/branches-file-lock"
+scratch.mkdir(parents=True, exist_ok=True)
+base = Path("BranchesFileLock.cfg").read_text()
+checks = [
+    ("timeouts", True, None, "TypeOK Mutex NoLostUpdate",
+     "WaitingWritersFinish", 0),
+    ("no-timeouts", False, None, "TypeOK Mutex NoLostUpdate",
+     "WaitingWritersFinish CrashFreesLock", 0),
+    ("identity-mut", True, "MUT_NO_IDENTITY_CHECK", "Mutex", "", 12),
+    ("crash-mut", False, "MUT_NO_CRASH_RELEASE", "TypeOK Mutex NoLostUpdate",
+     "CrashFreesLock", 13),
+]
+for name, timeouts, mutation, invariants, properties, expected in checks:
+    cfg = base.split("INVARIANTS")[0]
+    if not timeouts:
+        cfg = cfg.replace("TIMEOUTS = TRUE", "TIMEOUTS = FALSE")
+    if mutation:
+        cfg = cfg.replace(f"{mutation} = FALSE", f"{mutation} = TRUE")
+    cfg += f"INVARIANTS {invariants}\nCHECK_DEADLOCK FALSE\n"
+    if properties:
+        cfg += f"PROPERTIES {properties}\n"
+    config = scratch / f"{name}.cfg"
+    config.write_text(cfg)
+    result = subprocess.run([
+        "java", "-Xmx2g", "-XX:+UseParallelGC", "-cp", os.environ["TLA2TOOLS"],
+        "tlc2.TLC", "-workers", "1", "-seed", "1", "-fp", "0",
+        "-noGenerateSpecTE", "-difftrace",
+        "-metadir", str(scratch / f"{name}-states"),
+        "-config", str(config), "BranchesFileLock.tla",
+    ], capture_output=True, text=True)
+    text = result.stdout + result.stderr
+    (scratch / f"{name}.log").write_text(text)
+    assert result.returncode == expected, (name, text)
+    if expected == 12:
+        assert "Invariant Mutex is violated" in text, text
+    elif expected == 13:
+        assert "Temporal property CrashFreesLock was violated" in text, text
+    else:
+        assert "Model checking completed. No error has been found." in text, text
+    print(name, result.returncode)
+```
 
 ## Managed rotation
 

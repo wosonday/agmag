@@ -1,6 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.10.2**; khóa thư mục của 0.9/0.10.1 không còn áp dụng.
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -29,7 +30,7 @@
 | Vấn đề trước 0.4.0 | Giải pháp ở 0.4.0 |
 |---|---|
 | Agent gọi `agm send` / `agm spawn` qua PowerShell hay lỗi cú pháp (cờ `--type`, ngoặc kép lồng nhau, mã tiếng Việt có dấu cách như `"BÁO CÁO"`). | **`agm mcp`**: agent gọi tool có JSON Schema (`agm_send`, `agm_spawn`, …), không phải gõ dòng lệnh. |
-| BOT-CEO tự `mkdir .agents/.runtime/locks/branches` để khóa `BRANCHES.md`. Nếu phiên chết giữa chừng, khóa bị kẹt và phải chờ 10 phút rồi xóa tay. Ghi tệp bằng Edit tool có thể hỏng nếu hai bên ghi cùng lúc. | **`agm branch get/set`** và tool **`agm_branch_update`**: khóa nguyên tử, tự thu hồi sau 60 giây, ghi tệp tạm rồi đổi tên đè, kiểm tra hợp lệ trước khi ghi. |
+| BOT-CEO tự `mkdir .agents/.runtime/locks/branches` để khóa `BRANCHES.md`. Nếu phiên chết giữa chừng, khóa bị kẹt và phải chờ 10 phút rồi xóa tay. Ghi tệp bằng Edit tool có thể hỏng nếu hai bên ghi cùng lúc. | **`agm branch get/set`** và tool **`agm_branch_update`**: ghi dưới khóa, dùng tệp tạm rồi đổi tên đè, kiểm tra hợp lệ trước khi ghi. Từ 0.10.2, kernel tự nhả khóa khi tiến trình thoát, thay cơ chế thu hồi sau 60 giây. |
 
 Tóm tắt các chức năng mới:
 
@@ -64,16 +65,15 @@ agm dựa vào việc phân biệt **người dùng** và **agent** để bảo 
 
 > MCP **không phải sandbox**. Agent có quyền shell vẫn gõ được `agm`/`hc` trực tiếp. MCP chỉ bảo đảm rằng **bản thân nó** không bao giờ hành động thay người dùng.
 
-### 2.3. Khóa BRANCHES.md tương thích với giao thức `mkdir` cũ
+### 2.3. Khóa tệp HĐH cho BRANCHES.md (0.10.2)
 
-- Thư mục khóa là **`<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches`**, đúng đường dẫn mà giao thức `mkdir` tay trước đây dùng. Nhờ vậy agm và script cũ vẫn chặn được lẫn nhau trong giai đoạn chuyển đổi.
-- Lấy khóa bằng `create_dir`, thao tác nguyên tử trên cả Windows và Linux. Trong thư mục khóa có tệp `owner` chứa **mã chủ** riêng của lần lấy khóa đó.
-- **Thu hồi khóa chết:** khóa cũ hơn **60 giây** được coi là của tiến trình đã chết.
-  - Cách thu hồi: đổi tên thư mục khóa sang `branches.stale-*` (chỉ một tiến trình đổi tên thành công), **kiểm lại tuổi** rồi mới xóa.
-  - Nếu ngay lúc đó có tiến trình khác vừa tạo khóa mới, agm trả khóa về chỗ cũ.
-- **Nhả khóa:** chỉ xóa thư mục khóa nếu `owner` vẫn còn mã chủ của mình, nên không bao giờ xóa nhầm khóa của tiến trình khác.
-- **Chờ khóa tối đa 30 giây.** Hết thời gian thì báo lỗi kèm lý do lần thử cuối.
-- **Lỗi tạm thời trên Windows:** nếu tạo thư mục khóa bị báo "Access is denied" (thư mục cũ đang chờ xóa), agm coi như khóa đang bận và chờ tiếp.
+- Tệp khóa là **`<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches.lock`**, lấy độc quyền bằng `std::fs::File::try_lock`.
+- Không có TTL, mã `owner` hay thu hồi khóa. Kernel nhả khóa khi đóng handle hoặc tiến trình thoát/chết; tiến trình tạm dừng vẫn giữ khóa.
+- **Không bao giờ xóa tệp khóa**, kể cả sau khi nhả khóa. Tệp được dùng lại ở lần ghi sau; sự tồn tại của tệp không có nghĩa là khóa đang bị giữ.
+- Thư mục `branches/` cũ được bỏ qua và giữ nguyên; agm 0.9/0.10.1 và script `mkdir` cũ không chặn lẫn với 0.10.2.
+- **Chờ khóa tối đa 30 giây.** Hết thời gian thì báo `BRANCHES.md đang bị khóa tại <path> (quá 30s)`, kèm lý do tranh chấp nếu có.
+- WSL và Windows không dùng chung khóa trên `/mnt/*`; không cập nhật cùng `BRANCHES.md` đồng thời từ hai môi trường.
+- Mô hình TLA+: [khóa tệp](tla/BranchesFileLock.tla), [vòng đời workflow](tla/WorkflowLifecycle.tla), [xoay vòng phiên](tla/ManagedRotation.tla). [FINDINGS.md](tla/FINDINGS.md) ghi kết quả và giới hạn; phản ví dụ workflow/xoay vòng mới chỉ được tái hiện bằng test, chưa sửa hành vi sản phẩm.
 
 ### 2.4. Ghi tệp an toàn
 
@@ -82,7 +82,7 @@ Mọi lần sửa `BRANCHES.md` đều đi theo thứ tự sau:
 1. **Ngoài khóa:** kiểm tên mục và giá trị trường, kiểm quyền ghi (thợ bị từ chối), kiểm tệp có tồn tại. Nếu cần kiểm `ready` thì chạy luôn `git status` và `git rev-parse` ở bước này.
 2. **Lấy khóa.**
 3. **Đọc tệp → sửa đúng khối của mục → kiểm `ready`.** Bước kiểm `ready` chỉ so sánh chuỗi với kết quả git đã lấy ở bước 1.
-4. **Ghi ra `BRANCHES.md.tmp-<pid>` rồi đổi tên đè.**
+4. **Ghi ra `BRANCHES.md.tmp-<pid>-<n>` rồi đổi tên đè.** Bộ đếm `n` tránh trùng tên giữa các luồng trong cùng tiến trình.
    - Nếu Windows báo tệp đang bị giữ (mã 5, 32, 33, thường do Defender hoặc indexer), agm thử lại tối đa 10 lần, mỗi lần cách 50 ms.
    - Nếu vẫn lỗi, tệp tạm luôn bị dọn.
 5. **Nhả khóa → ghi nhật ký** (`actions`, loại `branch`) cho cả trường hợp thành công lẫn thất bại.
@@ -99,10 +99,10 @@ Phần không bị sửa được giữ nguyên từng byte: kiểu xuống dòn
 
 ## 3. Cài đặt hoặc nâng cấp
 
-> Windows không cho ghi đè `agm.exe` khi nó đang chạy, nên phải dừng daemon trước.
+> Trước `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`. Windows không cho ghi đè `agm.exe` đang chạy; khóa cũ của agm 0.9/0.10.1 cũng không chặn lẫn với 0.10.2. Không dừng hay ngắt phiên Claude Code/Codex; đóng kết nối MCP bằng client.
 
 ```powershell
-# 1. Dừng daemon cũ
+# 1. Dừng daemon cũ, đóng TUI, board và mọi agm mcp
 hc kill agm-daemon
 hc rm agm-daemon
 Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu còn: Stop-Process -Id <pid>
@@ -110,7 +110,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.8.0 (bản hiện tại)
+agm --version                                    # agm 0.10.2 (bản hiện tại)
 
 # 3. Chạy lại daemon
 hc run --bg --no-parent --name agm-daemon agm daemon
@@ -272,7 +272,7 @@ Khi bị từ chối, tệp **không đổi một byte**. Lần thử vẫn đư
 
 ### 4.6. Chuyển đổi từ giao thức `mkdir` cũ
 
-- Đừng tự `mkdir` hay `rmdir` thư mục `.agents/.runtime/locks/branches` nữa. agm giữ khóa chỉ trong vài mili giây, nhưng sẽ **thu hồi khóa nào cũ hơn 60 giây**. Một agent giữ khóa tay quá 60 giây có thể bị thu hồi giữa chừng, dẫn tới mất cập nhật.
+- Không dùng `mkdir`/`rmdir` để khóa nữa: thư mục `.agents/.runtime/locks/branches` cũ không chặn được agm 0.10.2. Dùng `agm branch set` hoặc `agm_branch_update`; không xóa hay thay tệp `.agents/.runtime/locks/branches.lock`.
 - `AGENTS-TUTORIAL.md`, `BOT-CEO.md`, `HERDR-CORE-BOT.md` và `docs/*.md` trong cả `agmag` lẫn `/mnt/d/.harnessing/agent-tutorial/` đã được cập nhật và đồng bộ theo từng bản `agm` (0.4.0 → 0.7.0).
 
 ---
@@ -397,12 +397,12 @@ Lưu ý: tin gửi qua MCP mà **không có** `HC_TERMINAL_ID` sẽ mang ngườ
 | Claude không thấy tool `agm_*` | Chưa đăng ký, hoặc phiên mở trước khi đăng ký | `claude mcp list`, rồi mở phiên mới. |
 | `agm_branch_*` báo lỗi `branches_file` | Đường dẫn tương đối, hoặc tên tệp không phải `BRANCHES.md` | Truyền đường dẫn tuyệt đối tới `BRANCHES.md` ở checkout chính. |
 | Báo "không thấy … — tạo tệp BRANCHES.md trước" | Tệp chưa có (agm không tự tạo) | Tạo tệp có một dòng tiêu đề (ví dụ `# BRANCHES`) rồi gọi lại. |
-| "BRANCHES.md đang bị khóa … (quá 30s)" | Một tiến trình giữ khóa lâu, thường là script `mkdir` tay chưa `rmdir` | Kiểm tra không còn ai đang ghi. agm tự thu hồi khóa cũ hơn 60 giây, nên chạy lại sau một phút. |
+| "BRANCHES.md đang bị khóa … (quá 30s)" | Một tiến trình đang giữ khóa tệp | Đợi tiến trình nhả khóa rồi thử lại; không có TTL, không xóa tệp khóa để gỡ. |
 | Đặt `ready` bị từ chối | Thiếu `--worktree`, worktree còn thay đổi, `head` sai định dạng hoặc không khớp HEAD | Commit hết, `git rev-parse HEAD` trong worktree, rồi dùng 12+ ký tự đầu của SHA làm `head`. |
 | "thợ (…) không được ghi BRANCHES.md" | Terminal gọi có role `worker` | Thợ báo BOT-CEO qua `agm send`; BOT-CEO ghi thay. |
 | `agm_send` trả `isError` "gửi tới … thất bại" | Terminal đích không tồn tại hoặc không nhận input | `agm_ps` xem địa chỉ hoặc tên đúng; tin vẫn được lưu với trạng thái `failed`. |
 | `agm_quota` trả số liệu cũ | `agm daemon` không chạy | Chạy lại daemon (§3), hoặc gõ `agm quota --refresh` ở CLI. |
-| Thấy thư mục `.agents/.runtime/locks/branches.stale-*` | Còn sót lại sau một lần thu hồi khóa | Vô hại; xóa tay được khi không có ai đang ghi. |
+| Thấy tệp `.agents/.runtime/locks/branches.lock` sau khi agm thoát | Tệp khóa được giữ lại để dùng tiếp | Bình thường; không xóa tệp. Thư mục `branches/` hay `branches.stale-*` cũ không còn được 0.10.2 sử dụng. |
 | Spawn báo `machine busy: …` | RAM hoặc đĩa vượt ngưỡng `[policy].spawn_max_ram_pct` / `spawn_min_free_disk_gb` | `agm sys --check` xem lý do rồi đợi tải giảm; chỉ người dùng TTY mới thêm `--ignore-health`. |
 
 ---
@@ -413,7 +413,7 @@ Lưu ý: tin gửi qua MCP mà **không có** `HC_TERMINAL_ID` sẽ mang ngườ
 
 - **MCP không phải sandbox.** Agent có shell vẫn gọi CLI được. Muốn hạn chế thật thì giới hạn **profile** nào được bật MCP (§3.2).
 - **`agm_spawn` nhận lệnh thô** khi `template` không phải template thật, giống CLI `agm spawn`. Đây là lý do profile thợ chỉ nên mount `agm mcp --role worker` (không thấy `agm_spawn`), còn profile quản lý/review mới dùng `agm mcp` đầy đủ.
-- **Trên Linux/macOS còn một khe cỡ micro giây** khi trả khóa về chỗ cũ lúc thu hồi; Windows không bị. Đã ghi chú trong `src/branches.rs`.
+- **Khóa thư mục cũ có lỗi tranh chấp F1/F2/F3; 0.10.2 thay bằng khóa tệp HĐH** (xem §2.3). Không hỗ trợ xóa/thay tệp khóa đang bị giữ từ bên ngoài; Windows chặn việc này, còn Unix không thể ngăn unlink từ bên ngoài.
 - **Quy tắc giá trị một dòng:** các trường `verify`/`review` dài nên tóm tắt và trỏ tới tệp log hay tệp review.
 - **Thứ tự khóa khi thêm qua MCP:** các khóa **mới** trong `fields` được chèn theo thứ tự chữ cái (vì JSON object không giữ thứ tự). Khóa đã có thì giữ nguyên vị trí.
 

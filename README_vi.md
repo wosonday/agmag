@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.10.1** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.10.2** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,11 +44,13 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.10.1
+agm --version                   # agm 0.10.2
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
 > Mỗi lần cập nhật mã: chạy lại `cargo install --path .`. Mở lại cửa sổ PowerShell nếu vẫn chưa thấy lệnh.
+
+> Trước khi nâng cấp lên 0.10.2 bằng `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`. Khóa thư mục của agm 0.9/0.10.1 không chặn lẫn với khóa tệp mới; không chạy đồng thời bản cũ và mới để ghi.
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
@@ -267,7 +269,13 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 
 ### BRANCHES.md
 
-`agm branch get <ENTRY> [--file PATH]` in một mục; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` cập nhật mục đó. `--file` mặc định `BRANCHES.md`, tệp này phải có sẵn (agm không tự tạo; hãy tạo trước với một dòng tiêu đề); tool MCP cần đường dẫn tuyệt đối. Mục là khối `### <lane>/<slug>` gồm các dòng `- key: value`. Khi ghi, agm giữ thư mục khóa `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches` (agm chỉ giữ vài mili-giây, chờ tối đa 30 s và thu hồi khóa cũ hơn 60 s, nên không được tự `mkdir` khóa bằng tay: giữ tay quá 60 s có thể bị thu hồi và mất cập nhật) và ghi bằng tệp tạm + đổi tên. Trạng thái hợp lệ: `wip blocked ready merging merged deployed needs-rebase failed`. Khóa hợp lệ: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` cần `head` hex 12–40 ký tự, `--worktree`, worktree sạch, HEAD khớp và bằng chứng `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Dòng verdict đầu tiên phải là `verdict: PASS` hoặc `verdict: ĐẠT` (cũng nhận `kết luận: ĐẠT`, không phân biệt hoa/thường, nhận tiền tố danh sách/in đậm Markdown). PASS có mục/tiêu đề Blocker hoặc tag `class:` ngoài tập cho phép bị từ chối. Nếu lượt workflow lưu bản ghi PASS cho mục này, đường dẫn và SHA phải khớp `review=`. `[branches].require_verdict = false` tắt kiểm tra verdict, Blocker, tag `class:` và đối chiếu bản ghi review của workflow. Nếu mục gắn với lượt workflow chưa bị huỷ, agm yêu cầu biên nhận gate trong CSDL khớp HEAD. SHA của tổ tiên được chấp nhận nếu diff từ lần gate đạt chỉ có thay đổi trong `.agents/`. Nếu thiếu biên nhận hoặc biên nhận đã cũ, hãy chạy lại gate. Đổi `head` hoặc `review` của mục đã `ready` cũng chạy lại guard. Terminal có vai trò `worker` bị từ chối.
+`agm branch get <ENTRY> [--file PATH]` in một mục; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` cập nhật mục đó. `--file` mặc định `BRANCHES.md`, tệp này phải có sẵn (agm không tự tạo; hãy tạo trước với một dòng tiêu đề); tool MCP cần đường dẫn tuyệt đối. Mục là khối `### <lane>/<slug>` gồm các dòng `- key: value`.
+
+Khi ghi, agm giữ khóa tệp HĐH tại `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches.lock` (chờ tối đa 30 s, không có TTL hay thu hồi khóa) và ghi bằng tệp tạm + đổi tên. Kernel nhả khóa khi tiến trình thoát hoặc chết; tiến trình tạm dừng vẫn giữ khóa. **Không bao giờ xóa tệp khóa**, kể cả sau khi nhả khóa. Thư mục khóa `branches/` cũ được bỏ qua và giữ nguyên. WSL và Windows không dùng chung khóa trên `/mnt/*`: không cập nhật cùng `BRANCHES.md` từ cả hai đồng thời.
+
+Trạng thái hợp lệ: `wip blocked ready merging merged deployed needs-rebase failed`. Khóa hợp lệ: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` cần `head` hex 12–40 ký tự, `--worktree`, worktree sạch, HEAD khớp và bằng chứng `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Dòng verdict đầu tiên phải là `verdict: PASS` hoặc `verdict: ĐẠT` (cũng nhận `kết luận: ĐẠT`, không phân biệt hoa/thường, nhận tiền tố danh sách/in đậm Markdown). PASS có mục/tiêu đề Blocker hoặc tag `class:` ngoài tập cho phép bị từ chối. Nếu lượt workflow lưu bản ghi PASS cho mục này, đường dẫn và SHA phải khớp `review=`. `[branches].require_verdict = false` tắt kiểm tra verdict, Blocker, tag `class:` và đối chiếu bản ghi review của workflow. Nếu mục gắn với lượt workflow chưa bị huỷ, agm yêu cầu biên nhận gate trong CSDL khớp HEAD. SHA của tổ tiên được chấp nhận nếu diff từ lần gate đạt chỉ có thay đổi trong `.agents/`. Nếu thiếu biên nhận hoặc biên nhận đã cũ, hãy chạy lại gate. Đổi `head` hoặc `review` của mục đã `ready` cũng chạy lại guard. Terminal có vai trò `worker` bị từ chối.
+
+Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời workflow](docs/tla/WorkflowLifecycle.tla), [xoay vòng phiên](docs/tla/ManagedRotation.tla). Xem [phát hiện và giới hạn](docs/tla/FINDINGS.md): các phản ví dụ workflow/xoay vòng chỉ được tái hiện bằng test, chưa sửa trong bản này.
 
 ## 7. Tất cả lệnh
 
@@ -470,7 +478,7 @@ Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
 **Dữ liệu**
 
 - agm **chỉ đọc** log của Claude/Codex, `transcript.jsonl` + `conversation_summaries.db` của agy, và `opencode.db` (chỉ hai bảng phiên/tin nhắn — không bao giờ đọc bảng chứa thông tin đăng nhập). CSDL của các công cụ đó được mở ở chế độ `READ_ONLY`.
-- Ngoài `~/.agmag/`, agm chỉ ghi ở sáu chỗ: `BRANCHES.md` và thư mục khóa `.agents/.runtime/locks/branches` (qua `agm branch set` hoặc tool MCP `agm_branch_update`), `statusLine` trong `~/.claude/settings.json` (khi bạn chạy `agm hook install`), dòng `.agents/handoff/` trong `info/exclude` của repo (khi xoay vòng phiên Claude/Codex đã `manage`; tệp bàn giao do chính agent ghi), thư mục tạm `agmag-ask` cho `agm ask`, và các git worktree do `agm workflow` tạo (dưới `[workflow].worktree_root`, hoặc mặc định `<thư mục cha của repo>/<tên repo>.wt`) cùng tệp `.agents/tasks/<id>.md` được sao chép vào đó.
+- Ngoài `~/.agmag/`, agm chỉ ghi ở sáu chỗ: `BRANCHES.md` và tệp khóa `.agents/.runtime/locks/branches.lock` (qua `agm branch set` hoặc tool MCP `agm_branch_update`), `statusLine` trong `~/.claude/settings.json` (khi bạn chạy `agm hook install`), dòng `.agents/handoff/` trong `info/exclude` của repo (khi xoay vòng phiên Claude/Codex đã `manage`; tệp bàn giao do chính agent ghi), thư mục tạm `agmag-ask` cho `agm ask`, và các git worktree do `agm workflow` tạo (dưới `[workflow].worktree_root`, hoặc mặc định `<thư mục cha của repo>/<tên repo>.wt`) cùng tệp `.agents/tasks/<id>.md` được sao chép vào đó.
 - Mọi thứ agm lưu nằm ở `~/.agmag/agm.db` trên máy bạn: token, hạn mức, tóm tắt ≤ 200 ký tự mỗi lượt, tin nhắn qua `agm send`, hộp thư, nhật ký can thiệp. Không gửi đi đâu.
 
 ## 12. Giới hạn đã biết

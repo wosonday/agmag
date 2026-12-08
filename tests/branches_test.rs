@@ -439,7 +439,7 @@ fn update_writes_entry_and_logs_action() {
             .unwrap()
             .contains("### a/x\n- status: wip")
     );
-    assert!(!lock_dir(&file).exists());
+    assert!(acquire_lock(&lock_path(&file), Duration::ZERO).is_ok());
     assert_eq!(
         get(&file, "a/x").unwrap().unwrap(),
         vec![kv("status", "wip")]
@@ -509,7 +509,7 @@ fn ready_requires_head_worktree_clean_and_matching_sha() {
     for (r, g) in &bad {
         assert!(update(&store, g, None, r, T, 1).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-        assert!(!lock_dir(&file).exists());
+        assert!(acquire_lock(&lock_path(&file), Duration::ZERO).is_ok());
     }
     let ok = req(
         &file,
@@ -555,168 +555,347 @@ fn worker_terminal_is_refused() {
 }
 
 #[test]
-fn stale_lock_is_reclaimed_fresh_lock_times_out() {
+fn lock_times_out_while_held_and_acquires_after_drop() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("BRANCHES.md");
-    let ld: PathBuf = lock_dir(&file);
-    std::fs::create_dir_all(&ld).unwrap();
-    let e = acquire_lock(&ld, Duration::from_millis(300), Duration::from_secs(60))
-        .err()
-        .unwrap();
-    assert!(e.to_string().contains("đang bị khóa"));
-    let g = acquire_lock(&ld, Duration::from_secs(2), Duration::ZERO).unwrap();
-    assert!(ld.exists());
-    drop(g);
-    assert!(!ld.exists());
-}
-
-/// FINDINGS.md F1: a holder resuming after stale reclamation overwrites a newer snapshot.
-#[test]
-fn lock_cex_slow_holder_lost_update_reproduces() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("BRANCHES.md");
-    let ld = lock_dir(&file);
-    std::fs::write(&file, "# Branches\n").unwrap();
-    let holder = acquire_lock(&ld, T, LOCK_STALE).unwrap();
-    let snapshot = std::fs::read_to_string(&file).unwrap();
-    // Zero TTL forces the expired-holder schedule without sleeping for 60 seconds.
-    let writer = acquire_lock_with(
-        &ld,
-        T,
-        Duration::ZERO,
-        &|d| std::fs::create_dir(d),
-        &|a, b| std::fs::rename(a, b),
-    )
-    .unwrap();
-    let writer_snapshot = std::fs::read_to_string(&file).unwrap();
-    let (newer, _) = upsert_entry(&writer_snapshot, "a/writer", &[kv("status", "wip")]).unwrap();
-    std::fs::write(&file, newer).unwrap();
-    drop(writer);
-    let (older, _) = upsert_entry(&snapshot, "a/holder", &[kv("status", "wip")]).unwrap();
-    std::fs::write(&file, older).unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let holder = acquire_lock(&path, T).unwrap();
+    let error = acquire_lock(&path, Duration::from_millis(300)).unwrap_err();
+    assert!(error.to_string().contains("đang bị khóa"), "{error}");
     drop(holder);
-    // Characterize today's bug; flip this assertion when the CEO approves a fix.
-    assert!(get(&file, "a/writer").unwrap().is_none());
-    assert!(get(&file, "a/holder").unwrap().is_some());
+    acquire_lock(&path, Duration::from_secs(2)).unwrap();
 }
 
-/// FINDINGS.md F2: a fresh owner is exposed while a reclaimer holds its renamed dir.
 #[test]
-fn lock_cex_fresh_rename_gap_reproduces() {
+fn old_lock_mtime_never_lets_a_second_writer_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let before = "### a/holder\n- status: wip\n";
+    std::fs::write(&file, before).unwrap();
+    let path = lock_path(&file);
+    let holder = acquire_lock(&path, T).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    let timeout = Duration::from_millis(300);
+    assert!(
+        acquire_lock(&path, timeout)
+            .unwrap_err()
+            .to_string()
+            .contains("đang bị khóa")
+    );
+    let store = Store::open_in_memory().unwrap();
+    let error = update(
+        &store,
+        &fake(true),
+        None,
+        &req(&file, "a/writer", &[("status", "wip")], None),
+        timeout,
+        1,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("đang bị khóa"), "{error}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    drop(holder);
+    update(
+        &store,
+        &fake(true),
+        None,
+        &req(&file, "a/writer", &[("status", "wip")], None),
+        timeout,
+        2,
+    )
+    .unwrap();
+}
+
+#[test]
+fn same_process_threads_exclude_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder_path = path.clone();
+    let holder = std::thread::spawn(move || {
+        let lock = acquire_lock(&holder_path, T).unwrap();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(T).unwrap();
+        drop(lock);
+    });
+    held_rx.recv_timeout(T).unwrap();
+    let waiter = std::thread::spawn(move || {
+        let error = acquire_lock(&path, Duration::from_millis(300)).unwrap_err();
+        assert!(error.to_string().contains("đang bị khóa"), "{error}");
+        release_tx.send(()).unwrap();
+        acquire_lock(&path, Duration::from_secs(2)).unwrap();
+    });
+    waiter.join().unwrap();
+    holder.join().unwrap();
+}
+
+#[test]
+fn killed_child_releases_lock_immediately() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_child_helper", "--nocapture"])
+        .env("AGM_LOCK_CHILD", &path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line.unwrap().contains("LOCKED") {
+                tx.send(()).unwrap();
+                break;
+            }
+        }
+    });
+    let ready = rx.recv_timeout(T);
+    let blocked = ready.is_ok() && acquire_lock(&path, Duration::ZERO).is_err();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    ready.unwrap();
+    assert!(blocked);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    let start = std::time::Instant::now();
+    acquire_lock(&path, Duration::from_secs(2)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn lock_child_helper() {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("AGM_LOCK_CHILD") else {
+        return;
+    };
+    let _lock = acquire_lock(Path::new(&path), T).unwrap();
+    println!("LOCKED");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn lock_file_survives_release_and_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let path = lock_path(&file);
+    assert_eq!(
+        path,
+        dir.path().join(".agents/.runtime/locks/branches.lock")
+    );
+    assert_eq!(
+        lock_path(Path::new("BRANCHES.md")),
+        Path::new(".").join(".agents/.runtime/locks/branches.lock")
+    );
+    drop(acquire_lock(&path, T).unwrap());
+    assert!(path.is_file());
+    std::fs::write(&path, "keep these bytes").unwrap();
+    let lock = acquire_lock(&path, Duration::ZERO).unwrap();
+    drop(lock);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep these bytes");
+    assert!(path.is_file());
+}
+
+#[test]
+fn legacy_lock_dir_is_ignored_and_kept() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("BRANCHES.md");
     std::fs::write(&file, "# Branches\n").unwrap();
-    let ld = lock_dir(&file);
-    let (created_tx, created_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    let (holder_tx, holder_rx) = std::sync::mpsc::channel();
-    let channel_timeout = Duration::from_secs(15);
-    let holder_dir = ld.clone();
-    let thread = std::thread::spawn(move || {
-        let holder = acquire_lock_with(
-            &holder_dir,
-            T,
-            LOCK_STALE,
-            &|d| {
-                std::fs::create_dir(d)?;
-                created_tx.send(()).unwrap();
-                resume_rx.recv_timeout(channel_timeout).unwrap();
-                Ok(())
-            },
-            &|a, b| std::fs::rename(a, b),
-        )
-        .unwrap();
-        holder_tx.send(holder).unwrap();
-    });
-    created_rx.recv_timeout(channel_timeout).unwrap();
-    // The holder pauses between create_dir and publishing its owner token.
-    std::thread::sleep(Duration::from_millis(2200));
-    let holder = std::cell::RefCell::new(None);
-    let writer = std::cell::RefCell::new(None);
-    let moved = std::cell::RefCell::new(None);
-    let result = acquire_lock_with(
-        &ld,
-        Duration::ZERO,
-        Duration::from_secs(2),
-        &|d| std::fs::create_dir(d),
-        &|from, to| {
-            resume_tx.send(()).unwrap();
-            *holder.borrow_mut() = Some(holder_rx.recv_timeout(channel_timeout).unwrap());
-            std::fs::rename(from, to)?;
-            *moved.borrow_mut() = Some(to.to_path_buf());
-            // A third process acquires before the recheck can restore the fresh dir.
-            *writer.borrow_mut() = Some(acquire_lock(&ld, T, LOCK_STALE).unwrap());
-            Ok(())
-        },
-    );
-    thread.join().unwrap();
-    assert!(result.is_err());
-    // Characterize today's bug; flip this assertion after a lock fix.
-    assert!(holder.borrow().is_some() && writer.borrow().is_some());
-    let snapshot = std::fs::read_to_string(&file).unwrap();
-    let (newer, _) = upsert_entry(&snapshot, "a/writer", &[kv("status", "wip")]).unwrap();
-    std::fs::write(&file, newer).unwrap();
-    let (older, _) = upsert_entry(&snapshot, "a/holder", &[kv("status", "wip")]).unwrap();
-    std::fs::write(&file, older).unwrap();
-    assert!(get(&file, "a/writer").unwrap().is_none());
-    drop(holder.into_inner());
-    assert!(
-        ld.exists(),
-        "the displaced holder must not delete the writer"
-    );
-    assert!(moved.borrow().as_ref().unwrap().join("owner").exists());
-    drop(writer.into_inner());
-}
-
-/// FINDINGS.md F3: a writer returns NotFound when reclaim moves its unpublished lock.
-#[test]
-fn lock_cex_owner_write_notfound_reproduces() {
-    let dir = tempfile::tempdir().unwrap();
-    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
-    let (created_tx, created_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    let (result_tx, result_rx) = std::sync::mpsc::channel();
-    let channel_timeout = Duration::from_secs(15);
-    let writer_dir = ld.clone();
-    let writer = std::thread::spawn(move || {
-        let result = acquire_lock_with(
-            &writer_dir,
-            T,
-            LOCK_STALE,
-            &|d| {
-                std::fs::create_dir(d)?;
-                created_tx.send(()).unwrap();
-                resume_rx.recv_timeout(channel_timeout).unwrap();
-                Ok(())
-            },
-            &|a, b| std::fs::rename(a, b),
-        );
-        result_tx.send(result).unwrap();
-    });
-
-    created_rx.recv_timeout(channel_timeout).unwrap();
-    let _reclaimer = acquire_lock_with(
-        &ld,
+    let legacy = dir.path().join(".agents/.runtime/locks/branches");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("owner"), "old token").unwrap();
+    let store = Store::open_in_memory().unwrap();
+    update(
+        &store,
+        &fake(true),
+        None,
+        &req(&file, "a/x", &[("status", "wip")], None),
         T,
-        Duration::ZERO,
-        &|d| std::fs::create_dir(d),
-        &|from, to| {
-            std::fs::rename(from, to)?;
-            resume_tx.send(()).unwrap();
-            let error = result_rx
-                .recv_timeout(channel_timeout)
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::NotFound
-            );
-            assert!(!from.exists(), "the writer could retry at the free path");
-            Ok(())
-        },
+        1,
     )
     .unwrap();
-    writer.join().unwrap();
+    assert!(get(&file, "a/x").unwrap().is_some());
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("owner")).unwrap(),
+        "old token"
+    );
+}
+
+#[test]
+fn missing_lock_dir_is_recreated_while_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let holder = acquire_lock(&path, T).unwrap();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let waiter_path = path.clone();
+    let waiter = std::thread::spawn(move || {
+        let calls = std::cell::Cell::new(0);
+        acquire_lock_with(&waiter_path, Duration::from_secs(3), &|p| {
+            if calls.replace(calls.get() + 1) == 0 {
+                waiting_tx.send(()).unwrap();
+                resume_rx.recv_timeout(T).unwrap();
+            }
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+        })
+        .unwrap()
+    });
+    waiting_rx.recv_timeout(T).unwrap();
+    drop(holder);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    resume_tx.send(()).unwrap();
+    drop(waiter.join().unwrap());
+    assert!(path.is_file());
+}
+
+#[test]
+fn lock_path_that_is_a_directory_fails_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    std::fs::create_dir_all(&path).unwrap();
+    let start = std::time::Instant::now();
+    let error = acquire_lock(&path, T).unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(
+        error.to_string().contains(&path.display().to_string()),
+        "{error}"
+    );
+}
+
+#[test]
+fn open_contention_is_retried_then_acquires() {
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::NotFound,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = lock_path(&dir.path().join("BRANCHES.md"));
+        let calls = std::cell::Cell::new(0);
+        let _lock = acquire_lock_with(&path, T, &|p| {
+            if calls.replace(calls.get() + 1) == 0 {
+                return Err(std::io::Error::new(kind, "transient open error"));
+            }
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+    }
+}
+
+#[test]
+fn open_contention_times_out_with_path_and_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let error = acquire_lock_with(&path, Duration::ZERO, &|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "open denied",
+        ))
+    })
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("đang bị khóa") && message.contains("open denied"),
+        "{message}"
+    );
+    assert!(message.contains(&path.display().to_string()), "{message}");
+}
+
+#[test]
+fn other_open_errors_fail_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let calls = std::cell::Cell::new(0);
+    let start = std::time::Instant::now();
+    let error = acquire_lock_with(&path, T, &|_| {
+        calls.set(calls.get() + 1);
+        Err(std::io::Error::other("broken opener"))
+    })
+    .unwrap_err();
+    assert_eq!(calls.get(), 1);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(
+        error.to_string().contains(&path.display().to_string()),
+        "{error}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn held_lock_file_cannot_be_deleted_or_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    let lock = acquire_lock(&path, T).unwrap();
+    assert!(std::fs::remove_file(&path).is_err());
+    let moved = path.with_extension("moved");
+    assert!(std::fs::rename(&path, &moved).is_err());
+    drop(lock);
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::remove_file(&moved).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_inode_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lock_path(&dir.path().join("BRANCHES.md"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let open = |p: &Path| {
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(p)
+    };
+    let old = std::cell::RefCell::new(Some(open(&path).unwrap()));
+    std::fs::remove_file(&path).unwrap();
+    drop(open(&path).unwrap());
+    let calls = std::cell::Cell::new(0);
+    let lock = acquire_lock_with(&path, T, &|p| {
+        calls.set(calls.get() + 1);
+        match old.borrow_mut().take() {
+            Some(file) => Ok(file),
+            None => open(p),
+        }
+    })
+    .unwrap();
+    assert!(calls.get() >= 2);
+    assert!(
+        acquire_lock(&path, Duration::from_millis(300))
+            .unwrap_err()
+            .to_string()
+            .contains("đang bị khóa")
+    );
+    drop(lock);
+    calls.set(0);
+    let _lock = acquire_lock_with(&path, T, &|p| {
+        calls.set(calls.get() + 1);
+        open(p)
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 1);
 }
 
 #[test]
@@ -769,75 +948,6 @@ fn concurrent_updates_lose_nothing() {
     assert!(leftovers.is_empty());
 }
 
-#[test]
-fn stale_lock_with_failing_rename_times_out_instead_of_spinning() {
-    let dir = tempfile::tempdir().unwrap();
-    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
-    std::fs::create_dir_all(&ld).unwrap();
-    let start = std::time::Instant::now();
-    let e = acquire_lock_with(
-        &ld,
-        Duration::from_millis(400),
-        Duration::ZERO,
-        &|d| std::fs::create_dir(d),
-        &|_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "bị giữ handle",
-            ))
-        },
-    )
-    .err()
-    .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(5));
-    let msg = e.to_string();
-    assert!(
-        msg.contains("đang bị khóa") && msg.contains("bị giữ handle"),
-        "{msg}"
-    );
-    assert!(ld.exists());
-}
-
-#[test]
-fn create_dir_permission_denied_is_retried_then_acquires() {
-    let dir = tempfile::tempdir().unwrap();
-    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
-    let calls = std::cell::Cell::new(0);
-    let g = acquire_lock_with(
-        &ld,
-        Duration::from_secs(5),
-        Duration::from_secs(60),
-        &|d| {
-            calls.set(calls.get() + 1);
-            if calls.get() == 1 {
-                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-            }
-            std::fs::create_dir(d)
-        },
-        &|a, b| std::fs::rename(a, b),
-    )
-    .unwrap();
-    assert_eq!(calls.get(), 2);
-    assert!(ld.exists());
-    drop(g);
-}
-
-#[test]
-fn create_dir_permission_denied_forever_times_out_with_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
-    let e = acquire_lock_with(
-        &ld,
-        Duration::from_millis(300),
-        Duration::from_secs(60),
-        &|_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-        &|a, b| std::fs::rename(a, b),
-    )
-    .err()
-    .unwrap();
-    assert!(e.to_string().contains("đang bị khóa"));
-}
-
 // ---- Follow-up A: khóa và git, ghi tệp, BOM ----
 
 struct LockSpyGit {
@@ -848,28 +958,28 @@ struct LockSpyGit {
 impl Git for LockSpyGit {
     fn file_at_head(&self, _: &str, path: &str) -> anyhow::Result<Option<String>> {
         assert!(
-            !lock_dir(&self.file).exists(),
+            acquire_lock(&lock_path(&self.file), Duration::ZERO).is_ok(),
             "git file_at_head chạy khi đang giữ khóa"
         );
         Ok((path == REVIEW_PATH).then(|| "verdict: PASS\nHEAD aaaa11112222".to_string()))
     }
     fn changed_outside_agents(&self, _: &str, _: &str) -> anyhow::Result<Vec<String>> {
         assert!(
-            !lock_dir(&self.file).exists(),
+            acquire_lock(&lock_path(&self.file), Duration::ZERO).is_ok(),
             "git changed_outside_agents chạy khi đang giữ khóa"
         );
         Ok(vec![])
     }
     fn head(&self, _: &str) -> anyhow::Result<String> {
         assert!(
-            !lock_dir(&self.file).exists(),
+            acquire_lock(&lock_path(&self.file), Duration::ZERO).is_ok(),
             "git head chạy khi đang giữ khóa"
         );
         Ok(self.head.clone())
     }
     fn is_clean(&self, _: &str) -> anyhow::Result<bool> {
         assert!(
-            !lock_dir(&self.file).exists(),
+            acquire_lock(&lock_path(&self.file), Duration::ZERO).is_ok(),
             "git is_clean chạy khi đang giữ khóa"
         );
         Ok(true)
@@ -1018,55 +1128,47 @@ fn head_change_on_non_ready_entry_needs_no_worktree() {
     .unwrap();
 }
 
-#[test]
-fn drop_does_not_remove_a_lock_owned_by_someone_else() {
-    let dir = tempfile::tempdir().unwrap();
-    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
-    let g = acquire_lock(&ld, T, Duration::from_secs(60)).unwrap();
-    std::fs::write(ld.join("owner"), "người khác").unwrap();
-    drop(g);
-    assert!(ld.exists());
-    assert_eq!(
-        std::fs::read_to_string(ld.join("owner")).unwrap(),
-        "người khác"
-    );
-}
-
-#[test]
-fn reclaim_gives_back_a_lock_that_became_fresh_before_rename() {
-    let dir = tempfile::tempdir().unwrap();
-    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
-    std::fs::create_dir_all(&ld).unwrap();
-    std::thread::sleep(Duration::from_millis(2200));
-    let fired = std::cell::Cell::new(false);
-    let e = acquire_lock_with(
-        &ld,
-        Duration::from_millis(150),
-        Duration::from_millis(2000),
-        &|d| std::fs::create_dir(d),
-        &|from, to| {
-            if !fired.replace(true) {
-                // tiến trình khác thu hồi rồi tạo khóa mới ngay trước khi ta đổi tên
-                std::fs::remove_dir_all(from)?;
-                std::fs::create_dir(from)?;
-                std::fs::write(from.join("owner"), "tươi")?;
-            }
-            std::fs::rename(from, to)
-        },
-    )
-    .err()
-    .unwrap();
-    assert!(e.to_string().contains("đang bị khóa"), "{e}");
-    assert!(ld.exists());
-    assert_eq!(std::fs::read_to_string(ld.join("owner")).unwrap(), "tươi");
-}
-
 fn tmp_leftovers(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
         .count()
+}
+
+#[test]
+fn write_atomic_tmp_names_are_unique_per_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    std::fs::write(&file, "before").unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let names = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let file = file.clone();
+            let barrier = barrier.clone();
+            let names = names.clone();
+            std::thread::spawn(move || {
+                let text = format!("writer {i}");
+                let first = std::cell::Cell::new(true);
+                write_atomic_with(&file, &text, &|from, to| {
+                    if first.replace(false) {
+                        names.lock().unwrap().insert(from.to_path_buf());
+                        // All temp files must coexist before any rename can remove one.
+                        barrier.wait();
+                    }
+                    std::fs::rename(from, to)
+                })
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+    assert_eq!(names.lock().unwrap().len(), 8);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!((0..8).any(|i| text == format!("writer {i}")), "{text}");
+    assert_eq!(tmp_leftovers(dir.path()), 0);
 }
 
 #[test]
@@ -1399,7 +1501,7 @@ fn ready_requires_committed_review_of_the_same_code() {
         .unwrap_err();
         assert!(e.to_string().contains(want), "{review:?}: {e}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-        assert!(!lock_dir(&file).exists());
+        assert!(acquire_lock(&lock_path(&file), Duration::ZERO).is_ok());
     }
     // Có ghi chú sau bằng chứng vẫn hợp lệ.
     let noted = format!("{REVIEW} opencode-go/deepseek-v4-pro, 0 blocker");

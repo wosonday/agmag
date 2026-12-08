@@ -2,7 +2,7 @@
 //! không đụng tệp, không khóa.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -226,140 +226,123 @@ pub fn upsert_entry(
 }
 
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
-pub const LOCK_STALE: Duration = Duration::from_secs(60);
 
-/// Thư mục khóa: `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches`.
-pub fn lock_dir(file: &Path) -> PathBuf {
+/// Tệp khóa: `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches.lock`.
+pub fn lock_path(file: &Path) -> PathBuf {
     let parent = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    parent.join(".agents/.runtime/locks/branches")
+    parent.join(".agents/.runtime/locks/branches.lock")
 }
 
-/// Giữ khóa; khi drop chỉ xóa thư mục khóa nếu `owner` vẫn chứa token của ta
-/// (khóa đã bị thu hồi và người khác giữ thì để yên).
+/// Giữ khóa tệp HĐH; kernel nhả khóa khi tiến trình thoát, kể cả khi bị dừng đột ngột.
+/// Không bao giờ xóa tệp khóa, kể cả khi drop.
 #[derive(Debug)]
 pub struct BranchLock {
+    file: std::fs::File,
     path: PathBuf,
-    token: String,
 }
 
 impl Drop for BranchLock {
     fn drop(&mut self) {
-        // chỉ xóa khi khóa vẫn là của ta; nếu bị thu hồi và người khác giữ thì để yên
-        let mine = std::fs::read_to_string(self.path.join("owner")).is_ok_and(|t| t == self.token);
-        if mine {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
+        let _ = self.file.unlock();
     }
 }
 
 static LOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn new_token() -> String {
-    let n = LOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{} {nanos} {n}", std::process::id())
+/// Khóa độc quyền bằng HĐH; kernel nhả khóa khi tiến trình thoát, không có TTL.
+/// Không bao giờ xóa tệp khóa. Xóa tệp đang được giữ từ bên ngoài là không hỗ trợ:
+/// Windows chặn bằng share mode; Unix chỉ kiểm tra inode bị thay trước khi lấy khóa.
+pub fn acquire_lock(path: &Path, timeout: Duration) -> Result<BranchLock> {
+    acquire_lock_with(path, timeout, &|p| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0x1 | 0x2); // Không FILE_SHARE_DELETE: giữ nguyên danh tính tệp khóa.
+        }
+        options.open(p)
+    })
 }
 
-/// Tuổi của khóa: lấy mốc mới nhất giữa thư mục khóa và tệp `owner` bên trong.
-fn lock_age(dir: &Path) -> Option<Duration> {
-    let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let newest = [mtime(dir.to_path_buf()), mtime(dir.join("owner"))]
-        .into_iter()
-        .flatten()
-        .max()?;
-    Some(
-        SystemTime::now()
-            .duration_since(newest)
-            .unwrap_or(Duration::ZERO),
-    )
-}
-
-/// Khóa bằng `create_dir` (nguyên tử); khóa cũ hơn `stale_after` bị thu hồi.
-pub fn acquire_lock(dir: &Path, timeout: Duration, stale_after: Duration) -> Result<BranchLock> {
-    acquire_lock_with(
-        dir,
-        timeout,
-        stale_after,
-        &|d| std::fs::create_dir(d),
-        &|from, to| std::fs::rename(from, to),
-    )
-}
-
-/// Như `acquire_lock` nhưng cho phép thay bước đổi tên (để test lỗi đổi tên).
+/// Như `acquire_lock` nhưng cho phép thay bước mở tệp để kiểm tra tranh chấp.
 #[doc(hidden)]
 pub fn acquire_lock_with(
-    dir: &Path,
+    path: &Path,
     timeout: Duration,
-    stale_after: Duration,
-    create: &dyn Fn(&Path) -> std::io::Result<()>,
-    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    open: &dyn Fn(&Path) -> std::io::Result<std::fs::File>,
 ) -> Result<BranchLock> {
-    let mut last_err: Option<std::io::Error> = None;
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    use std::fs::TryLockError;
+    use std::io::ErrorKind;
+
     let start = std::time::Instant::now();
     loop {
-        match create(dir) {
-            Ok(()) => {
-                let token = new_token();
-                if let Err(e) = std::fs::write(dir.join("owner"), &token) {
-                    let _ = std::fs::remove_dir_all(dir);
-                    return Err(e)
-                        .with_context(|| format!("không ghi được chủ khóa {}", dir.display()));
-                }
-                return Ok(BranchLock {
-                    path: dir.to_path_buf(),
-                    token,
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // Windows: thư mục đang chờ xóa trả "access denied" — coi như tranh chấp, thử lại
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => last_err = Some(e),
-            Err(e) => {
-                return Err(e).with_context(|| format!("không tạo được khóa {}", dir.display()));
-            }
+        let last_err: Option<std::io::Error>;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("không tạo được thư mục khóa {}", path.display()))?;
         }
-        if lock_age(dir).is_some_and(|a| a >= stale_after) {
-            // đổi tên để chỉ một tiến trình thắng; kẻ thua gặp lỗi rồi thử lại
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let gone = dir.with_extension(format!("stale-{}-{nanos}", std::process::id()));
-            match rename(dir, &gone) {
-                Ok(()) => {
-                    // giữa lúc kiểm tra và đổi tên, người khác có thể đã tạo khóa mới: kiểm lại
-                    if lock_age(&gone).is_some_and(|a| a < stale_after) {
-                        // Trả về chỗ cũ. Còn một khe cực nhỏ chỉ có trên POSIX (rename đè lên thư
-                        // mục rỗng vừa được tạo giữa kiểm tra và đổi tên); `Drop` kiểm token nên
-                        // không xóa nhầm. Nếu trả về thất bại, thư mục `branches.stale-*` còn lại
-                        // vô hại (không phải đường dẫn khóa).
-                        if !dir.exists() {
-                            let _ = std::fs::rename(&gone, dir);
+        match open(path) {
+            Ok(file) => {
+                let lock = BranchLock {
+                    file,
+                    path: path.to_path_buf(),
+                };
+                match lock.file.try_lock() {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            let held = lock.file.metadata().with_context(|| {
+                                format!("không đọc được khóa {}", lock.path.display())
+                            })?;
+                            match std::fs::metadata(&lock.path) {
+                                Ok(current)
+                                    if (held.dev(), held.ino())
+                                        == (current.dev(), current.ino()) =>
+                                {
+                                    return Ok(lock);
+                                }
+                                Ok(_) => {
+                                    last_err = Some(std::io::Error::other("inode khóa đã bị thay"))
+                                }
+                                Err(e) if e.kind() == ErrorKind::NotFound => last_err = Some(e),
+                                Err(e) => {
+                                    return Err(e).with_context(|| {
+                                        format!("không đọc được khóa {}", lock.path.display())
+                                    });
+                                }
+                            }
                         }
-                    } else {
-                        let _ = std::fs::remove_dir_all(&gone);
-                        continue;
+                        #[cfg(not(unix))]
+                        return Ok(lock);
+                    }
+                    Err(TryLockError::WouldBlock) => last_err = None,
+                    Err(TryLockError::Error(e)) => {
+                        return Err(e)
+                            .with_context(|| format!("không khóa được {}", lock.path.display()));
                     }
                 }
-                // thư mục đã biến mất (tiến trình khác thu hồi trước): thử lại ngay
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                // không đổi tên được: rơi xuống kiểm timeout và ngủ, không quay vòng
-                Err(e) => last_err = Some(e),
+            }
+            Err(e)
+                if !path.is_dir()
+                    && (matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied)
+                        || cfg!(windows) && e.raw_os_error() == Some(32)) =>
+            {
+                last_err = Some(e)
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("không mở được khóa {}", path.display()));
             }
         }
         if start.elapsed() >= timeout {
-            let why = last_err
-                .map(|e| format!("; không thu hồi được khóa cũ: {e}"))
-                .unwrap_or_default();
+            let why = last_err.map(|e| format!("; {e}")).unwrap_or_default();
             bail!(
                 "BRANCHES.md đang bị khóa tại {} (quá {}s){why}",
-                dir.display(),
+                path.display(),
                 timeout.as_secs()
             );
         }
@@ -633,7 +616,8 @@ pub fn write_atomic_with(
     text: &str,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    let tmp = file.with_file_name(format!("BRANCHES.md.tmp-{}", std::process::id()));
+    let n = LOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = file.with_file_name(format!("BRANCHES.md.tmp-{}-{n}", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, text) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("ghi tệp tạm {}", tmp.display()));
@@ -686,7 +670,7 @@ fn do_update(
     if !req.file.exists() {
         return Err(missing());
     }
-    // git có thể chậm hơn LOCK_STALE: chạy trước khi giữ khóa, trong khóa chỉ so sánh chuỗi
+    // git có thể chậm: chạy trước khi giữ khóa, trong khóa chỉ so sánh chuỗi
     let last_status = req
         .fields
         .iter()
@@ -771,7 +755,7 @@ fn do_update(
         }
         _ => None,
     };
-    let _lock = acquire_lock(&lock_dir(&req.file), timeout, LOCK_STALE)?;
+    let _lock = acquire_lock(&lock_path(&req.file), timeout)?;
     let text = match std::fs::read_to_string(&req.file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()),

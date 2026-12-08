@@ -34,6 +34,7 @@ struct Rotation {
     head_before: Option<String>,
     turn_before: i64,
     requested_ms: Option<i64>,
+    handoff_ms: Option<i64>,
     updated_ms: i64,
     ctx_pct: Option<f64>,
 }
@@ -121,7 +122,7 @@ fn idle(t: &TerminalRow) -> bool {
 fn active(store: &Store) -> Result<Vec<Rotation>> {
     let sql = format!(
         "SELECT id, task, old_terminal, new_terminal, app, cwd, handoff_path, state, head_before,
-                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct
+                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct, handoff_ms
          FROM rotations WHERE state IN ({ACTIVE_STATES_SQL}) ORDER BY id"
     );
     let mut stmt = store.conn().prepare(&sql)?;
@@ -141,6 +142,7 @@ fn active(store: &Store) -> Result<Vec<Rotation>> {
                 requested_ms: r.get(10)?,
                 updated_ms: r.get(11)?,
                 ctx_pct: r.get(12)?,
+                handoff_ms: r.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -433,7 +435,19 @@ fn verify_and_respawn(
     let health = match actions::check_spawn_health(store, hc, cfg, &caller, false, &t.address, now)
     {
         Ok(health) => health,
-        Err(e) if e.is::<actions::MachineBusy>() => return Ok(()),
+        Err(e) if e.is::<actions::MachineBusy>() => {
+            let wait_min = cfg.policy.spawn_wait_max_min;
+            let deadline_min = i128::from(cfg.policy.handoff_timeout_min) + i128::from(wait_min);
+            if i128::from(now) - i128::from(r.requested_ms.unwrap_or(now)) > deadline_min * 60_000 {
+                return needs_attention(
+                    store,
+                    r,
+                    &format!("không đủ tài nguyên để mở phiên kế nhiệm sau {wait_min} phút"),
+                    now,
+                );
+            }
+            return Ok(());
+        }
         Err(e) => return Err(e),
     };
     if let Err(e) = actions::prepare_rotation_spawn(hc, &mut req) {
@@ -678,6 +692,7 @@ fn advance_interactive(
                     head_before: r.head_before.clone(),
                     turn_before: r.turn_before,
                     requested_ms: r.requested_ms,
+                    handoff_ms: Some(now),
                     updated_ms: now,
                     ctx_pct: r.ctx_pct,
                 };
@@ -760,7 +775,22 @@ fn advance_interactive(
                 store, hc, cfg, &caller, false, &t.address, now,
             ) {
                 Ok(health) => health,
-                Err(e) if e.is::<actions::MachineBusy>() => return Ok(()),
+                Err(e) if e.is::<actions::MachineBusy>() => {
+                    let wait_min = cfg.policy.spawn_wait_max_min;
+                    if i128::from(now) - i128::from(r.handoff_ms.unwrap_or(now))
+                        > i128::from(wait_min) * 60_000
+                    {
+                        return needs_attention(
+                            store,
+                            r,
+                            &format!(
+                                "không đủ tài nguyên để mở phiên kế nhiệm sau {wait_min} phút"
+                            ),
+                            now,
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(e) => return Err(e),
             };
             health.record_warnings(store, &new_name, now)?;

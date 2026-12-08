@@ -1745,9 +1745,10 @@ fn rotation_cex_busy_pending_reproduces() -> Result<()> {
 }
 
 #[test]
-fn rotation_cex_interactive_spawn_block_reproduces() -> Result<()> {
+fn interactive_blocked_spawn_times_out_to_attention() -> Result<()> {
     let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.policy.spawn_wait_max_min = 1;
     let hc = interactive_hc("claude-code", "idle");
     let git = FakeGit::default();
     go_idle(&store, 5);
@@ -1768,22 +1769,78 @@ fn rotation_cex_interactive_spawn_block_reproduces() -> Result<()> {
     rotation::tick(&store, &cfg, &hc, &git, 2_000)?;
     assert_eq!(state(&store), "handoff_ready");
 
-    let timeout = cfg
-        .policy
-        .handoff_timeout_min
-        .max(cfg.policy.link_timeout_min);
-    let expired = (i64::try_from(timeout)? + 1) * MIN;
-    for now in [expired, 2 * expired] {
+    hc.calls.borrow_mut().clear();
+    // A later wait detail must not restart the deadline measured from handoff_ms.
+    store.conn().execute(
+        "UPDATE rotations SET updated_ms = 3000 WHERE state = 'handoff_ready'",
+        [],
+    )?;
+    let deadline = 2_000 + i64::try_from(cfg.policy.spawn_wait_max_min)? * MIN;
+    for now in [deadline - 1, deadline] {
         rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "handoff_ready");
     }
-    // R4: spawn health blocking has no timeout in handoff_ready.
-    assert_eq!(state(&store), "handoff_ready");
-    assert!(!hc.calls.borrow().iter().any(|c| c.starts_with("run ")));
+    for now in [deadline + 1, 2 * deadline] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "needs_attention");
+    }
+    assert_eq!(store.terminal("t1")?.unwrap().state, "live");
+    assert!(hc.calls.borrow().is_empty());
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind.as_deref(), Some("needs_attention"));
     Ok(())
 }
 
 #[test]
-fn rotation_cex_opencode_spawn_block_reproduces() -> Result<()> {
+fn blocked_spawn_before_deadline_keeps_waiting() -> Result<()> {
+    for app in ["opencode", "claude-code", "codex"] {
+        let (store, tmp) = if app == "opencode" {
+            (setup(app, "idle")?, tempfile::tempdir()?)
+        } else {
+            let (store, _, tmp) = managed_at(app, Source::Codex, 80)?;
+            go_idle(&store, 5);
+            (store, tmp)
+        };
+        let mut cfg = Config::builtin();
+        cfg.policy.spawn_wait_max_min = 1;
+        let hc = FakeHc::default();
+        hc.health
+            .borrow_mut()
+            .busy
+            .push("RAM above the limit".into());
+        let git = FakeGit {
+            touched: Some("abc".into()),
+            clean: true,
+            ..Default::default()
+        };
+        assert!(rotation::start(&store, "t1", None, true, 0)?);
+        let waiting = if app == "opencode" {
+            "requested"
+        } else {
+            "handoff_ready"
+        };
+        store.conn().execute(
+            "UPDATE rotations SET state = ?1, requested_ms = 1000, handoff_ms = 2000,
+             head_before = 'base', turn_before = 4, handoff_path = '.agents/handoff/1.md', cwd = ?2",
+            rusqlite::params![waiting, tmp.path().to_string_lossy()],
+        )?;
+        let deadline = if app == "opencode" {
+            1_000 + i64::try_from(cfg.policy.handoff_timeout_min + 1)? * MIN
+        } else {
+            2_000 + MIN
+        };
+        rotation::tick(&store, &cfg, &hc, &git, deadline - 1)?;
+        assert_eq!(state(&store), waiting, "{app}");
+        assert_eq!(store.terminal("t1")?.unwrap().state, "live", "{app}");
+        assert!(hc.calls.borrow().is_empty(), "{app}");
+        assert!(store.inbox(true)?.is_empty(), "{app}");
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_blocked_spawn_times_out_to_attention() -> Result<()> {
     let store = setup("opencode", "idle")?;
     store
         .conn()
@@ -1804,13 +1861,22 @@ fn rotation_cex_opencode_spawn_block_reproduces() -> Result<()> {
         .busy
         .push("RAM above the limit".into());
 
-    let expired = (i64::try_from(cfg.policy.handoff_timeout_min)? + 1) * MIN;
-    for now in [expired, 2 * expired] {
+    let deadline =
+        i64::try_from(cfg.policy.handoff_timeout_min + cfg.policy.spawn_wait_max_min)? * MIN;
+    for now in [deadline - 1, deadline] {
         rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "requested");
+        assert_eq!(store.terminal("t1")?.unwrap().state, "live");
+        assert!(hc.calls.borrow().is_empty());
     }
-    // R5: a valid handoff takes the health-blocked branch even after timeout.
-    assert_eq!(state(&store), "requested");
+    for now in [deadline + 1, 2 * deadline] {
+        rotation::tick(&store, &cfg, &hc, &git, now)?;
+        assert_eq!(state(&store), "needs_attention");
+    }
     assert!(hc.calls.borrow().is_empty());
     assert_eq!(store.terminal("t1")?.unwrap().state, "live");
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind.as_deref(), Some("needs_attention"));
     Ok(())
 }

@@ -203,6 +203,31 @@ fn cost_basic() {
 }
 
 #[test]
+fn spawn_wait_max_min_zero_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nspawn_wait_max_min = 0\n").unwrap();
+    let err = Config::load(&path).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("spawn_wait_max_min must be >= 1"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn spawn_wait_max_min_defaults_and_accepts_one() {
+    assert_eq!(Config::builtin().policy.spawn_wait_max_min, 30);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for text in ["", "[policy]\nmax_workers = 2\n"] {
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Config::load(&path).unwrap().policy.spawn_wait_max_min, 30);
+    }
+    std::fs::write(&path, "[policy]\nspawn_wait_max_min = 1\n").unwrap();
+    assert_eq!(Config::load(&path).unwrap().policy.spawn_wait_max_min, 1);
+}
+
+#[test]
 fn policy_defaults() {
     let p = Config::builtin().policy;
     assert_eq!(

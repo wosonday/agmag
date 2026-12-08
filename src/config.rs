@@ -215,6 +215,8 @@ pub struct Policy {
     pub interactive_ctx_rotate: f64,
     /// Phút chờ agent bàn giao trước khi bỏ cuộc và báo người dùng.
     pub handoff_timeout_min: u64,
+    /// Phút chờ tài nguyên để mở phiên kế nhiệm trước khi chuyển `needs_attention`.
+    pub spawn_wait_max_min: u64,
     /// Phút chờ ghép phiên kế nhiệm trước khi chuyển `needs_attention`.
     pub link_timeout_min: u64,
     /// Số tháng dương lịch gần nhất cho thống kê & backfill mặc định.
@@ -253,6 +255,7 @@ impl Default for Policy {
             interactive_ctx_warn: 40.0,
             interactive_ctx_rotate: 50.0,
             handoff_timeout_min: 10,
+            spawn_wait_max_min: 30,
             link_timeout_min: 5,
             stats_months: 4,
             agy_quota_poll_min: 15,
@@ -283,6 +286,9 @@ impl Policy {
     /// Each threshold must be finite and in (0, 100], and warn ≤ rotate in each pair. Otherwise the daemon
     /// would start a rotation at `rotate` and cancel it below `warn` on every tick, or never act at all.
     pub fn validate(&self) -> Result<()> {
+        if self.spawn_wait_max_min == 0 {
+            anyhow::bail!("spawn_wait_max_min must be >= 1");
+        }
         for entry in &self.delegated_actions {
             let normalized = crate::actions::normalize_action(entry);
             if normalized.is_empty() {

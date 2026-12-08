@@ -286,6 +286,17 @@ fn reviewer_brief_names_review_record() {
         "callers and tests checked",
         "docs-only changes",
         "Note any gaps",
+        "start with verdict: PASS or verdict: FAIL",
+        "class: <tag>",
+        "try-except-scope",
+        "try-except-in-tests",
+        "silent-catch-or-bare-except",
+        "dead-code-and-unused",
+        "redundant-abstraction",
+        "function-naming-intent",
+        "function-naming-consistency",
+        "lint-bypass-directives",
+        "spec, security, scope, concurrency, other",
     ] {
         assert!(
             brief.contains(instruction),

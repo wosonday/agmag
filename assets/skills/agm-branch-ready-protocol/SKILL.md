@@ -13,6 +13,10 @@ description: Use when marking a reviewed branch ready in BRANCHES.md, or when th
 - `head` is the real HEAD of that worktree, written as 12-40 lowercase hex characters.
 - `review` has the form `.agents/reviews/<ID>-<n>.md@<sha>`; that file is committed at HEAD, names the reviewed
   commit, and nothing outside `.agents/` changed between the review commit and HEAD.
+- The committed review has a `verdict: PASS` (or `verdict: ĐẠT` / `kết luận: ĐẠT`) line, no Blocker items
+  or headings, and only class tags from the reviewer protocol's allowed set. The first verdict line wins.
+  When a workflow run has a stored PASS review reference for this entry, the review path and SHA must match.
+  `[branches].require_verdict = false` disables these new checks, not the existing git evidence checks.
 - `--worktree` points at the worktree so the guard can run git, and `--file` takes an absolute path to `BRANCHES.md`.
 
 ## Set it

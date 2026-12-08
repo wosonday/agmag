@@ -1774,7 +1774,7 @@ fn complete_branch_review(f: &mut GateFixture, committed: bool) -> Result<String
         *f.git.outside.borrow_mut() = Ok(vec![]);
         f.git.files_at_head.borrow_mut().insert(
             ".agents/reviews/abc-1.md".into(),
-            format!("review of {}", &gated[..12]),
+            format!("verdict: PASS\nreview of {}", &gated[..12]),
         );
     }
     report(&f.store, "t2", "ĐẠT")?;

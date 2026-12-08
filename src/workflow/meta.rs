@@ -347,6 +347,10 @@ pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
         run.task_id,
     );
     brief.push_str("\nRecord evidence at the reviewed head: for code, cite the affected callers and tests checked; for docs-only changes, cite the links, examples or lint results checked. Note any gaps. A graph is optional.");
+    brief.push_str(&format!(
+        "\nThe review record must start with verdict: PASS or verdict: FAIL. Tag each blocker on a separate line with class: <tag>. Allowed tags: {}. PASS must have no Blocker items or headings.",
+        crate::branches::REVIEW_CLASSES.join(", ")
+    ));
     if let Some(head) = &run.head_sha {
         let sha12: String = head.chars().take(12).collect();
         let task_id = &run.task_id;

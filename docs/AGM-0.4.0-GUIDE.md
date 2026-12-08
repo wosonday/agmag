@@ -235,6 +235,14 @@ agm branch set tap-hoa/low-stock status=ready head=9f8e7d6c5b4a `
 
 ### 4.4. Bảo vệ `status: ready`
 
+Từ 0.10.0, tệp review đã commit phải có dòng `verdict: PASS` hoặc `verdict: ĐẠT`
+(cũng nhận `kết luận: ĐẠT`, không phân biệt hoa/thường, nhận in đậm/danh sách Markdown).
+Dòng verdict đầu tiên được dùng; thiếu dòng hoặc FAIL / CHƯA ĐẠT / CONFLICT bị từ chối.
+PASS có mục/tiêu đề Blocker là mâu thuẫn; mọi tag `class:` phải thuộc tập trong
+`agm-reviewer-protocol`. Khi workflow lưu bản ghi PASS cho mục này, `review=` phải khớp
+đường dẫn và SHA của bản ghi đó. `[branches].require_verdict = false` tắt các kiểm tra mới,
+vẫn giữ toàn bộ kiểm tra git bên dưới.
+
 Bảo vệ được kích hoạt khi:
 - cập nhật đặt `status=ready`, **hoặc**
 - cập nhật đổi `head` hoặc `review` của một mục **đã** `ready` (đổi `review` từ 0.4.1).
@@ -441,6 +449,9 @@ Trạng thái: `queued` → `spawning` → `working` → `reviewing` → `docs_u
 Cấu hình `[workflow]` trong `providers.toml`:
 
 ```toml
+[branches]
+require_verdict = true           # false = chỉ kiểm bằng chứng git như trước
+
 [workflow]
 fast_template = "worker-fast"
 mid_template = "worker-mid"
@@ -451,7 +462,7 @@ default_gate = ""                # "" = không có; dùng khi submit không truy
 gate_allow = []                  # lệnh gate đầy đủ bổ sung cho agent được submit
 block_lint_bypass = true
 retire_workers = true            # chỉ dừng thợ OpenCode bị thay thế
-max_review_rounds = 3            # số verdict CHƯA ĐẠT trước needs_attention
+max_review_rounds = 2            # số verdict CHƯA ĐẠT trước needs_attention
 stage_timeout_min = 120
 gate_timeout_min = 30
 worktree_root = ""               # "" = <thư mục cha của repo>/<tên repo>.wt
@@ -516,7 +527,7 @@ Trên Windows, `sh`/`bash` chỉ được tìm trong `PATH` và bỏ qua mọi �
 
 ### 11.2. Bản ghi review và quy tắc HEAD chỉ đổi trong `.agents/`
 
-Brief của reviewer thêm dòng: trước khi gửi verdict, ghi `.agents/reviews/<ID>-<n>.md` nêu commit đã review (`<n>` là vòng review hiện tại) và **chỉ commit tệp đó**. Lượt chạy lưu `review_ref = .agents/reviews/<ID>-<n>.md@<sha>`, và trường này được dùng làm bằng chứng `review=` khi cập nhật `BRANCHES.md`.
+Brief của reviewer yêu cầu: trước khi gửi verdict, ghi `.agents/reviews/<ID>-<n>.md` bắt đầu bằng `verdict: PASS` hoặc `verdict: FAIL`, nêu commit đã review (`<n>` là vòng review hiện tại) và **chỉ commit tệp đó**. Mỗi blocker có dòng `class: <tag>` thuộc tập cho phép trong skill reviewer; PASS không được có Blocker. Lượt chạy lưu `review_ref = .agents/reviews/<ID>-<n>.md@<sha>`, và trường này được dùng làm bằng chứng `review=` khi cập nhật `BRANCHES.md`. Mặc định tối đa hai vòng review thất bại trước `needs_attention`.
 
 Khi kiểm HEAD có "đổi" so với SHA đã gate hay không, commit chỉ chạm `.agents/` (bản ghi review, log) **không** tính là đổi: review xong không kích hoạt thêm một lượt gate. Mọi lỗi git được coi là đã đổi (fail-safe: chạy lại gate). Ở trạng thái `ready`, `head` vẫn là HEAD thật, có thể gồm chính commit review.
 

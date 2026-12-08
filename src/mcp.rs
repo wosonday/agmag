@@ -325,6 +325,7 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
                 worktree: opt_str(args, "worktree")?.map(String::from),
             };
             let out = crate::branches::update(
+                &crate::config::Config::load(&ctx.cfg_path)?.branches,
                 ctx.store,
                 ctx.git,
                 Some(mcp_actor(ctx)),

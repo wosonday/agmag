@@ -570,6 +570,102 @@ fn stale_lock_is_reclaimed_fresh_lock_times_out() {
     assert!(!ld.exists());
 }
 
+/// FINDINGS.md F1: a holder resuming after stale reclamation overwrites a newer snapshot.
+#[test]
+fn lock_cex_slow_holder_lost_update_reproduces() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let ld = lock_dir(&file);
+    std::fs::write(&file, "# Branches\n").unwrap();
+    let holder = acquire_lock(&ld, T, LOCK_STALE).unwrap();
+    let snapshot = std::fs::read_to_string(&file).unwrap();
+    // Zero TTL forces the expired-holder schedule without sleeping for 60 seconds.
+    let writer = acquire_lock_with(
+        &ld,
+        T,
+        Duration::ZERO,
+        &|d| std::fs::create_dir(d),
+        &|a, b| std::fs::rename(a, b),
+    )
+    .unwrap();
+    let (newer, _) = upsert_entry(&snapshot, "a/writer", &[kv("status", "wip")]).unwrap();
+    std::fs::write(&file, newer).unwrap();
+    drop(writer);
+    let (older, _) = upsert_entry(&snapshot, "a/holder", &[kv("status", "wip")]).unwrap();
+    std::fs::write(&file, older).unwrap();
+    drop(holder);
+    // Characterize today's bug; flip this assertion when the CEO approves a fix.
+    assert!(get(&file, "a/writer").unwrap().is_none());
+    assert!(get(&file, "a/holder").unwrap().is_some());
+}
+
+/// FINDINGS.md F2: a fresh owner is exposed while a reclaimer holds its renamed dir.
+#[test]
+fn lock_cex_fresh_rename_gap_reproduces() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    std::fs::write(&file, "# Branches\n").unwrap();
+    let ld = lock_dir(&file);
+    let (created_tx, created_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let (holder_tx, holder_rx) = std::sync::mpsc::channel();
+    let holder_dir = ld.clone();
+    let thread = std::thread::spawn(move || {
+        let holder = acquire_lock_with(
+            &holder_dir,
+            T,
+            LOCK_STALE,
+            &|d| {
+                std::fs::create_dir(d)?;
+                created_tx.send(()).unwrap();
+                resume_rx.recv_timeout(T).unwrap();
+                Ok(())
+            },
+            &|a, b| std::fs::rename(a, b),
+        )
+        .unwrap();
+        holder_tx.send(holder).unwrap();
+    });
+    created_rx.recv_timeout(T).unwrap();
+    // The holder pauses between create_dir and publishing its owner token.
+    std::thread::sleep(Duration::from_millis(2200));
+    let holder = std::cell::RefCell::new(None);
+    let writer = std::cell::RefCell::new(None);
+    let moved = std::cell::RefCell::new(None);
+    let result = acquire_lock_with(
+        &ld,
+        Duration::ZERO,
+        Duration::from_secs(2),
+        &|d| std::fs::create_dir(d),
+        &|from, to| {
+            resume_tx.send(()).unwrap();
+            *holder.borrow_mut() = Some(holder_rx.recv_timeout(T).unwrap());
+            std::fs::rename(from, to)?;
+            *moved.borrow_mut() = Some(to.to_path_buf());
+            // A third process acquires before the recheck can restore the fresh dir.
+            *writer.borrow_mut() = Some(acquire_lock(&ld, T, LOCK_STALE).unwrap());
+            Ok(())
+        },
+    );
+    thread.join().unwrap();
+    assert!(result.is_err());
+    // Characterize today's bug; flip this assertion after a lock fix.
+    assert!(holder.borrow().is_some() && writer.borrow().is_some());
+    let snapshot = std::fs::read_to_string(&file).unwrap();
+    let (newer, _) = upsert_entry(&snapshot, "a/writer", &[kv("status", "wip")]).unwrap();
+    std::fs::write(&file, newer).unwrap();
+    let (older, _) = upsert_entry(&snapshot, "a/holder", &[kv("status", "wip")]).unwrap();
+    std::fs::write(&file, older).unwrap();
+    assert!(get(&file, "a/writer").unwrap().is_none());
+    drop(holder.into_inner());
+    assert!(
+        ld.exists(),
+        "the displaced holder must not delete the writer"
+    );
+    assert!(moved.borrow().as_ref().unwrap().join("owner").exists());
+    drop(writer.into_inner());
+}
+
 #[test]
 fn concurrent_updates_lose_nothing() {
     let dir = tempfile::tempdir().unwrap();

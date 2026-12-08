@@ -8,7 +8,13 @@ const FULL_BRIEF: &str = "task_id: abc\nowner: ceo\ntier: mid\nphase: implementa
 
 #[test]
 fn files_allowed_rejects_absolute_dotdot_backslash() {
-    for pattern in ["/src/a.rs", "C:/src/a.rs", "src/../a.rs", r"src\a.rs"] {
+    for pattern in [
+        "/src/a.rs",
+        "C:/src/a.rs",
+        "C:src/a.rs",
+        "src/../a.rs",
+        r"src\a.rs",
+    ] {
         let brief = parse_brief(&format!("files_allowed: src/ok.rs, {pattern}"));
         assert!(files_allowed_patterns(&brief).is_err(), "{pattern}");
     }
@@ -26,11 +32,22 @@ fn files_allowed_relative_globs_pass() -> anyhow::Result<()> {
         ]),
     );
     assert_eq!(files_allowed_patterns(&parse_brief("tier: fast"))?, None);
-    assert_eq!(
-        files_allowed_patterns(&parse_brief("files_allowed: ,"))?,
-        Some(vec![])
-    );
     Ok(())
+}
+
+#[test]
+fn files_allowed_requires_at_least_one_pattern() {
+    for raw in ["", ",", " , , "] {
+        assert!(
+            files_allowed_patterns(&parse_brief(&format!("files_allowed: {raw}"))).is_err(),
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        files_allowed_patterns(&parse_brief("files_allowed: , src/a.rs,")).unwrap(),
+        Some(vec!["src/a.rs".into()])
+    );
+    assert!(files_allowed_patterns(&parse_brief("files_allowed: C/src/a.rs")).is_ok());
 }
 
 #[test]
@@ -161,6 +178,20 @@ fn mechanical_with_empty_or_none_skills_passes() {
 fn yaml_list_skills_is_rejected() {
     assert_eq!(
         validate_brief(&parse_brief("skills:\n  - tdd"), Tier::Fast, "abc", false),
+        ["skills: must be one CSV line, not a YAML list"]
+    );
+}
+
+#[test]
+fn yaml_skills_check_uses_only_the_first_occurrence() {
+    let brief = parse_brief(
+        "tier: mid\ngate: cargo test\nskills: a, b\n\nExample to avoid:\nskills:\n  - tdd",
+    );
+    assert_eq!(brief.get("skills"), Some("a, b"));
+    assert!(validate_brief(&brief, Tier::Mid, "abc", false).is_empty());
+    let brief = parse_brief("skills:\n  - tdd\nskills: a, b");
+    assert_eq!(
+        validate_brief(&brief, Tier::Mid, "abc", false),
         ["skills: must be one CSV line, not a YAML list"]
     );
 }

@@ -250,6 +250,8 @@ impl Git for GitCli {
                 "--dst-prefix=b/",
                 "--no-renames",
                 "--unified=0",
+                "--submodule=short",
+                "--ignore-submodules=none",
                 base,
                 "HEAD",
             ],

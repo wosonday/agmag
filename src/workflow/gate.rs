@@ -180,6 +180,9 @@ pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
 }
 
 pub fn path_allowed(patterns: &[String], path: &str) -> bool {
+    if path.split('/').any(|segment| segment == "..") {
+        return false;
+    }
     if path.starts_with(".agents/") {
         return true;
     }
@@ -239,6 +242,9 @@ pub fn out_of_scope_paths(diff: &str, patterns: &[String]) -> Vec<String> {
     let mut outside = BTreeSet::new();
     for file in diff_files(diff) {
         let (old, new) = read_diff_paths(&mut file.lines().peekable());
+        if old.is_none() && new.is_none() && !file.trim().is_empty() {
+            outside.insert("<unreadable diff entry>".into());
+        }
         outside.extend(
             old.into_iter()
                 .chain(new)
@@ -309,10 +315,21 @@ fn read_diff_paths(lines: &mut Peekable<Lines<'_>>) -> (Option<String>, Option<S
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             new_path = header_path(rest, "b/");
             break;
-        } else if let Some(rest) = line.strip_prefix("rename from ") {
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
             old_path = decode_path(rest);
-        } else if let Some(rest) = line.strip_prefix("rename to ") {
+        } else if let Some(rest) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
             new_path = decode_path(rest);
+        } else if let Some(rest) = line.strip_prefix("Submodule ")
+            && let Some((path, _)) = rest.rsplit_once(' ')
+        {
+            old_path = decode_path(path);
+            new_path = old_path.clone();
         }
     }
     (old_path, new_path)

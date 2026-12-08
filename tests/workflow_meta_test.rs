@@ -345,6 +345,82 @@ fn path_allowed_question_matches_one_character_in_a_segment() {
 fn agents_dir_is_always_allowed() {
     assert!(path_allowed(&[], ".agents/tasks/a.md"));
     assert!(!path_allowed(&[], ".agents-other/a.md"));
+    for path in ["x/.agents/a.md", ".agents"] {
+        assert!(!path_allowed(&[], path), "{path}");
+        assert!(path_allowed(&[path.into()], path), "{path}");
+    }
+}
+
+#[test]
+fn path_allowed_rejects_parent_segments_even_with_matching_patterns() {
+    for path in [".agents/../Cargo.toml", "src/../a.rs", "../a.rs", "src/.."] {
+        assert!(!path_allowed(&["**".into(), path.into()], path), "{path}");
+    }
+    for path in [".agents/v..2/a.md", "src/v..2/a.rs"] {
+        assert!(path_allowed(&["src/**".into()], path), "{path}");
+    }
+}
+
+#[test]
+fn unreadable_scope_entries_fail_closed_but_empty_diff_passes() {
+    for diff in ["unreadable entry\n", "diff --git broken\n"] {
+        assert_eq!(
+            out_of_scope_paths(diff, &["**".into()]),
+            ["<unreadable diff entry>"]
+        );
+    }
+    for diff in ["", " \n"] {
+        assert!(out_of_scope_paths(diff, &[]).is_empty());
+    }
+}
+
+#[test]
+fn submodule_log_paths_are_checked() {
+    let diff = "Submodule vendor/sub 1111111..2222222:\n  > bump\n";
+    assert_eq!(
+        out_of_scope_paths(diff, &["src/a.rs".into()]),
+        ["vendor/sub"]
+    );
+    assert!(out_of_scope_paths(diff, &["vendor/sub".into()]).is_empty());
+}
+
+#[test]
+fn gitlinks_and_symlinks_obey_scope() {
+    for mode in ["160000", "120000"] {
+        let diff = format!(
+            "diff --git a/vendor/sub b/vendor/sub\nindex 1111111..2222222 {mode}\n--- a/vendor/sub\n+++ b/vendor/sub\n@@ -1 +1 @@\n-old\n+new\n"
+        );
+        assert_eq!(
+            out_of_scope_paths(&diff, &["src/a.rs".into()]),
+            ["vendor/sub"],
+            "{mode}"
+        );
+        assert!(out_of_scope_paths(&diff, &["vendor/sub".into()]).is_empty());
+    }
+}
+
+#[test]
+fn deleted_files_obey_scope() {
+    let diff = "diff --git a/secret.rs b/secret.rs\ndeleted file mode 100644\n--- a/secret.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-secret\n";
+    assert_eq!(
+        out_of_scope_paths(diff, &["src/a.rs".into()]),
+        ["secret.rs"]
+    );
+    assert!(out_of_scope_paths(diff, &["secret.rs".into()]).is_empty());
+}
+
+#[test]
+fn copy_headers_check_both_paths_even_with_ambiguous_diff_header() {
+    let diff = "diff --git a/src/a.rs b/evil b/src/a.rs\nsimilarity index 100%\ncopy from src/a.rs\ncopy to evil b/src/a.rs\n";
+    assert_eq!(
+        out_of_scope_paths(diff, &["src/**".into()]),
+        ["evil b/src/a.rs"]
+    );
+    assert_eq!(
+        out_of_scope_paths(diff, &["evil b/src/a.rs".into()]),
+        ["src/a.rs"]
+    );
+    assert!(out_of_scope_paths(diff, &["**".into()]).is_empty());
 }
 
 const SCOPE_RENAME: &str = "\

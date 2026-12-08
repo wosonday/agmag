@@ -1817,14 +1817,16 @@ fn gate_runs_command_for_paths_inside_submitted_scope() -> Result<()> {
 
 #[test]
 fn submit_rejects_invalid_files_allowed_without_writing_run() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = Store::open_in_memory()?;
-    let cfg = Config::builtin();
-    let git = WfGit::default();
-    task_file(root.path(), "files_allowed: ../a.rs");
-    let err = queued(&store, &cfg, &git, root.path(), "abc").unwrap_err();
-    assert!(err.to_string().contains("files_allowed"), "{err:#}");
-    assert!(store.task_run("abc")?.is_none());
+    for pattern in ["../a.rs", ",", "C:src/a.rs"] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        task_file(root.path(), &format!("files_allowed: {pattern}"));
+        let err = queued(&store, &cfg, &git, root.path(), "abc").unwrap_err();
+        assert!(err.to_string().contains("files_allowed"), "{err:#}");
+        assert!(store.task_run("abc")?.is_none());
+    }
     Ok(())
 }
 

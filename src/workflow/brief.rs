@@ -71,6 +71,7 @@ pub fn parse_brief(text: &str) -> Brief {
         }
         let value = value.trim();
         if key == "skills"
+            && brief.get("skills").is_none()
             && value.is_empty()
             && let Some(next) = lines.peek()
         {
@@ -93,17 +94,21 @@ pub fn files_allowed_patterns(brief: &Brief) -> Result<Option<Vec<String>>> {
     };
     let mut patterns = Vec::new();
     for pattern in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let drive_absolute =
-            matches!(pattern.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+        let drive_prefix =
+            matches!(pattern.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
         ensure!(
             !pattern.starts_with('/')
-                && !drive_absolute
+                && !drive_prefix
                 && !pattern.contains('\\')
                 && !pattern.split('/').any(|segment| segment == ".."),
             "files_allowed: expected a repo-relative glob without '..' or backslashes: {pattern}"
         );
         patterns.push(pattern.to_owned());
     }
+    ensure!(
+        !patterns.is_empty(),
+        "files_allowed: must contain at least one pattern"
+    );
     Ok(Some(patterns))
 }
 

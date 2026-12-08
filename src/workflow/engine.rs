@@ -26,6 +26,8 @@ use super::{
 };
 use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, worker_brief};
 
+const REVIEW_ROUND_LIMIT_REASON: &str = "review round limit reached";
+
 pub struct Engine {
     exec: Box<dyn GateExec>,
     pending: HashMap<String, (Receiver<GateOutcome>, String, bool)>,
@@ -231,6 +233,7 @@ fn record_resource_wait(
              SELECT kind FROM actions WHERE target = ?3
                AND kind IN ('resource_wait', 'workflow_spawn', 'workflow_gate', 'workflow_review',
                             'workflow_pause', 'workflow_attention', 'workflow_resume',
+                            'workflow_resume_extra_round',
                             'workflow_submit', 'workflow_resubmit', 'workflow_cancel')
              ORDER BY id DESC LIMIT 1
          ), '') <> 'resource_wait'",
@@ -594,11 +597,11 @@ fn review_fail(
     now: i64,
 ) -> Result<()> {
     run.review_rounds += 1;
-    let capped = run.review_rounds >= i64::from(cfg.workflow.max_review_rounds);
-    let limit_reason = "review round limit reached";
+    let cap = i64::from(cfg.workflow.max_review_rounds) + run.review_cap_extra;
+    let capped = run.review_rounds >= cap;
     run.brief_extra = Some(verdict.into());
     if capped {
-        mark_attention(run, "queued", limit_reason);
+        mark_attention(run, "queued", REVIEW_ROUND_LIMIT_REASON);
     } else {
         run.state = "queued".into();
     }
@@ -608,7 +611,7 @@ fn review_fail(
     }
     drain_retire(store, cfg, hc, run, now)?;
     if capped {
-        return publish_attention(store, hc, run, limit_reason, now);
+        return publish_attention(store, hc, run, REVIEW_ROUND_LIMIT_REASON, now);
     }
     deliver_worker_feedback(store, hc, run, verdict, now, false)?;
     Ok(())
@@ -1430,8 +1433,13 @@ fn publish_attention(
     reason: &str,
     now: i64,
 ) -> Result<()> {
+    let resume_flag = if reason == REVIEW_ROUND_LIMIT_REASON {
+        " --extra-round"
+    } else {
+        ""
+    };
     let text = format!(
-        "workflow {} needs attention: {reason} — fix it, then run `agm workflow resume {}`",
+        "workflow {} needs attention: {reason} — fix it, then run `agm workflow resume {}{resume_flag}`",
         run.task_id, run.task_id
     );
     store.open_inbox(None, "workflow", Some("needs_attention"), &text, now)?;
@@ -1779,13 +1787,36 @@ pub fn list(store: &Store, active_only: bool) -> Result<Vec<TaskRun>> {
     store.task_runs(active_only)
 }
 
-pub fn resume(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<TaskRun> {
+pub fn resume(
+    store: &Store,
+    task_id: &str,
+    actor: &str,
+    extra_round: bool,
+    now: i64,
+) -> Result<TaskRun> {
+    // Serialize the state check and persist each extra-round grant with its audit entry.
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
     let mut row = get_run(store, task_id)?;
     ensure!(
         matches!(row.state.as_str(), "paused" | "needs_attention"),
         "{task_id} cannot resume from state {}",
         row.state
     );
+    let action = if row.state == "needs_attention"
+        && row.last_error.as_deref() == Some(REVIEW_ROUND_LIMIT_REASON)
+    {
+        ensure!(
+            extra_round,
+            "{task_id} stopped at the review round limit; pass --extra-round to grant one more round"
+        );
+        row.review_cap_extra += 1;
+        "workflow_resume_extra_round"
+    } else {
+        "workflow_resume"
+    };
     let expected = row.state.clone();
     row.state = row.paused_from.take().unwrap_or_else(|| "queued".into());
     if row.state == "queued" {
@@ -1794,11 +1825,12 @@ pub fn resume(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<Tas
     row.stage_ms = now;
     row.updated_ms = now;
     if store.cas_task_run(&row, &expected)? {
-        store.log_action(actor, "workflow_resume", task_id, &row.state, true, now)?;
-        Ok(row)
+        store.log_action(actor, action, task_id, &row.state, true, now)?;
     } else {
-        get_run(store, task_id)
+        row = get_run(store, task_id)?;
     }
+    tx.commit()?;
+    Ok(row)
 }
 
 pub fn cancel(

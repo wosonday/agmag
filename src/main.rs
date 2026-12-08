@@ -536,6 +536,9 @@ enum WorkflowCmd {
     Resume {
         /// Task ID
         task_id: String,
+        /// Grant one extra round to a run stopped at the review limit
+        #[arg(long)]
+        extra_round: bool,
     },
     /// Cancel an active workflow run
     Cancel {
@@ -1486,10 +1489,14 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             ),
             WorkflowCmd::Ls { all } => ops::workflow_ls(&store, !all, json),
             WorkflowCmd::Show { task_id } => ops::workflow_show(&store, &task_id, json),
-            WorkflowCmd::Resume { task_id } => ops::workflow_resume(
+            WorkflowCmd::Resume {
+                task_id,
+                extra_round,
+            } => ops::workflow_resume(
                 &store,
                 &task_id,
                 &ops::hc_terminal().unwrap_or_else(|| "user".into()),
+                extra_round,
                 json,
                 now,
             ),

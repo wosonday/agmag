@@ -1034,10 +1034,11 @@ pub fn workflow_resume(
     store: &Store,
     task_id: &str,
     actor: &str,
+    extra_round: bool,
     json_out: bool,
     now: i64,
 ) -> Result<()> {
-    let row = agmag::workflow::resume(store, task_id, actor, now)?;
+    let row = agmag::workflow::resume(store, task_id, actor, extra_round, now)?;
     if json_out {
         return print_json(&row);
     }

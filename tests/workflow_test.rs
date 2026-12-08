@@ -786,14 +786,14 @@ fn resume_and_cancel_rules() -> Result<()> {
         "user",
         1,
     )?;
-    assert!(resume(&store, "abc", "user", 2).is_err());
-    assert!(resume(&store, "missing", "user", 2).is_err());
+    assert!(resume(&store, "abc", "user", false, 2).is_err());
+    assert!(resume(&store, "missing", "user", false, 2).is_err());
     assert!(cancel(&store, &cfg, &hc, "missing", "user", 2).is_err());
     row.state = "paused".into();
     row.paused_from = Some("working".into());
     row.msg_seen_id = 42;
     assert!(store.cas_task_run(&row, "queued")?);
-    row = resume(&store, "abc", "user", 3)?;
+    row = resume(&store, "abc", "user", false, 3)?;
     assert_eq!(row.state, "working");
     assert_eq!(row.paused_from, None);
     assert_eq!(row.msg_seen_id, 42);
@@ -802,12 +802,12 @@ fn resume_and_cancel_rules() -> Result<()> {
     row.paused_from = Some("queued".into());
     row.tier_failures = 2;
     assert!(store.cas_task_run(&row, "working")?);
-    row = resume(&store, "abc", "user", 4)?;
+    row = resume(&store, "abc", "user", false, 4)?;
     assert_eq!(row.state, "queued");
     assert_eq!(row.tier_failures, 0);
     row.state = "paused".into();
     assert!(store.cas_task_run(&row, "queued")?);
-    assert_eq!(resume(&store, "abc", "user", 5)?.state, "queued");
+    assert_eq!(resume(&store, "abc", "user", false, 5)?.state, "queued");
     row.state = "ready".into();
     assert!(store.cas_task_run(&row, "queued")?);
     assert!(cancel(&store, &cfg, &hc, "abc", "user", 6).is_err());
@@ -873,7 +873,7 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
                 2,
             )?
         } else {
-            resume(&store, "abc", "user", 2)?
+            resume(&store, "abc", "user", false, 2)?
         };
         assert_eq!(winner.state, "needs_attention");
         assert_eq!(winner.updated_ms, 99);
@@ -1303,7 +1303,7 @@ fn spawn_error_needs_attention_with_spawning_resume() -> Result<()> {
     assert_eq!(row.spawn_name.as_deref(), Some("wf-abc-w1"));
     assert!(store.inbox(true)?.iter().any(|i| i.source == "workflow"));
     hc.fail_run = false;
-    resume(&store, "abc", "ceo", 11)?;
+    resume(&store, "abc", "ceo", false, 11)?;
     engine.tick(&store, &cfg, &hc, &git, 12)?;
     assert_eq!(store.task_run("abc")?.unwrap().state, "working");
     assert_eq!(hc.runs.borrow().len(), 2);
@@ -2536,7 +2536,7 @@ fn docs_regate_failure_needs_attention_without_escalation() -> Result<()> {
     );
     assert_eq!(f.hc.runs.borrow().len(), spawns);
 
-    let resumed = resume(&f.store, "abc", "ceo", f.now)?;
+    let resumed = resume(&f.store, "abc", "ceo", false, f.now)?;
     assert_eq!(resumed.state, "gate_checking");
     assert!(resumed.docs_done);
     f.gate.queue(true, "ok");
@@ -2709,7 +2709,7 @@ fn review_fail_feeds_back_and_caps_rounds() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_resume_exceeds_review_cap_reproduces() -> Result<()> {
+fn resume_past_review_cap_requires_extra_round() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.cfg.workflow.max_review_rounds = 2;
     for reviewer in ["t2", "t3"] {
@@ -2717,17 +2717,84 @@ fn lifecycle_cex_resume_exceeds_review_cap_reproduces() -> Result<()> {
         stage_message(&f.store, reviewer, "FAIL", "fix again")?;
         f.tick()?;
     }
-    assert_eq!(f.row()?.review_rounds, 2);
-    assert_eq!(f.row()?.state, "needs_attention");
-    resume(&f.store, "abc", "ceo", f.now)?;
+    let capped = f.row()?;
+    assert_eq!(capped.review_rounds, 2);
+    assert_eq!(capped.state, "needs_attention");
+    let actions = action_kinds(&f.store);
+    let err = resume(&f.store, "abc", "ceo", false, f.now).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "abc stopped at the review round limit; pass --extra-round to grant one more round"
+    );
+    assert_eq!(f.row()?, capped);
+    assert_eq!(action_kinds(&f.store), actions);
+    assert!(
+        f.store
+            .inbox(true)?
+            .iter()
+            .any(|item| item.text.contains("agm workflow resume abc --extra-round"))
+    );
+
+    let resumed = resume(&f.store, "abc", "ceo", true, f.now)?;
+    assert_eq!(resumed.state, "queued");
+    assert_eq!(resumed.review_cap_extra, 1);
+    assert_eq!(f.row()?, resumed);
+    let (actor, target): (String, String) = f.store.conn().query_row(
+        "SELECT actor, target FROM actions WHERE kind = 'workflow_resume_extra_round'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((actor.as_str(), target.as_str()), ("ceo", "abc"));
+
     f.tick()?;
     assert_eq!(f.row()?.state, "working");
     f.pass_gate()?;
     stage_message(&f.store, "t4", "FAIL", "still failing")?;
     f.tick()?;
-    // L2: an explicit resume overrides the stop, but does not reset the counter.
+    let capped_again = f.row()?;
+    assert_eq!(capped_again.review_rounds, 3);
+    assert_eq!(capped_again.state, "needs_attention");
+    assert!(resume(&f.store, "abc", "ceo", false, f.now).is_err());
+    assert_eq!(f.row()?, capped_again);
+    Ok(())
+}
+
+#[test]
+fn review_cap_includes_stored_extra_round() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.max_review_rounds = 2;
+    let mut row = f.row()?;
+    row.review_cap_extra = 1;
+    assert!(f.store.cas_task_run(&row, "working")?);
+    for reviewer in ["t2", "t3"] {
+        f.pass_gate()?;
+        stage_message(&f.store, reviewer, "FAIL", "fix again")?;
+        f.tick()?;
+    }
+    assert_eq!(f.row()?.review_rounds, 2);
+    assert_eq!(f.row()?.state, "working");
+    f.pass_gate()?;
+    stage_message(&f.store, "t4", "FAIL", "still failing")?;
+    f.tick()?;
     assert_eq!(f.row()?.review_rounds, 3);
     assert_eq!(f.row()?.state, "needs_attention");
+    Ok(())
+}
+
+#[test]
+fn resume_other_attention_needs_no_flag() -> Result<()> {
+    for extra_round in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.stage_timeout_min = 1;
+        f.now = f.row()?.stage_ms + 60_001;
+        f.tick()?;
+        assert_eq!(f.row()?.state, "needs_attention");
+        let resumed = resume(&f.store, "abc", "ceo", extra_round, f.now)?;
+        assert_eq!(resumed.state, "working");
+        assert_eq!(resumed.review_cap_extra, 0);
+        assert_eq!(f.row()?, resumed);
+        assert_eq!(action_kinds(&f.store).last().unwrap(), "workflow_resume");
+    }
     Ok(())
 }
 
@@ -2880,7 +2947,7 @@ fn reviewer_exit_without_verdict_needs_attention() -> Result<()> {
     assert_eq!(row.paused_from.as_deref(), Some("spawning"));
     assert_eq!(row.spawn_role.as_deref(), Some("reviewer"));
     assert_eq!(f.hc.runs.borrow().len(), 2);
-    resume(&f.store, "abc", "ceo", f.now)?;
+    resume(&f.store, "abc", "ceo", false, f.now)?;
     f.tick()?;
     assert_eq!(f.row()?.state, "reviewing");
     assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
@@ -2902,7 +2969,7 @@ fn question_pauses_and_resume_continues() -> Result<()> {
     report(&f.store, "t1", "BÁO CÁO")?;
     f.tick()?;
     assert_eq!(f.row()?, row);
-    resume(&f.store, "abc", "ceo", f.now)?;
+    resume(&f.store, "abc", "ceo", false, f.now)?;
     f.tick()?;
     assert_eq!(f.row()?.state, "gate_checking");
     Ok(())
@@ -3551,7 +3618,7 @@ fn reviewer_and_docs_can_pause_and_time_out() -> Result<()> {
         let row = f.row()?;
         assert_eq!(row.state, "paused");
         assert_eq!(row.paused_from.as_deref(), Some(stage));
-        resume(&f.store, "abc", "ceo", f.now)?;
+        resume(&f.store, "abc", "ceo", false, f.now)?;
         f.now += 61_000;
         f.tick()?;
         let row = f.row()?;

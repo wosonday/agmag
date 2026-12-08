@@ -1714,6 +1714,15 @@ fn cli_workflow_submit_ls_show_cancel() {
 }
 
 #[test]
+fn cli_workflow_resume_help_lists_extra_round() {
+    let tmp = sandbox(None);
+    let out = agm(tmp.path(), &["workflow", "resume", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--extra-round"), "{help}");
+}
+
+#[test]
 fn cli_workflow_resume_rejects_queued() {
     let tmp = sandbox(None);
     let repo = workflow_repo(tmp.path());

@@ -261,7 +261,7 @@ Khi đó, mọi điều kiện sau phải đúng:
 
 Khi bị từ chối, tệp **không đổi một byte**. Lần thử vẫn được ghi vào nhật ký `actions`.
 
-> Guard chứng minh Reviewer **đã chạy trên đúng mã đang `ready`**, không chứng minh review **ĐẠT** (verdict không được đọc) và không kiểm Audit (`verify` là văn bản tự do). Các lệnh git của guard (`ls-tree`, `show`, `diff`) chạy trước khi lấy khóa; SHA lạ hoặc git lỗi thì guard từ chối.
+> Guard chứng minh Reviewer **đã chạy trên đúng mã đang `ready`**, và review **ĐẠT** (có dòng `verdict: PASS` / `kết luận: ĐẠT` được đọc; `[branches].require_verdict = false` tắt các kiểm tra đó), và không kiểm Audit (`verify` là văn bản tự do). Các lệnh git của guard (`ls-tree`, `show`, `diff`) chạy trước khi lấy khóa; SHA lạ hoặc git lỗi thì guard từ chối.
 
 ### 4.5. Ai được ghi
 

@@ -449,12 +449,18 @@ pub const REVIEW_CLASSES: &[&str] = &[
 fn review_tag<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let line = line.trim_start();
     let line = line.strip_prefix(['-', '*']).unwrap_or(line).trim_start();
-    line.trim_start_matches('*')
+    let line = line.trim_start_matches(['*', ' ', '\t']);
+    let value = line
         .strip_prefix(key)?
-        .trim_start_matches('*')
         .trim_start()
-        .strip_prefix(':')
-        .map(|value| value.trim_start().trim_start_matches('*').trim_start())
+        .trim_start_matches(['*', ' ', '\t'])
+        .trim_start();
+    value.strip_prefix(':').map(|v| {
+        v.trim_start()
+            .trim_start_matches(['*', ' ', '\t'])
+            .trim_end_matches(['*', ' ', '\t'])
+            .trim()
+    })
 }
 
 fn starts_word(text: &str, word: &str) -> bool {
@@ -495,11 +501,18 @@ fn check_verdict(path: &str, text: &str) -> Result<()> {
         }
         blocker |= blocker_line(&line);
         if let Some(value) = review_tag(&line, "class") {
-            let tag = value.trim_start_matches('`');
-            let tag = &tag[..tag
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .unwrap_or(tag.len())];
-            if !REVIEW_CLASSES.contains(&tag) {
+            let token = value.trim().trim_start_matches('`');
+            let end = token
+                .char_indices()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '-'))
+                .map_or(token.len(), |(i, _)| i);
+            let tag = &token[..end];
+            // token phải kết thúc bằng EOL, whitespace, backtick, comma, `)` hoặc `.`
+            let boundary = token[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, ' ' | '\t' | '`' | ',' | ')' | '.'));
+            if !boundary || !REVIEW_CLASSES.contains(&tag) {
                 bail!("không thể đặt ready: {path} có class không hợp lệ {tag:?}");
             }
         }
@@ -714,20 +727,29 @@ fn do_update(
                 clean: git.is_clean(wt)?,
                 head: git.head(wt)?,
                 review,
-                workflow_reviews: store
-                    .task_runs(false)?
-                    .into_iter()
-                    .filter(|run| {
-                        run.branch_entry.as_deref().map_or_else(
-                            || {
-                                crate::workflow::default_branch_entry(&run.repo_cwd, &run.task_id)
-                                    == req.entry
-                            },
-                            |entry| entry == req.entry,
-                        )
-                    })
-                    .filter_map(|run| run.review_ref)
-                    .collect(),
+                workflow_reviews: if cfg.require_verdict {
+                    store
+                        .task_runs(false)?
+                        .into_iter()
+                        .filter(|run| run.state != "cancelled")
+                        .filter(|run| {
+                            run.branch_entry.as_deref().map_or_else(
+                                || {
+                                    crate::workflow::default_branch_entry(
+                                        &run.repo_cwd,
+                                        &run.task_id,
+                                    ) == req.entry
+                                },
+                                |entry| entry == req.entry,
+                            )
+                        })
+                        .filter_map(|run| run.review_ref)
+                        .next_back()
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
         }
         _ => None,

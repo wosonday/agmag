@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{Transaction, TransactionBehavior, params};
 
 use crate::actions::{self, Caller, SpawnReq};
 use crate::config::Config;
@@ -34,8 +34,10 @@ struct Rotation {
     head_before: Option<String>,
     turn_before: i64,
     requested_ms: Option<i64>,
+    handoff_ms: Option<i64>,
     updated_ms: i64,
     ctx_pct: Option<f64>,
+    detail: Option<String>,
 }
 
 pub fn handoff_text(task: &str) -> String {
@@ -121,7 +123,7 @@ fn idle(t: &TerminalRow) -> bool {
 fn active(store: &Store) -> Result<Vec<Rotation>> {
     let sql = format!(
         "SELECT id, task, old_terminal, new_terminal, app, cwd, handoff_path, state, head_before,
-                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct
+                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct, handoff_ms, detail
          FROM rotations WHERE state IN ({ACTIVE_STATES_SQL}) ORDER BY id"
     );
     let mut stmt = store.conn().prepare(&sql)?;
@@ -141,6 +143,8 @@ fn active(store: &Store) -> Result<Vec<Rotation>> {
                 requested_ms: r.get(10)?,
                 updated_ms: r.get(11)?,
                 ctx_pct: r.get(12)?,
+                handoff_ms: r.get(13)?,
+                detail: r.get(14)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -156,13 +160,42 @@ fn set_state(store: &Store, id: i64, state: &str, detail: Option<&str>, now: i64
 }
 
 fn rotation_wait(store: &Store, r: &Rotation, reason: &str, now: i64) -> Result<()> {
+    let detail = if r.state == "pending" {
+        format!("pending_since_ms: {}\n{reason}", pending_since(r))
+    } else {
+        reason.to_string()
+    };
     let changed = store.conn().execute(
         "UPDATE rotations SET detail = ?2, updated_ms = ?3
          WHERE id = ?1 AND COALESCE(detail, '') <> ?2",
-        params![r.id, reason, now],
+        params![r.id, detail, now],
     )?;
     if changed == 1 {
         store.log_action(POLICY_ACTOR, "rotation_wait", &r.old, reason, false, now)?;
+    }
+    Ok(())
+}
+
+fn pending_since(r: &Rotation) -> i64 {
+    // Provider waits refresh updated_ms, so retain the original pending clock in detail.
+    r.detail
+        .as_deref()
+        .and_then(|detail| detail.lines().next())
+        .and_then(|line| line.strip_prefix("pending_since_ms: "))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(r.updated_ms)
+}
+
+fn warn_waiting_idle(store: &Store, cfg: &Config, r: &Rotation, now: i64) -> Result<()> {
+    if i128::from(now) - i128::from(pending_since(r))
+        > i128::from(cfg.policy.handoff_timeout_min) * 60_000
+    {
+        let text = format!(
+            "rotation {}: terminal {} vẫn đang chờ rảnh để bàn giao.",
+            r.id, r.old
+        );
+        // Stable rotation-specific text lets open_inbox check and deduplicate atomically.
+        store.open_inbox(Some(&r.old), "rotation", Some("waiting_idle"), &text, now)?;
     }
     Ok(())
 }
@@ -216,7 +249,9 @@ pub fn start(
     } else {
         format!("{ACTIVE_STATES_SQL}, 'failed', 'needs_attention'")
     };
-    let busy: bool = store.conn().query_row(
+    // Take the write lock before checking; the guard rolls back on every early exit.
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+    let busy: bool = tx.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM rotations WHERE old_terminal = ?1 AND state IN ({states}))"
         ),
@@ -236,11 +271,12 @@ pub fn start(
         .map(|spec| spec.cwd)
         .filter(|c| !c.trim().is_empty())
         .or_else(|| t.cwd.clone().filter(|c| !c.trim().is_empty()));
-    store.conn().execute(
+    tx.execute(
         "INSERT INTO rotations (task, old_terminal, app, cwd, state, ctx_pct, updated_ms)
          VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
         params![t.task, t.address, t.app, rotation_cwd, ctx_pct, now],
     )?;
+    tx.commit()?;
     Ok(true)
 }
 
@@ -352,6 +388,7 @@ fn advance_opencode(
                 )?,
             }
         }
+        "pending" => warn_waiting_idle(store, cfg, r, now)?,
         "requested" => {
             let timed_out = now - r.requested_ms.unwrap_or(now) > timeout;
             if t.turn > r.turn_before && idle(&t) {
@@ -430,7 +467,19 @@ fn verify_and_respawn(
     let health = match actions::check_spawn_health(store, hc, cfg, &caller, false, &t.address, now)
     {
         Ok(health) => health,
-        Err(e) if e.is::<actions::MachineBusy>() => return Ok(()),
+        Err(e) if e.is::<actions::MachineBusy>() => {
+            let wait_min = cfg.policy.spawn_wait_max_min;
+            let deadline_min = i128::from(cfg.policy.handoff_timeout_min) + i128::from(wait_min);
+            if i128::from(now) - i128::from(r.requested_ms.unwrap_or(now)) > deadline_min * 60_000 {
+                return needs_attention(
+                    store,
+                    r,
+                    &format!("không đủ tài nguyên để mở phiên kế nhiệm sau {wait_min} phút"),
+                    now,
+                );
+            }
+            return Ok(());
+        }
         Err(e) => return Err(e),
     };
     if let Err(e) = actions::prepare_rotation_spawn(hc, &mut req) {
@@ -555,12 +604,13 @@ fn advance_interactive(
                 );
             }
             if !idle(&t) {
-                return Ok(());
+                return warn_waiting_idle(store, cfg, r, now);
             }
             let Some(fresh) = fresh_idle_status(hc, &t) else {
-                return Ok(());
+                return warn_waiting_idle(store, cfg, r, now);
             };
             if let Some(reason) = successor_blocked(store, cfg, app, now)? {
+                // The source is idle here: the wait is on the provider, not on the agent (R3 is busy-only).
                 return rotation_wait(store, r, &reason, now);
             }
             let Some(cwd) = r
@@ -675,8 +725,10 @@ fn advance_interactive(
                     head_before: r.head_before.clone(),
                     turn_before: r.turn_before,
                     requested_ms: r.requested_ms,
+                    handoff_ms: Some(now),
                     updated_ms: now,
                     ctx_pct: r.ctx_pct,
+                    detail: r.detail.clone(),
                 };
                 return advance_interactive(store, cfg, hc, &ready, app, now);
             }
@@ -757,7 +809,22 @@ fn advance_interactive(
                 store, hc, cfg, &caller, false, &t.address, now,
             ) {
                 Ok(health) => health,
-                Err(e) if e.is::<actions::MachineBusy>() => return Ok(()),
+                Err(e) if e.is::<actions::MachineBusy>() => {
+                    let wait_min = cfg.policy.spawn_wait_max_min;
+                    if i128::from(now) - i128::from(r.handoff_ms.unwrap_or(now))
+                        > i128::from(wait_min) * 60_000
+                    {
+                        return needs_attention(
+                            store,
+                            r,
+                            &format!(
+                                "không đủ tài nguyên để mở phiên kế nhiệm sau {wait_min} phút"
+                            ),
+                            now,
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(e) => return Err(e),
             };
             health.record_warnings(store, &new_name, now)?;

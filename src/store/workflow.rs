@@ -90,6 +90,53 @@ fn numbered_placeholders(n: usize) -> String {
 }
 
 impl Store {
+    pub fn save_audit_receipt(&self, r: &crate::workflow::receipt::AuditReceipt) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO audit_receipts
+             (task_id, head_sha, base_sha, config_hash, guard_ok, gate_exit, finished_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(task_id) DO UPDATE SET head_sha=excluded.head_sha,
+                 base_sha=excluded.base_sha, config_hash=excluded.config_hash,
+                 guard_ok=excluded.guard_ok, gate_exit=excluded.gate_exit,
+                 finished_ms=excluded.finished_ms",
+            params![
+                r.task_id,
+                r.head_sha,
+                r.base_sha,
+                r.config_hash,
+                r.guard_ok,
+                r.gate_exit,
+                r.finished_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_receipt(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<crate::workflow::receipt::AuditReceipt>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT task_id, head_sha, base_sha, config_hash, guard_ok, gate_exit, finished_ms
+             FROM audit_receipts WHERE task_id = ?1",
+                [task_id],
+                |r| {
+                    Ok(crate::workflow::receipt::AuditReceipt {
+                        task_id: r.get(0)?,
+                        head_sha: r.get(1)?,
+                        base_sha: r.get(2)?,
+                        config_hash: r.get(3)?,
+                        guard_ok: r.get(4)?,
+                        gate_exit: r.get(5)?,
+                        finished_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn insert_task_run(&self, r: &TaskRun) -> Result<()> {
         self.conn.execute(
             &format!(

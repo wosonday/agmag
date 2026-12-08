@@ -5,6 +5,13 @@ use std::process::Command;
 use anyhow::{Result, bail};
 
 pub trait Git {
+    /// Tracked blob paths at a commit, including nested configs.
+    fn files_at_rev(&self, _cwd: &str, _rev: &str) -> Result<Vec<String>> {
+        bail!("git: files_at_rev chưa được hỗ trợ")
+    }
+    fn is_ancestor(&self, _cwd: &str, _ancestor: &str, _head: &str) -> Result<bool> {
+        bail!("git: is_ancestor chưa được hỗ trợ")
+    }
     fn head(&self, cwd: &str) -> Result<String>;
     /// Worktree không còn thay đổi chưa commit, kể cả tệp mới (bỏ qua `.agents/tasks/`, `.agents/.runtime/`).
     fn is_clean(&self, cwd: &str) -> Result<bool>;
@@ -63,6 +70,32 @@ fn git_raw(cwd: &str, args: &[&str]) -> Result<String> {
 }
 
 impl Git for GitCli {
+    fn files_at_rev(&self, cwd: &str, rev: &str) -> Result<Vec<String>> {
+        let sha = self.rev_parse(cwd, rev)?;
+        Ok(git_raw(cwd, &["ls-tree", "-r", "--name-only", "-z", &sha])?
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn is_ancestor(&self, cwd: &str, ancestor: &str, head: &str) -> Result<bool> {
+        let ancestor = self.rev_parse(cwd, ancestor)?;
+        let head = self.rev_parse(cwd, head)?;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["merge-base", "--is-ancestor", &ancestor, &head])
+            .output()?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "git merge-base lỗi: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     fn head(&self, cwd: &str) -> Result<String> {
         git(cwd, &["rev-parse", "HEAD"])
     }

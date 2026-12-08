@@ -20,7 +20,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -153,6 +153,10 @@ impl Store {
                 )?;
                 runs::migrate_kinds_to_english(&conn)?;
                 conn.execute_batch("PRAGMA user_version = 9;")?;
+            }
+            if version < 10 {
+                conn.execute_batch(include_str!("schema_v10.sql"))?;
+                conn.execute_batch("PRAGMA user_version = 10;")?;
             }
             Ok(())
         };

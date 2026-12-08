@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod gate;
 pub mod meta;
+pub mod receipt;
 
 pub use engine::*;
 pub use meta::*;

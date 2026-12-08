@@ -47,7 +47,7 @@ pub fn config_hash_at(git: &dyn Git, cwd: &str, head: &str) -> Result<String> {
     ))
 }
 
-/// FNV-1a 64 over `path\0content\0` records for guard configs, sorted by path then content.
+/// FNV-1a 64 over length-prefixed path/content records, sorted by path then content.
 pub fn config_hash<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     let mut files: Vec<_> = files
         .into_iter()
@@ -56,8 +56,14 @@ pub fn config_hash<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
     files.sort_unstable();
     let mut hash = 0xcbf29ce484222325u64;
     for (path, content) in files {
-        for byte in path.bytes().chain([0]).chain(content.bytes()).chain([0]) {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        for field in [path, content] {
+            for byte in (field.len() as u64)
+                .to_le_bytes()
+                .into_iter()
+                .chain(field.bytes())
+            {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
         }
     }
     format!("{hash:016x}")
@@ -79,6 +85,11 @@ fn is_config(path: &str) -> bool {
                 | "pyproject.toml"
                 | "Cargo.toml"
                 | "package.json"
+                | "mypy.ini"
+                | "pytest.ini"
+                | ".flake8"
+                | "setup.cfg"
+                | "tox.ini"
         )
         || path.strip_prefix(".github/workflows/").is_some_and(|file| {
             !file.contains('/') && (file.ends_with(".yml") || file.ends_with(".yaml"))

@@ -788,6 +788,77 @@ fn scoped_findings(path: &str, base: &str, head: &str, hunks: &str) -> Vec<Strin
 }
 
 #[test]
+fn mypy_ini_change_is_blocked() {
+    for path in ["mypy.ini", "pytest.ini", ".flake8", "nested/mypy.ini"] {
+        assert_eq!(
+            scoped_replacement(path, "before", "after"),
+            [format!("{path}: lint/CI config changed")]
+        );
+    }
+    assert!(scoped_replacement("other.ini", "before", "after").is_empty());
+}
+
+#[test]
+fn setup_cfg_mypy_section_change_is_blocked() {
+    for section in ["mypy", "mypy-app.*", "tool:pytest", "flake8"] {
+        let base = format!("[{section}]\ncheck = true\n[metadata]\nname = app\n");
+        assert_eq!(
+            scoped_replacement("setup.cfg", &base, &base.replace("true", "false")),
+            ["setup.cfg: lint/CI config changed"]
+        );
+    }
+}
+
+#[test]
+fn setup_cfg_metadata_change_passes() {
+    let base = "[mypy]\nstrict = true\n[metadata]\nname = app\n[mypyx]\nvalue = old\n";
+    let head = base.replace("app", "new").replace("old", "new");
+    assert!(scoped_replacement("setup.cfg", base, &head).is_empty());
+}
+
+#[test]
+fn tox_testenv_change_is_blocked() {
+    for section in ["pytest", "flake8", "testenv", "testenv:py312"] {
+        let base = format!("[{section}]\ncommands = pytest\n[tox]\nenvlist = py312\n");
+        assert_eq!(
+            scoped_replacement("tox.ini", &base, &base.replace("pytest\n", "skip\n")),
+            ["tox.ini: lint/CI config changed"]
+        );
+    }
+}
+
+#[test]
+fn tox_comment_only_change_passes() {
+    let base = "[testenv]\ncommands = pytest\n[tox]\nenvlist = py312\n";
+    let head = " ; [testenv:ignored]\r\n [testenv] \r\n # comment\r\n  commands = pytest \r\n\r\n[tox]\nenvlist = py313\n";
+    assert!(scoped_replacement("tox.ini", base, head).is_empty());
+}
+
+#[test]
+fn ini_protected_section_addition_removal_and_unparseable_text_are_blocked() {
+    for path in ["setup.cfg", "tox.ini"] {
+        let section = if path == "setup.cfg" {
+            "mypy"
+        } else {
+            "testenv"
+        };
+        let protected = format!("[{section}]\n");
+        for (base, head) in [
+            ("", protected.as_str()),
+            (protected.as_str(), ""),
+            ("[broken", "[metadata]\nname = app"),
+            ("[metadata]\nname = app", "\u{fffd}"),
+            (
+                "[metadata]\nname = app",
+                "# \u{fffd}\n[metadata]\nname = app",
+            ),
+        ] {
+            assert!(!scoped_replacement(path, base, head).is_empty(), "{path}");
+        }
+    }
+}
+
+#[test]
 fn lint_bypass_detects_protected_toml_changes_on_both_sides() {
     for (path, section) in [
         ("crates/child/Cargo.toml", "lints.clippy"),
@@ -1123,6 +1194,31 @@ fn lint_bypass_allows_equivalent_toml_formatting() {
 }
 
 #[test]
+fn package_json_preexisting_duplicate_scripts_unchanged_passes() {
+    let base =
+        r#"{"name":"old","scripts":{"lint":"first","build":"old"},"scripts":{"test":"second"}}"#;
+    let head = base.replace("old", "new");
+    assert!(scoped_replacement("package.json", base, &head).is_empty());
+    assert!(scoped_replacement("package.json", base, base).is_empty());
+}
+
+#[test]
+fn package_json_duplicate_scripts_changed_is_blocked() {
+    let base = r#"{"scripts":{"lint":"first"},"scripts":{"test":"second"}}"#;
+    for head in [
+        r#"{"scripts":{"lint":"changed"},"scripts":{"test":"second"}}"#,
+        r#"{"scripts":{"test":"second"},"scripts":{"lint":"first"}}"#,
+        r#"{"scripts":{"test":"second"}}"#,
+        r#"{"scripts":{"lint":"first"},"scripts":{"test":"second"},"scripts":{}}"#,
+    ] {
+        assert_eq!(
+            scoped_replacement("package.json", base, head),
+            ["package.json: lint/CI config changed"]
+        );
+    }
+}
+
+#[test]
 fn lint_bypass_detects_duplicate_package_scripts_members() {
     let base = "{\n \"scripts\": {\"lint\": \"run-lint\"},\n \"name\": \"tool\",\n \"version\": \"1\"\n}\n";
     for scripts in ["{}", r#"{"build": "tsc"}"#, r#"{"lint": "run-lint"}"#] {
@@ -1182,12 +1278,17 @@ fn lint_bypass_rejects_duplicate_protected_scripts_in_head() {
         r#"{"scripts":null,"\u0073cripts":{"lint":"run"}}"#,
     ] {
         assert_eq!(scoped_replacement(path, base, duplicate), expected);
-        assert!(scoped_replacement(path, duplicate, base).is_empty());
+        if duplicate.contains("scripts\":null") {
+            assert_eq!(scoped_replacement(path, duplicate, base), expected);
+        } else {
+            assert!(scoped_replacement(path, duplicate, base).is_empty());
+        }
         let mode_change =
             "diff --git a/package.json b/package.json\nold mode 100644\nnew mode 100755\n";
         assert_eq!(
-            lint_bypass_violations_with_files(mode_change, |_, _| Some(duplicate.into())),
-            expected,
+            lint_bypass_violations_with_files(mode_change, |_, _| Some(duplicate.into()))
+                .is_empty(),
+            duplicate.contains("scripts\":null"),
         );
     }
     assert_eq!(
@@ -1199,13 +1300,13 @@ fn lint_bypass_rejects_duplicate_protected_scripts_in_head() {
 #[test]
 fn lint_bypass_allows_non_verification_scripts() {
     let path = "package.json";
-    let base = r#"{"name":"app"}"#;
+    let base = r#"{"name":"app","scripts":{}}"#;
     for head in [
         r#"{"name":"app","scripts":{}}"#,
         r#"{"name":"app","scripts":{"build":"tsc","build":"node build.js"}}"#,
         r#"{"name":"app","scripts":{"li\"nt":"tsc"}}"#,
-        r#"{"name":"app","scr\"ipts":{"lint":"run"}}"#,
-        r#"{"name":"app","config":{"scripts":{"lint":"run","lint":"other"}}}"#,
+        r#"{"name":"app","scripts":{},"scr\"ipts":{"lint":"run"}}"#,
+        r#"{"name":"app","scripts":{},"config":{"scripts":{"lint":"run","lint":"other"}}}"#,
     ] {
         assert!(scoped_replacement(path, base, head).is_empty(), "{head}");
         assert!(scoped_replacement(path, head, base).is_empty(), "{head}");
@@ -1225,7 +1326,11 @@ fn lint_bypass_compares_added_or_deleted_package_json_to_an_empty_object() {
                 (side == present).then(|| blob.into())
             })
         };
-        assert!(findings(r#"{"scripts":{"build":"tsc"}}"#).is_empty());
+        assert!(findings(r#"{"name":"app"}"#).is_empty());
+        assert_eq!(
+            findings(r#"{"scripts":{"build":"tsc"}}"#),
+            ["package.json: lint/CI config changed"],
+        );
         assert_eq!(
             findings(r#"{"scripts":{"lint":"run"}}"#),
             ["package.json: lint/CI config changed"],

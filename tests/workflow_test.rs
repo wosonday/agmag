@@ -1538,6 +1538,34 @@ fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
 }
 
 #[test]
+fn lost_cas_stores_no_receipt_and_no_export() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.store.conn().execute_batch(
+        "CREATE TRIGGER winning_cancel BEFORE UPDATE ON task_runs
+         WHEN OLD.state = 'gate_checking' AND NEW.state != 'cancelled'
+         BEGIN
+           UPDATE task_runs SET state = 'cancelled' WHERE task_id = OLD.task_id;
+           SELECT RAISE(IGNORE);
+         END;",
+    )?;
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.attempt, 0, "passing gate must lose the run CAS");
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.store.audit_receipt("abc")?, None);
+    for cwd in [&row.repo_cwd, &row.worktree_path] {
+        assert!(
+            !Path::new(cwd)
+                .join(".agents/.runtime/audit/abc.json")
+                .exists()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn receipt_export_failure_still_advances_gate_and_persists_receipt() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     let export = Path::new(&f.row()?.repo_cwd).join(".agents/.runtime/audit/abc.json");

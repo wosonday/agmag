@@ -370,13 +370,17 @@ fn scoped_config_violation(
             &["tool", "pyright"],
             &["tool", "pytest"],
         ],
-        "package.json" => &[],
+        "package.json" | "setup.cfg" | "tox.ini" => &[],
         _ => return None,
     };
     let base = file_at(Side::Base);
     let head = file_at(Side::Head);
     let changed = if name == "package.json" {
         package_scripts_changed(base.as_deref(), head.as_deref())
+    } else if matches!(name, "setup.cfg" | "tox.ini") {
+        protected_ini_sections(name, base.as_deref())
+            .zip(protected_ini_sections(name, head.as_deref()))
+            .map(|(base, head)| base != head)
     } else if base != head {
         protected_toml_changed(base.as_deref(), head.as_deref(), subtrees)
     } else {
@@ -387,6 +391,36 @@ fn scoped_config_violation(
         None if base != head => Some("lint/CI config changed (unparseable)"),
         _ => None,
     }
+}
+
+fn protected_ini_sections<'a>(name: &str, text: Option<&'a str>) -> Option<Vec<Vec<&'a str>>> {
+    let text = text.unwrap_or_default();
+    // shortcut: lossy Git text also rejects literal U+FFFD; use raw blobs if that must be supported.
+    if text.contains('\u{fffd}') {
+        return None;
+    }
+    let mut sections = Vec::new();
+    let mut protected = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let section = header.strip_suffix(']')?.trim();
+            protected = if name == "setup.cfg" {
+                matches!(section, "mypy" | "tool:pytest" | "flake8") || section.starts_with("mypy-")
+            } else {
+                matches!(section, "pytest" | "flake8") || section.starts_with("testenv")
+            };
+            if protected {
+                sections.push(Vec::new());
+            }
+        }
+        if protected {
+            sections.last_mut()?.push(line);
+        }
+    }
+    Some(sections)
 }
 
 fn protected_toml_changed(
@@ -433,25 +467,25 @@ struct PackageJson {
 }
 
 impl PackageJson {
-    fn protected_scripts(&self) -> (bool, [Option<&JsonValue>; SCRIPT_KEYS.len()]) {
-        let mut scripts = self
-            .members
-            .iter()
-            .rev()
-            .filter(|(key, _)| key == "scripts");
-        let effective = scripts.next();
-        let mut duplicate = scripts.next().is_some();
-        let mut values = [None; SCRIPT_KEYS.len()];
-        if effective.is_some_and(|(_, value)| value.is_object())
-            && let Some(entries) = self.script_objects.last()
-        {
-            for (key, value) in entries {
-                if let Some(index) = SCRIPT_KEYS.iter().position(|&protected| protected == key) {
-                    duplicate |= values[index].replace(value).is_some();
+    fn protected_scripts(&self) -> (bool, Vec<[Option<&JsonValue>; SCRIPT_KEYS.len()]>) {
+        let mut duplicate = false;
+        let mut projections = Vec::new();
+        let mut objects = self.script_objects.iter();
+        for (_, value) in self.members.iter().filter(|(key, _)| key == "scripts") {
+            let mut values = [None; SCRIPT_KEYS.len()];
+            if value.is_object()
+                && let Some(entries) = objects.next()
+            {
+                for (key, value) in entries {
+                    if let Some(index) = SCRIPT_KEYS.iter().position(|&protected| protected == key)
+                    {
+                        duplicate |= values[index].replace(value).is_some();
+                    }
                 }
             }
+            projections.push(values);
         }
-        (duplicate, values)
+        (duplicate, projections)
     }
 }
 
@@ -712,6 +746,9 @@ fn is_whole_file_config(path: &str) -> bool {
         || matches!(
             name,
             "ruff.toml"
+                | "mypy.ini"
+                | "pytest.ini"
+                | ".flake8"
                 | ".ruff.toml"
                 | "clippy.toml"
                 | ".clippy.toml"

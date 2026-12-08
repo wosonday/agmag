@@ -7,13 +7,21 @@ fn config_hash_matches_fnv1a_over_pairs_sorted_by_path_and_content() {
         ("Cargo.toml", "z\0extra"),
         ("Cargo.toml", "a"),
     ];
-    let bytes = b"Cargo.toml\0a\0Cargo.toml\0z\0extra\0ruff.toml\0line-length = 88\n\0";
+    let bytes = b"\x0a\0\0\0\0\0\0\0Cargo.toml\x01\0\0\0\0\0\0\0a\x0a\0\0\0\0\0\0\0Cargo.toml\x07\0\0\0\0\0\0\0z\0extra\x09\0\0\0\0\0\0\0ruff.toml\x11\0\0\0\0\0\0\0line-length = 88\n";
     let mut expected = 14_695_981_039_346_656_037u64;
     for &byte in bytes {
         expected ^= u64::from(byte);
         expected = expected.wrapping_mul(1_099_511_628_211);
     }
     assert_eq!(config_hash(files), format!("{expected:016x}"));
+}
+
+#[test]
+fn config_hash_framing_distinguishes_nul_in_content() {
+    assert_ne!(
+        config_hash([("eslint.config.a", "b\0c")]),
+        config_hash([("eslint.config.a\0b", "c")])
+    );
 }
 
 #[test]
@@ -65,6 +73,11 @@ fn config_hash_covers_all_guard_configs_but_not_unrelated_files() {
         "Cargo.toml",
         "package.json",
         "nested/Cargo.toml",
+        "mypy.ini",
+        "pytest.ini",
+        ".flake8",
+        "setup.cfg",
+        "tox.ini",
     ] {
         assert_ne!(
             config_hash([(path, "before")]),

@@ -406,6 +406,11 @@ fn scan_rust_suppressions<'a>(
     pending_cfg_attr: &mut Option<&'a str>,
     mut report: impl FnMut(&str),
 ) {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+        // A new attribute starts: drop any unterminated pending state from an earlier line.
+        *pending_cfg_attr = None;
+    }
     for (index, part) in line.split('#').enumerate() {
         let mut arguments = part;
         if index > 0

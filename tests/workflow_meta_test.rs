@@ -424,6 +424,63 @@ diff --git a/lib.rs b/lib.rs
 }
 
 #[test]
+fn lint_bypass_resets_pending_cfg_attr_when_new_attribute_starts() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,2 @@
++const MSG: &str = \"#[cfg_attr(\";
++#[allow(dead_code)]
+";
+    assert_eq!(
+        lint_bypass_violations(diff),
+        ["lib.rs: #[allow(dead_code)]"]
+    );
+}
+
+#[test]
+fn lint_bypass_flags_multiline_cfg_attr_once_when_hunk_ends_before_close() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,2 @@
++#[cfg_attr(
++    allow(dead_code)
+";
+    assert_eq!(lint_bypass_violations(diff), ["lib.rs: #[cfg_attr("]);
+}
+
+#[test]
+fn lint_bypass_flags_multiline_allow_once_when_hunk_ends_before_close() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -0,0 +1,2 @@
++#[allow(
++    dead_code,
+";
+    assert_eq!(lint_bypass_violations(diff), ["lib.rs: #[allow("]);
+}
+
+#[test]
+fn lint_bypass_boundary_rust_tokens_are_not_flagged() {
+    let diff = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -1 +1,4 @@
++#[allowed(x)]
++#[expected(x)]
++fn allow() {}
++let v = opt.expect(\"ok\");
+";
+    assert!(lint_bypass_violations(diff).is_empty());
+}
+
+#[test]
 fn lint_bypass_ignores_other_languages_and_valid_directives() {
     let diff = "\
 diff --git a/example.ts b/example.ts

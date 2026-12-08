@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.10.1");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.10.2");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.10.1";
+    let version = "0.10.2";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -89,6 +89,33 @@ fn release_version_is_consistent_across_version_files() {
         changelog.lines().any(|line| line == heading),
         "CHANGELOG.md must have the heading {heading}"
     );
+}
+
+#[test]
+fn release_docs_cover_file_lock_and_upgrade_safety() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (name, never_delete) in [
+        ("README.md", "Never delete the lock file"),
+        ("README_vi.md", "Không bao giờ xóa tệp khóa"),
+        ("docs/AGM-0.4.0-GUIDE.md", "Không bao giờ xóa tệp khóa"),
+    ] {
+        let doc = fs::read_to_string(root.join(name)).unwrap();
+        for token in [
+            ".agents/.runtime/locks/branches.lock",
+            never_delete,
+            "/mnt/*",
+            "daemon",
+            "TUI",
+            "board",
+            "agm mcp",
+            "cargo install",
+            "BranchesFileLock.tla",
+            "WorkflowLifecycle.tla",
+            "ManagedRotation.tla",
+        ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
 }
 
 #[test]

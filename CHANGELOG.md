@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-08
+
+### Sửa lỗi
+
+- Khóa `BRANCHES.md` dùng khóa tệp HĐH tại `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches.lock`, thay khóa thư mục và đóng F1/F2/F3. Không có TTL hay thu hồi khóa: kernel nhả khóa khi tiến trình thoát hoặc chết; tiến trình tạm dừng vẫn giữ khóa. **Không bao giờ xóa tệp khóa**, kể cả sau khi nhả khóa. Thư mục khóa cũ được bỏ qua và giữ nguyên.
+- Tệp tạm `BRANCHES.md.tmp-<pid>-<n>` có bộ đếm riêng cho mỗi lần ghi, tránh trùng tên giữa các luồng trong cùng tiến trình.
+
+### Thêm mới
+
+- Các mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời workflow](docs/tla/WorkflowLifecycle.tla) và [xoay vòng phiên](docs/tla/ManagedRotation.tla). [FINDINGS.md](docs/tla/FINDINGS.md) ghi kết quả và phản ví dụ; các phát hiện workflow/xoay vòng chỉ được tái hiện bằng test, chưa sửa hành vi sản phẩm.
+
+### Nâng cấp
+
+- Trước `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`: agm 0.9/0.10.1 dùng khóa thư mục, không chặn lẫn với khóa tệp của 0.10.2.
+- WSL và Windows không dùng chung khóa trên `/mnt/*`; không chạy cả hai để cập nhật cùng `BRANCHES.md` đồng thời.
+
 ## [0.10.1] - 2026-12-08
 
 ### Thêm mới

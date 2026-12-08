@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.1** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.2** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,11 +46,13 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.10.1
+agm --version                   # agm 0.10.2
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
 > After every code update, run `cargo install --path .` again. Reopen PowerShell if the command still isn't found.
+
+> Before upgrading to 0.10.2 with `cargo install`, stop the daemon, TUI, board and every `agm mcp`. The directory locks in agm 0.9/0.10.1 do not interlock with the new file lock; do not run old and new writers together.
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
@@ -276,7 +278,13 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 
 ### BRANCHES.md
 
-`agm branch get <ENTRY> [--file PATH]` prints one entry; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` updates it. `--file` defaults to `BRANCHES.md`, which must already exist (agm never creates it; create it with a title line first); the MCP tools need an absolute path. Entries are `### <lane>/<slug>` blocks of `- key: value` lines. Writes take the lock directory `<dir of BRANCHES.md>/.agents/.runtime/locks/branches` (agm holds it for milliseconds, waits up to 30 s and reclaims a lock older than 60 s, so do not take it by hand with `mkdir`: a manual hold over 60 s can be reclaimed and lose an update) and write via temp file + rename. Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` disables the verdict, Blocker, class tag and workflow review matching checks. If the entry is associated with a non-cancelled workflow run, agm requires a passing gate receipt in its database for the current HEAD. It accepts a receipt for an ancestor when only files in `.agents/` changed since the gate passed. If the receipt is missing or stale, re-run the gate. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
+`agm branch get <ENTRY> [--file PATH]` prints one entry; `agm branch set <ENTRY> <KEY=VALUE>... [--file PATH] [--worktree PATH]` updates it. `--file` defaults to `BRANCHES.md`, which must already exist (agm never creates it; create it with a title line first); the MCP tools need an absolute path. Entries are `### <lane>/<slug>` blocks of `- key: value` lines.
+
+Writes take an OS file lock at `<dir of BRANCHES.md>/.agents/.runtime/locks/branches.lock` (wait up to 30 s, no TTL or stale reclaim) and write via temp file + rename. The kernel releases the lock on exit or crash; a paused process keeps it. **Never delete the lock file**, even after release. The legacy `branches/` lock directory is ignored and left untouched. WSL and native Windows agm do not share the lock on `/mnt/*`: never update the same `BRANCHES.md` from both concurrently.
+
+Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` disables the verdict, Blocker, class tag and workflow review matching checks. If the entry is associated with a non-cancelled workflow run, agm requires a passing gate receipt in its database for the current HEAD. It accepts a receipt for an ancestor when only files in `.agents/` changed since the gate passed. If the receipt is missing or stale, re-run the gate. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
+
+TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](docs/tla/WorkflowLifecycle.tla), [managed rotation](docs/tla/ManagedRotation.tla). See [findings and limits](docs/tla/FINDINGS.md): workflow/rotation counterexamples are characterized by tests, not fixed in this release.
 
 ## 7. All commands
 
@@ -479,7 +487,7 @@ Models without a declared price or context window show `?` — agm never invents
 **Data**
 
 - agm **only reads** Claude/Codex logs, agy's `transcript.jsonl` + `conversation_summaries.db`, and `opencode.db` (only the two session/message tables — never the table holding credentials). Those tools' databases are opened `READ_ONLY`.
-- Outside `~/.agmag/`, agm writes in only six places: `BRANCHES.md` and its lock directory `.agents/.runtime/locks/branches` (via `agm branch set` or the MCP tool `agm_branch_update`), the `statusLine` in `~/.claude/settings.json` (when you run `agm hook install`), a `.agents/handoff/` line in the repo's `info/exclude` (when rotating a managed Claude/Codex session; the hand-off file itself is written by the agent), the `agmag-ask` temp directory for `agm ask`, and git worktrees created by `agm workflow` (under `[workflow].worktree_root`, or `<parent of repo>/<repo dir name>.wt` by default) together with the copied `.agents/tasks/<id>.md`.
+- Outside `~/.agmag/`, agm writes in only six places: `BRANCHES.md` and its lock file `.agents/.runtime/locks/branches.lock` (via `agm branch set` or the MCP tool `agm_branch_update`), the `statusLine` in `~/.claude/settings.json` (when you run `agm hook install`), a `.agents/handoff/` line in the repo's `info/exclude` (when rotating a managed Claude/Codex session; the hand-off file itself is written by the agent), the `agmag-ask` temp directory for `agm ask`, and git worktrees created by `agm workflow` (under `[workflow].worktree_root`, or `<parent of repo>/<repo dir name>.wt` by default) together with the copied `.agents/tasks/<id>.md`.
 - Everything agm stores lives in `~/.agmag/agm.db` on your machine: tokens, quotas, ≤ 200-character summaries per turn, messages sent via `agm send`, the inbox, the intervention log. Nothing is sent anywhere.
 
 ## 12. Known limitations

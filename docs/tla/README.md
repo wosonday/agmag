@@ -1,10 +1,12 @@
 # TLA+ models
 
-- `BranchesLock.tla`: the 0.10.1 directory-lock diagnosis below.
+- `BranchesLock.tla`: historical BRANCHES.md directory-lock diagnosis.
+- `ManagedRotation.tla`: managed rotation, crash recovery and mutation checks
+  (see [Managed rotation](#managed-rotation)).
 - `WorkflowLifecycle.tla`: workflow lifecycle, restart and policy checks
   ([mapping and commands](#workflow-lifecycle)).
 
-## BRANCHES.md directory lock
+## BRANCHES.md lock model
 
 This is a bounded model of `src/branches.rs::acquire_lock_with` and the
 read/write critical section in `do_update`. It diagnoses the current lock;
@@ -148,6 +150,126 @@ The F1/F2/F3 tests first failed assertions of the desired safety properties, the
 flipped to preserve today's faulty behavior, as Task 5 requires. Change those
 assertions when a separately approved lock fix lands. No production lock code
 is changed here.
+
+## Managed rotation
+
+`ManagedRotation.tla` diagnoses `src/rotation.rs`; it does not change the
+rotation protocol. `ManagedRotation.cfg` intentionally reports
+`OneRotationPerTerminal` violated. Run it with the Java/TLC setup above:
+
+```bash
+java -Xmx2g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers 1 \
+  -noGenerateSpecTE -metadir "$LOCALAPPDATA/Temp/opencode/rotation-base-states" \
+  -config ManagedRotation.cfg ManagedRotation.tla
+cargo test --offline --test rotation_test rotation_cex_
+```
+
+### Mapping and bounds
+
+- One source terminal, app `opencode`, `claude` (Rust `claude-code`) or
+  `codex`; two rotation IDs (automatic and manual), each used once.
+  `eligible` abstracts `rotatable*`, management, role/task and valid launch
+  metadata. The user can open/close the source or close a successor.
+- Rows retain the code's states, including `cancelled`. The requested
+  `RotationsFinish` deliberately accepts only `done`, `failed` and
+  `needs_attention`; accepting cancellation would hide R2.
+- `StartMode = "current"` separates `start`'s busy SELECT and INSERT.
+  A manual caller can interleave with the daemon. `"atomic"` is a
+  **stronger diagnostic control, not today's implementation**;
+  `"unchecked"` removes the busy guard as a mutation.
+- `Tick` is split at durable writes and external spawn calls. Interactive
+  spawning persists `spawning` before `hc.run`; restart adopts the labeled
+  successor or stops at `needs_attention`, never automatically reopening.
+  OpenCode kills only after clean/committed task-log handoff, and a restart
+  after that kill fails the row if its source is closed.
+- `handoff = "ready"` abstracts `is_handoff_ready(path, rot_id)` for
+  interactive apps: readable UTF-8, minimum length, exact ID and final
+  marker. `wrong_id` never qualifies. OpenCode instead requires a clean
+  worktree and a new commit touching `.agents/log/<task>.md`; it does **not**
+  use `is_handoff_ready`. `verified`/`earlyOpen` record validation history,
+  not a promise that agents cannot later edit a validated file.
+- `newTurn`, idle/busy and source closure follow the requested-state
+  guards. `blocked` abstracts provider backpressure; the spawn-stage wait
+  also represents equivalent machine-health backpressure. Pending
+  interactive checks provider availability before sending, and ready
+  rotations wait without an overall timeout. Arbitrary DB/I/O errors,
+  misclassified/reused terminal addresses, multiple simultaneous daemon
+  ticks and full launch/correlation internals are outside this model.
+- `Deadline = 2` abstracts elapsed time *past* each strict `>` timeout;
+  it is not a wall-clock duration. Clock advances requested/link ages,
+  but pending and handoff_ready have no timeout in the implementation.
+- At most one crash prevents an unfair crash loop. DB rows and external
+  terminals/files survive; volatile daemon I/O and automatic-start approval
+  do not. A separately running manual caller's approval can survive.
+  Recovery's observation is abstracted from the durable state and labeled
+  external terminal; zero/ambiguous matches stop for attention.
+- Weak fairness covers Clock and each row's Tick, not agent completion,
+  becoming idle or clearing resource pressure. Thus R3–R5 are genuine
+  missing environmental assumptions/timeouts, not evidence that busy
+  agents should be killed. `StableEnvironment = TRUE` keeps the source
+  idle, context high and capacity available to isolate mutations.
+
+### Isolated checks and mutations
+
+Run this standard-library Python recipe from `docs/tla`. Each mutation gets
+its own generated `.cfg`; configs, complete logs and TLC state directories
+stay outside the repository. Exit 12 is an expected safety counterexample;
+13 is an expected liveness counterexample. The two passing controls are
+not claims that today's full protocol passes.
+
+```python
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+scratch = Path(tempfile.gettempdir()) / "opencode/managed-rotation"
+scratch.mkdir(parents=True, exist_ok=True)
+atomic = {"StartMode": '"atomic"'}
+stable = {**atomic, "StableEnvironment": "TRUE"}
+checks = [
+    ("current-safe", "NeverKillInteractive SuccessorAfterHandoff NoOrphanAfterCrash", False, {}, 0),
+    ("current-recovery", "CrashRecoveryCompletes", True, {}, 0),
+    ("current-mutex", "OneRotationPerTerminal", False, {}, 12),
+    ("current-finish", "RotationsFinish", True, {}, 13),
+    ("cancelled", "CancelledFinishes", True, atomic, 13),
+    ("pending", "PendingAdvances", True, atomic, 13),
+    ("interactive-block", "InteractiveReadyAdvances", True, atomic, 13),
+    ("opencode-block", "OpenCodeRequestAdvances", True, atomic, 13),
+    ("control", "NeverKillInteractive OneRotationPerTerminal SuccessorAfterHandoff NoOrphanAfterCrash",
+     False, stable, 0),
+    ("control-live", "CrashRecoveryCompletes RotationsFinish", True, stable, 0),
+    ("kill", "NeverKillInteractive", False, {**stable, "MUT_KILL_INTERACTIVE": "TRUE"}, 12),
+    ("duplicate", "OneRotationPerTerminal", False, {**stable, "StartMode": '"unchecked"'}, 12),
+    ("handoff", "SuccessorAfterHandoff", False, {**stable, "MUT_SKIP_HANDOFF": "TRUE"}, 12),
+    ("recovery", "NoOrphanAfterCrash", False, {**stable, "MUT_REOPEN_ON_RECOVERY": "TRUE"}, 12),
+    ("timeout", "RotationsFinish", True, {**stable, "MUT_NO_LINK_TIMEOUT": "TRUE"}, 13),
+]
+for name, properties, temporal, overrides, expected in checks:
+    constants = dict(Deadline="2", StartMode='"current"', StableEnvironment="FALSE",
+                     MUT_KILL_INTERACTIVE="FALSE", MUT_SKIP_HANDOFF="FALSE",
+                     MUT_REOPEN_ON_RECOVERY="FALSE", MUT_NO_LINK_TIMEOUT="FALSE")
+    constants.update(overrides)
+    config = scratch / f"{name}.cfg"
+    config.write_text(
+        "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANTS\n"
+        + "\n".join(f"    {k} = {v}" for k, v in constants.items())
+        + f"\n{'PROPERTIES' if temporal else 'INVARIANTS'}\n    {properties}\n")
+    result = subprocess.run([
+        "java", "-Xmx2g", "-XX:+UseParallelGC", "-cp", os.environ["TLA2TOOLS"],
+        "tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-difftrace",
+        "-metadir", str(scratch / f"{name}-states"),
+        "-config", str(config), "ManagedRotation.tla",
+    ], capture_output=True, text=True)
+    (scratch / f"{name}.log").write_text(result.stdout + result.stderr)
+    assert result.returncode == expected, (name, result.returncode)
+    print(name, result.returncode)
+```
+
+The five `rotation_cex_*_reproduces` tests first failed assertions of the
+requested guarantees, then were changed to characterize the observed behavior.
+Synthetic mutation failures are sensitivity checks, not production findings.
+See [Managed rotation findings](FINDINGS.md#managed-rotation) for R1–R5.
 
 ## Workflow lifecycle
 

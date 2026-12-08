@@ -593,6 +593,25 @@ fn builtin_skills_teach_english_kinds() {
 }
 
 #[test]
+fn builtin_skills_cover_0_10_1_rules() {
+    let cat = skills::catalog(&SkillsCfg {
+        paths: vec![],
+        builtin: true,
+    });
+    for (name, rules) in [
+        ("agm-worker-protocol", &["files_allowed", "# noqa"][..]),
+        ("agm-reviewer-protocol", &["class: scope"][..]),
+        ("agm-branch-ready-protocol", &["audit receipt"][..]),
+    ] {
+        let uri = format!("skill://{name}/SKILL.md");
+        let content = skills::read_resource(&cat, &uri).unwrap();
+        for rule in rules {
+            assert!(content.text.contains(rule), "{name} is missing {rule:?}");
+        }
+    }
+}
+
+#[test]
 fn catalog_merges_builtins() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("skills");

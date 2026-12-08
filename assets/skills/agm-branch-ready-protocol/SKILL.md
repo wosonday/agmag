@@ -17,6 +17,10 @@ description: Use when marking a reviewed branch ready in BRANCHES.md, or when th
   or headings, and only class tags from the reviewer protocol's allowed set. The first verdict line wins.
   When a workflow run has a stored PASS review reference for this entry, the review path and SHA must match.
   `[branches].require_verdict = false` disables these new checks, not the existing git evidence checks.
+- If a non-cancelled workflow run exists for the entry, agm requires a workflow audit receipt in its database.
+  The receipt must have `gate_exit = 0` and, when `block_lint_bypass` is enabled, `guard_ok = true`. Its
+  `head_sha` must equal HEAD or be an ancestor of HEAD with only `.agents/` changes since that commit.
+  The JSON under `.agents/.runtime/audit/` is only a copy.
 - `--worktree` points at the worktree so the guard can run git, and `--file` takes an absolute path to `BRANCHES.md`.
 
 ## Set it

@@ -406,6 +406,33 @@ fn migrates_v6_to_v7_and_keeps_task_runs() -> anyhow::Result<()> {
 }
 
 #[test]
+fn v10_database_migrates_to_v11_with_null_files_allowed() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    let store = Store::open(&path)?;
+    store.insert_task_run(&agmag::store::TaskRun {
+        task_id: "abc".into(),
+        state: "gate_checking".into(),
+        ..Default::default()
+    })?;
+    store.conn().execute_batch(
+        "ALTER TABLE task_runs DROP COLUMN files_allowed;
+         PRAGMA user_version = 10;",
+    )?;
+    drop(store);
+
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, 11);
+    let run = store.task_run("abc")?.expect("v10 run kept");
+    assert_eq!(run.state, "gate_checking");
+    assert_eq!(run.files_allowed, None);
+    Ok(())
+}
+
+#[test]
 fn migrates_v7_to_v8_indexes_existing_rows() -> anyhow::Result<()> {
     use rusqlite::params;
 

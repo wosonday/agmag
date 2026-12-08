@@ -20,7 +20,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -158,6 +158,12 @@ impl Store {
                 conn.execute_batch(include_str!("schema_v10.sql"))?;
                 conn.execute_batch("PRAGMA user_version = 10;")?;
             }
+            if version < 11 {
+                if !Self::column_exists(&conn, "task_runs", "files_allowed")? {
+                    conn.execute_batch(include_str!("schema_v11.sql"))?;
+                }
+                conn.execute_batch("PRAGMA user_version = 11;")?;
+            }
             Ok(())
         };
         if let Err(err) = migrate() {
@@ -169,15 +175,18 @@ impl Store {
     }
 
     fn add_column_if_missing(conn: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-            params![table, col],
-            |r| r.get(0),
-        )?;
-        if !exists {
+        if !Self::column_exists(conn, table, col)? {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))?;
         }
         Ok(())
+    }
+
+    fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, col],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn session_id_for_path(&self, source: Source, path: &str) -> Result<i64> {

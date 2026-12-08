@@ -1,6 +1,7 @@
 use agmag::store::TaskRun;
 use agmag::workflow::gate::{
     Side, commit_prefix_violations, lint_bypass_violations, lint_bypass_violations_with_files,
+    out_of_scope_paths, path_allowed,
 };
 use agmag::workflow::{GateShell, Tier, meta};
 
@@ -308,6 +309,83 @@ fn reviewer_brief_names_review_record() {
     assert!(brief.ends_with(
         "Review record: before sending your verdict, write .agents/reviews/abc-2.md that names commit 0123456789ab, and commit only that file."
     ));
+}
+
+#[test]
+fn path_allowed_star_stays_in_segment() {
+    let patterns = ["src/*.rs".into()];
+    assert!(path_allowed(&patterns, "src/a.rs"));
+    assert!(!path_allowed(&patterns, "src/x/a.rs"));
+    assert!(!path_allowed(&patterns, "Src/a.rs"));
+}
+
+#[test]
+fn path_allowed_double_star_and_dir_prefix() {
+    let patterns = ["src/**/*.rs".into(), "docs/".into()];
+    assert!(path_allowed(&patterns, "src/a.rs"));
+    assert!(path_allowed(&patterns, "src/x/y/a.rs"));
+    assert!(path_allowed(&patterns, "docs/a/b.md"));
+    assert!(!path_allowed(&patterns, "docs"));
+    assert!(!path_allowed(&patterns, "docsx/a.md"));
+    assert!(!path_allowed(&["src/ab**.rs".into()], "src/ab/a.rs"));
+    assert!(path_allowed(&["src/*/".into()], "src/x/y/a.rs"));
+    assert!(!path_allowed(&["src/*/".into()], "src/a.rs"));
+}
+
+#[test]
+fn path_allowed_question_matches_one_character_in_a_segment() {
+    let patterns = ["src/?.rs".into()];
+    assert!(path_allowed(&patterns, "src/é.rs"));
+    assert!(!path_allowed(&patterns, "src/ab.rs"));
+    assert!(!path_allowed(&patterns, "src/.rs"));
+    assert!(!path_allowed(&patterns, "src//.rs"));
+}
+
+#[test]
+fn agents_dir_is_always_allowed() {
+    assert!(path_allowed(&[], ".agents/tasks/a.md"));
+    assert!(!path_allowed(&[], ".agents-other/a.md"));
+}
+
+const SCOPE_RENAME: &str = "\
+diff --git a/src/a.rs b/docs/b.rs
+similarity index 100%
+rename from src/a.rs
+rename to docs/b.rs
+";
+
+#[test]
+fn rename_out_of_scope_is_blocked() {
+    assert_eq!(
+        out_of_scope_paths(SCOPE_RENAME, &["src/".into()]),
+        ["docs/b.rs"]
+    );
+    assert_eq!(
+        out_of_scope_paths(SCOPE_RENAME, &["docs/".into()]),
+        ["src/a.rs"]
+    );
+    assert_eq!(
+        out_of_scope_paths(&SCOPE_RENAME.repeat(2), &[]),
+        ["docs/b.rs", "src/a.rs"],
+    );
+}
+
+#[test]
+fn rename_within_scope_passes() {
+    assert!(out_of_scope_paths(SCOPE_RENAME, &["**/*.rs".into()]).is_empty());
+}
+
+#[test]
+fn quoted_path_is_unquoted_before_matching() {
+    let diff = r#"diff --git "a/src/\303\251 a.rs" "b/src/\303\251 a.rs"
+new file mode 100644
+--- /dev/null
++++ "b/src/\303\251 a.rs"
+@@ -0,0 +1 @@
++fn main() {}
+"#;
+    assert!(out_of_scope_paths(diff, &["src/é a.rs".into()]).is_empty());
+    assert_eq!(out_of_scope_paths(diff, &[]), ["src/é a.rs"]);
 }
 
 #[test]

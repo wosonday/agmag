@@ -1,3 +1,5 @@
+use anyhow::{Result, ensure};
+
 use super::Tier;
 
 pub const REQUIRED_FIELDS: [&str; 12] = [
@@ -83,6 +85,26 @@ pub fn parse_brief(text: &str) -> Brief {
         brief.fields.push((key.into(), value.into()));
     }
     brief
+}
+
+pub fn files_allowed_patterns(brief: &Brief) -> Result<Option<Vec<String>>> {
+    let Some(raw) = brief.get("files_allowed") else {
+        return Ok(None);
+    };
+    let mut patterns = Vec::new();
+    for pattern in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let drive_absolute =
+            matches!(pattern.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+        ensure!(
+            !pattern.starts_with('/')
+                && !drive_absolute
+                && !pattern.contains('\\')
+                && !pattern.split('/').any(|segment| segment == ".."),
+            "files_allowed: expected a repo-relative glob without '..' or backslashes: {pattern}"
+        );
+        patterns.push(pattern.to_owned());
+    }
+    Ok(Some(patterns))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

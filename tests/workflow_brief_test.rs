@@ -1,9 +1,37 @@
 use agmag::workflow::Tier;
 use agmag::workflow::brief::{
-    REQUIRED_FIELDS, Snc, parse_brief, parse_snc, tier_for_snc, validate_brief,
+    REQUIRED_FIELDS, Snc, files_allowed_patterns, parse_brief, parse_snc, tier_for_snc,
+    validate_brief,
 };
 
 const FULL_BRIEF: &str = "task_id: abc\nowner: ceo\ntier: mid\nphase: implementation\nwork_type: feature\nponytail: full\nskills: none\nskill_refs: none\nfiles_allowed: src/\ngoal: validate briefs\nout_of_scope: other tasks\nverify: cargo test\n";
+
+#[test]
+fn files_allowed_rejects_absolute_dotdot_backslash() {
+    for pattern in ["/src/a.rs", "C:/src/a.rs", "src/../a.rs", r"src\a.rs"] {
+        let brief = parse_brief(&format!("files_allowed: src/ok.rs, {pattern}"));
+        assert!(files_allowed_patterns(&brief).is_err(), "{pattern}");
+    }
+}
+
+#[test]
+fn files_allowed_relative_globs_pass() -> anyhow::Result<()> {
+    let brief = parse_brief("files_allowed: src/**/*.rs, , docs/, src/v..2/test?.rs,");
+    assert_eq!(
+        files_allowed_patterns(&brief)?,
+        Some(vec![
+            "src/**/*.rs".into(),
+            "docs/".into(),
+            "src/v..2/test?.rs".into()
+        ]),
+    );
+    assert_eq!(files_allowed_patterns(&parse_brief("tier: fast"))?, None);
+    assert_eq!(
+        files_allowed_patterns(&parse_brief("files_allowed: ,"))?,
+        Some(vec![])
+    );
+    Ok(())
+}
 
 #[test]
 fn tier_for_snc_matches_harness_table() {

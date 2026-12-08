@@ -1,5 +1,8 @@
+use std::collections::BTreeSet;
 use std::io::{self, Read};
+use std::iter::Peekable;
 use std::process::{Command, Stdio};
+use std::str::Lines;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -176,6 +179,75 @@ pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
     lint_bypass_violations_with_files(diff, |_, _| None)
 }
 
+pub fn path_allowed(patterns: &[String], path: &str) -> bool {
+    if path.starts_with(".agents/") {
+        return true;
+    }
+    let segments: Vec<_> = path.split('/').collect();
+    patterns
+        .iter()
+        .any(|pattern| path_matches_pattern(pattern, &segments))
+}
+
+fn path_matches_pattern(pattern: &str, path: &[&str]) -> bool {
+    let directory = pattern.strip_suffix('/');
+    let mut matched = vec![false; path.len() + 1];
+    matched[0] = true;
+    // Each entry tracks whether the pattern so far matches that prefix length.
+    for segment in directory.unwrap_or(pattern).split('/') {
+        if segment == "**" {
+            for i in 1..matched.len() {
+                matched[i] |= matched[i - 1];
+            }
+        } else {
+            for (i, part) in path.iter().enumerate().rev() {
+                matched[i + 1] = matched[i] && segment_matches_pattern(segment, part);
+            }
+            matched[0] = false;
+        }
+    }
+    if directory.is_some() {
+        matched[..path.len()].contains(&true)
+    } else {
+        matched[path.len()]
+    }
+}
+
+fn segment_matches_pattern(pattern: &str, part: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == part;
+    }
+    let chars: Vec<_> = part.chars().collect();
+    let mut matched = vec![false; chars.len() + 1];
+    matched[0] = true;
+    for token in pattern.chars() {
+        if token == '*' {
+            for i in 1..matched.len() {
+                matched[i] |= matched[i - 1];
+            }
+        } else {
+            for (i, &ch) in chars.iter().enumerate().rev() {
+                matched[i + 1] = matched[i] && (token == '?' || token == ch);
+            }
+            matched[0] = false;
+        }
+    }
+    matched[chars.len()]
+}
+
+pub fn out_of_scope_paths(diff: &str, patterns: &[String]) -> Vec<String> {
+    let mut outside = BTreeSet::new();
+    for file in diff_files(diff) {
+        let (old, new) = read_diff_paths(&mut file.lines().peekable());
+        outside.extend(
+            old.into_iter()
+                .chain(new)
+                .filter(|path| !path_allowed(patterns, path)),
+        );
+    }
+    outside.into_iter().collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Base,
@@ -189,23 +261,9 @@ pub fn lint_bypass_violations_with_files(
     mut file_at: impl FnMut(Side, &str) -> Option<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let diff = diff.strip_prefix("diff --git ").unwrap_or(diff);
-    for file in diff.split("\ndiff --git ") {
+    for file in diff_files(diff) {
         let mut lines = file.lines().peekable();
-        let (mut old_path, mut new_path) =
-            diff_header_paths(lines.peek().copied().unwrap_or_default());
-        while let Some(line) = lines.next_if(|line| !line.starts_with("@@")) {
-            if let Some(rest) = line.strip_prefix("--- ") {
-                old_path = header_path(rest, "a/");
-            } else if let Some(rest) = line.strip_prefix("+++ ") {
-                new_path = header_path(rest, "b/");
-                break;
-            } else if let Some(rest) = line.strip_prefix("rename from ") {
-                old_path = decode_path(rest);
-            } else if let Some(rest) = line.strip_prefix("rename to ") {
-                new_path = decode_path(rest);
-            }
-        }
+        let (old_path, new_path) = read_diff_paths(&mut lines);
 
         let old = old_path.as_deref();
         let new = new_path.as_deref();
@@ -235,6 +293,29 @@ pub fn lint_bypass_violations_with_files(
         }
     }
     out
+}
+
+fn diff_files(diff: &str) -> impl Iterator<Item = &str> {
+    diff.strip_prefix("diff --git ")
+        .unwrap_or(diff)
+        .split("\ndiff --git ")
+}
+
+fn read_diff_paths(lines: &mut Peekable<Lines<'_>>) -> (Option<String>, Option<String>) {
+    let (mut old_path, mut new_path) = diff_header_paths(lines.peek().copied().unwrap_or_default());
+    while let Some(line) = lines.next_if(|line| !line.starts_with("@@")) {
+        if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = header_path(rest, "a/");
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            new_path = header_path(rest, "b/");
+            break;
+        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            old_path = decode_path(rest);
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            new_path = decode_path(rest);
+        }
+    }
+    (old_path, new_path)
 }
 
 fn scan_added_suppressions<'a>(

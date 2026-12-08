@@ -13,10 +13,10 @@ use crate::hc::{Hc, HcFailure, terminal_row_from};
 use crate::policy;
 use crate::store::{Store, TaskRun};
 
-use super::brief::{parse_brief, validate_brief};
+use super::brief::{files_allowed_patterns, parse_brief, validate_brief};
 use super::gate::{
     GateExec, GateJob, GateOutcome, Side, commit_prefix_violations,
-    lint_bypass_violations_with_files,
+    lint_bypass_violations_with_files, out_of_scope_paths,
 };
 use super::gate_feedback;
 use super::{
@@ -115,9 +115,30 @@ impl Engine {
             )));
         }
         let guard_ok = cfg.workflow.block_lint_bypass;
+        let cwd = &run.worktree_path;
+        let diff = if guard_ok || run.files_allowed.is_some() {
+            git.diff_since(cwd, &run.base_sha)?
+        } else {
+            String::new()
+        };
+        if let Some(raw) = &run.files_allowed {
+            let patterns = raw
+                .split(", ")
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let outside = out_of_scope_paths(&diff, &patterns);
+            if !outside.is_empty() {
+                return Ok(Some((
+                    GateOutcome {
+                        ok: false,
+                        output: format!("files outside files_allowed:\n{}", outside.join("\n")),
+                    },
+                    false,
+                )));
+            }
+        }
         if guard_ok {
-            let cwd = &run.worktree_path;
-            let diff = git.diff_since(cwd, &run.base_sha)?;
             let mut file_error = None;
             let mut violations = lint_bypass_violations_with_files(&diff, |side, path| {
                 let rev = match side {
@@ -1494,24 +1515,22 @@ pub fn submit_with_hc(
         .or(meta.tier.as_deref())
         .unwrap_or("fast");
     let tier = Tier::parse(tier).with_context(|| format!("unknown tier: {tier}"))?;
-    if let Some(text) = &text {
-        let errors = validate_brief(
-            &parse_brief(text),
-            tier,
-            &req.task_id,
-            cfg.workflow.strict_brief,
-        );
+    let files_allowed = if let Some(text) = &text {
+        let brief = parse_brief(text);
+        let errors = validate_brief(&brief, tier, &req.task_id, cfg.workflow.strict_brief);
         ensure!(
             errors.is_empty(),
             "brief check failed:\n{}",
             errors.join("\n")
         );
+        files_allowed_patterns(&brief)?.map(|patterns| patterns.join(", "))
     } else {
         ensure!(
             !cfg.workflow.strict_brief,
             "brief check failed: no task file"
         );
-    }
+        None
+    };
     let gate = req
         .gate
         .as_deref()
@@ -1557,6 +1576,7 @@ pub fn submit_with_hc(
             .clone()
             .unwrap_or_else(|| format!("feat/{}", req.task_id)),
         branch_entry: req.branch_entry.clone(),
+        files_allowed,
         base_sha,
         tier: tier.as_str().into(),
         state: "queued".into(),

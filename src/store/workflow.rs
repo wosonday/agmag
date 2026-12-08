@@ -37,13 +37,15 @@ pub struct TaskRun {
     pub docs_done: bool,
     pub review_ref: Option<String>,
     pub branch_entry: Option<String>,
+    /// The scope captured at submit. Stage updates leave it intact.
+    pub files_allowed: Option<String>,
 }
 
 const TASK_RUN_COLS: &str = "task_id, repo_cwd, task_file, worktree_path, branch, base_sha,
     tier, attempt, tier_failures, review_rounds, state, paused_from, terminal, stage_terminal,
     spawn_role, spawn_name, spawn_seq, manager, gate_cmd, review_tpl, docs_tpl, head_sha,
     last_error, brief_extra, msg_seen_id, stage_ms, created_ms, updated_ms,
-    gate_shell, docs_done, review_ref, branch_entry";
+    gate_shell, docs_done, review_ref, branch_entry, files_allowed";
 
 fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
     Ok(TaskRun {
@@ -79,6 +81,7 @@ fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
         docs_done: r.get(29)?,
         review_ref: r.get(30)?,
         branch_entry: r.get(31)?,
+        files_allowed: r.get(32)?,
     })
 }
 
@@ -143,7 +146,7 @@ impl Store {
                 "INSERT INTO task_runs ({TASK_RUN_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                         ?29, ?30, ?31, ?32)"
+                         ?29, ?30, ?31, ?32, ?33)"
             ),
             params![
                 r.task_id,
@@ -178,6 +181,7 @@ impl Store {
                 r.docs_done,
                 r.review_ref,
                 r.branch_entry,
+                r.files_allowed,
             ],
         )?;
         Ok(())

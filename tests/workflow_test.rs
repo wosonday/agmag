@@ -1426,6 +1426,10 @@ struct GateFixture {
 
 impl GateFixture {
     fn new(tier: &str, app: &str) -> Result<Self> {
+        Self::with_brief(tier, app, None)
+    }
+
+    fn with_brief(tier: &str, app: &str, brief: Option<&str>) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let store = Store::open_in_memory()?;
         let cfg = Config::builtin();
@@ -1434,6 +1438,9 @@ impl GateFixture {
             apps: HashMap::from([(format!("worker-{tier}"), app.into())]),
             ..Default::default()
         };
+        if let Some(brief) = brief {
+            task_file(root.path(), brief);
+        }
         let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
         row.tier = tier.into();
         assert!(store.cas_task_run(&row, "queued")?);
@@ -1721,6 +1728,7 @@ fn eslint_disable_blocked_with_zero_llm_tokens() -> Result<()> {
 #[test]
 fn block_lint_bypass_false_skips_scan() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
+    assert_eq!(f.row()?.files_allowed, None);
     f.cfg.workflow.block_lint_bypass = false;
     f.cfg.workflow.require_commit_prefix = true;
     f.git.diff.replace(LINT_BYPASS_DIFF.into());
@@ -1734,6 +1742,61 @@ fn block_lint_bypass_false_skips_scan() -> Result<()> {
     assert_eq!(f.gate.starts(), 1);
     assert_eq!(f.row()?.state, "reviewing");
     assert!(!f.store.audit_receipt("abc")?.unwrap().guard_ok);
+    Ok(())
+}
+
+#[test]
+fn gate_blocks_paths_outside_submitted_scope_even_without_lint_guard() -> Result<()> {
+    for guard_enabled in [true, false] {
+        let mut f = GateFixture::with_brief("fast", "opencode", Some("files_allowed: src/a.rs"))?;
+        f.cfg.workflow.block_lint_bypass = guard_enabled;
+        assert_eq!(f.row()?.files_allowed.as_deref(), Some("src/a.rs"));
+        std::fs::write(
+            f.row()?.task_file.unwrap(),
+            "files_allowed: src/a.rs, src/b.rs",
+        )?;
+        f.git
+            .diff
+            .replace("diff --git a/src/b.rs b/src/b.rs\n".into());
+        f.enter_gate()?;
+        f.tick()?;
+        assert_eq!(f.gate.starts(), 0);
+        assert_eq!(
+            f.row()?.last_error.as_deref(),
+            Some("files outside files_allowed:\nsrc/b.rs"),
+        );
+        assert!(f.store.audit_receipt("abc")?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_runs_command_for_paths_inside_submitted_scope() -> Result<()> {
+    let mut f = GateFixture::with_brief(
+        "fast",
+        "opencode",
+        Some("files_allowed: src/a.rs, , docs/,"),
+    )?;
+    assert_eq!(f.row()?.files_allowed.as_deref(), Some("src/a.rs, docs/"));
+    f.git
+        .diff
+        .replace("diff --git a/src/a.rs b/src/a.rs\n".into());
+    f.pass_gate()?;
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn submit_rejects_invalid_files_allowed_without_writing_run() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    let git = WfGit::default();
+    task_file(root.path(), "files_allowed: ../a.rs");
+    let err = queued(&store, &cfg, &git, root.path(), "abc").unwrap_err();
+    assert!(err.to_string().contains("files_allowed"), "{err:#}");
+    assert!(store.task_run("abc")?.is_none());
     Ok(())
 }
 

@@ -26,7 +26,7 @@ use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, 
 
 pub struct Engine {
     exec: Box<dyn GateExec>,
-    pending: HashMap<String, (Receiver<GateOutcome>, String)>,
+    pending: HashMap<String, (Receiver<GateOutcome>, String, bool)>,
 }
 
 impl Engine {
@@ -88,12 +88,16 @@ impl Engine {
         cfg: &Config,
         git: &dyn Git,
         run: &mut TaskRun,
-    ) -> Result<Option<GateOutcome>> {
-        if let Some((rx, head)) = self.pending.remove(&run.task_id) {
+    ) -> Result<Option<(GateOutcome, bool)>> {
+        if let Some((rx, head, guard_ok)) = self.pending.remove(&run.task_id) {
             match rx.try_recv() {
-                Ok(outcome) => return checked_gate_outcome(git, run, &head, outcome).map(Some),
+                Ok(outcome) => {
+                    return checked_gate_outcome(git, run, &head, outcome)
+                        .map(|outcome| Some((outcome, guard_ok)));
+                }
                 Err(TryRecvError::Empty) => {
-                    self.pending.insert(run.task_id.clone(), (rx, head));
+                    self.pending
+                        .insert(run.task_id.clone(), (rx, head, guard_ok));
                     return Ok(None);
                 }
                 Err(TryRecvError::Disconnected) => {}
@@ -101,12 +105,16 @@ impl Engine {
         }
         let head = git.head(&run.worktree_path)?;
         if !git.is_clean(&run.worktree_path)? {
-            return Ok(Some(GateOutcome {
-                ok: false,
-                output: "worktree has uncommitted changes: commit your work".into(),
-            }));
+            return Ok(Some((
+                GateOutcome {
+                    ok: false,
+                    output: "worktree has uncommitted changes: commit your work".into(),
+                },
+                false,
+            )));
         }
-        if cfg.workflow.block_lint_bypass {
+        let guard_ok = cfg.workflow.block_lint_bypass;
+        if guard_ok {
             let cwd = &run.worktree_path;
             let diff = git.diff_since(cwd, &run.base_sha)?;
             let mut file_error = None;
@@ -133,10 +141,13 @@ impl Engine {
                 ));
             }
             if !violations.is_empty() {
-                return Ok(Some(GateOutcome {
-                    ok: false,
-                    output: format!("lint bypass blocked:\n{}", violations.join("\n")),
-                }));
+                return Ok(Some((
+                    GateOutcome {
+                        ok: false,
+                        output: format!("lint bypass blocked:\n{}", violations.join("\n")),
+                    },
+                    false,
+                )));
             }
         }
         let rx = self.exec.start(GateJob {
@@ -148,9 +159,11 @@ impl Engine {
             timeout: Duration::from_secs(cfg.workflow.gate_timeout_min.saturating_mul(60)),
         });
         match rx.try_recv() {
-            Ok(outcome) => checked_gate_outcome(git, run, &head, outcome).map(Some),
+            Ok(outcome) => checked_gate_outcome(git, run, &head, outcome)
+                .map(|outcome| Some((outcome, guard_ok))),
             Err(TryRecvError::Empty) => {
-                self.pending.insert(run.task_id.clone(), (rx, head));
+                self.pending
+                    .insert(run.task_id.clone(), (rx, head, guard_ok));
                 Ok(None)
             }
             Err(TryRecvError::Disconnected) => Ok(None),
@@ -642,7 +655,7 @@ fn apply_gate_outcome(
     hc: &dyn Hc,
     git: &dyn Git,
     run: &mut TaskRun,
-    outcome: GateOutcome,
+    (outcome, guard_ok): (GateOutcome, bool),
     now: i64,
 ) -> Result<()> {
     run.attempt += 1;
@@ -652,6 +665,7 @@ fn apply_gate_outcome(
     let first_line = outcome.output.lines().next().unwrap_or("");
     let post_docs_failure = (run.docs_done && !outcome.ok)
         .then(|| format!("gate failed after docs stage: {first_line}"));
+    let clean_pass = outcome.ok && git.is_clean(&run.worktree_path)?;
     let detail = if outcome.ok {
         run.last_error = None;
         let role = match (run.docs_done, run.review_tpl.is_some()) {
@@ -662,17 +676,17 @@ fn apply_gate_outcome(
         if !run.docs_done {
             run.tier_failures = 0;
         }
-        if let Some(role) = role {
+        if !clean_pass {
+            attention = Some(("gate_checking", "uncommitted changes after gate"));
+        } else if let Some(role) = role {
             if run.spawn_seq < 99 {
                 prepare_spawn(store, run, role)?;
                 run.state = "spawning".into();
             } else {
                 attention = Some(("gate_checking", "too many spawns"));
             }
-        } else if git.is_clean(&run.worktree_path)? {
-            run.state = "ready".into();
         } else {
-            attention = Some(("gate_checking", "uncommitted changes after gate"));
+            run.state = "ready".into();
         }
         format!("pass attempt {}", run.attempt)
     } else {
@@ -703,29 +717,33 @@ fn apply_gate_outcome(
     if let Some((paused_from, reason)) = attention {
         mark_attention(run, paused_from, reason);
     }
-    let tx = store.conn().unchecked_transaction()?;
-    if !save_stage(store, run, "gate_checking", now)? {
-        return Ok(());
-    }
-    let receipt = if outcome.ok {
+    let receipt = if clean_pass {
         let head = run
             .head_sha
             .as_deref()
             .context("passing gate has no head")?;
-        let receipt = super::receipt::AuditReceipt {
+        Some(super::receipt::AuditReceipt {
             task_id: run.task_id.clone(),
             head_sha: head.into(),
             base_sha: run.base_sha.clone(),
             config_hash: super::receipt::config_hash_at(git, &run.worktree_path, head)?,
-            guard_ok: true,
+            guard_ok,
             gate_exit: 0,
             finished_ms: now,
-        };
-        store.save_audit_receipt(&receipt)?;
-        Some(receipt)
+        })
     } else {
         None
     };
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if !save_stage(store, run, "gate_checking", now)? {
+        return Ok(());
+    }
+    if let Some(receipt) = &receipt {
+        store.save_audit_receipt(receipt)?;
+    }
     store.log_action(
         WORKFLOW_ACTOR,
         "workflow_gate",
@@ -744,10 +762,15 @@ fn apply_gate_outcome(
             now,
         )?;
     }
-    if let Some(receipt) = receipt {
-        receipt.export(Path::new(&run.repo_cwd))?;
-    }
     tx.commit()?;
+    if let Some(receipt) = receipt
+        && let Err(err) = receipt.export(Path::new(&run.repo_cwd))
+    {
+        eprintln!(
+            "workflow {}: warning: audit receipt export failed: {err:#}",
+            run.task_id
+        );
+    }
     if let Some(reason) = attention
         .map(|(_, reason)| reason)
         .or(post_docs_failure.as_deref())
@@ -840,7 +863,7 @@ fn branch_ready(
             file.display()
         );
         branches::update(
-            &cfg.branches,
+            cfg,
             store,
             git,
             Some(WORKFLOW_ACTOR),

@@ -415,7 +415,7 @@ struct GitSnapshot {
     clean: bool,
     head: String,
     review: Option<ReviewEvidence>,
-    workflow_reviews: Vec<String>,
+    workflow_review: Option<String>,
     workflow_receipt: Option<(String, bool)>,
 }
 
@@ -587,10 +587,10 @@ fn check_review(merged: &[(String, String)], snap: &GitSnapshot) -> Result<()> {
     }
     if snap.require_verdict {
         check_verdict(path, text)?;
-        for reference in &snap.workflow_reviews {
-            if parse_review(reference)? != (path, sha) {
-                bail!("không thể đặt ready: {path}: review khác bản ghi PASS của workflow");
-            }
+        if let Some(reference) = &snap.workflow_review
+            && parse_review(reference)? != (path, sha)
+        {
+            bail!("không thể đặt ready: {path}: review khác bản ghi PASS của workflow");
         }
     }
     Ok(())
@@ -660,7 +660,7 @@ pub fn write_atomic_with(
 }
 
 fn do_update(
-    cfg: &crate::config::BranchesCfg,
+    cfg: &crate::config::Config,
     store: &Store,
     git: &dyn Git,
     caller_terminal: Option<&str>,
@@ -711,25 +711,21 @@ fn do_update(
     let snap = match req.worktree.as_deref() {
         Some(wt) if may_guard => {
             let head = git.head(wt)?;
-            let workflow_runs: Vec<_> = store
-                .task_runs(false)?
-                .into_iter()
-                .filter(|run| run.state != "cancelled")
-                .filter(|run| {
-                    run.branch_entry.as_deref().map_or_else(
+            let workflow_run = store.task_runs(false)?.into_iter().rev().find(|run| {
+                run.state != "cancelled"
+                    && run.branch_entry.as_deref().map_or_else(
                         || {
                             crate::workflow::default_branch_entry(&run.repo_cwd, &run.task_id)
                                 == req.entry
                         },
                         |entry| entry == req.entry,
                     )
-                })
-                .collect();
-            let workflow_receipt = workflow_runs
-                .last()
+            });
+            let workflow_receipt = workflow_run
+                .as_ref()
                 .map(|run| -> Result<_> {
                     let valid = store.audit_receipt(&run.task_id)?.is_some_and(|receipt| {
-                        receipt.guard_ok
+                        (!cfg.workflow.block_lint_bypass || receipt.guard_ok)
                             && receipt.gate_exit == 0
                             && (receipt.head_sha == head
                                 || (git
@@ -760,21 +756,16 @@ fn do_update(
                 None => None,
             };
             Some(GitSnapshot {
-                require_verdict: cfg.require_verdict,
+                require_verdict: cfg.branches.require_verdict,
                 wt: wt.to_string(),
                 clean: git.is_clean(wt)?,
                 head,
                 review,
                 workflow_receipt,
-                workflow_reviews: if cfg.require_verdict {
-                    workflow_runs
-                        .into_iter()
-                        .filter_map(|run| run.review_ref)
-                        .next_back()
-                        .into_iter()
-                        .collect()
+                workflow_review: if cfg.branches.require_verdict {
+                    workflow_run.and_then(|run| run.review_ref)
                 } else {
-                    Vec::new()
+                    None
                 },
             })
         }
@@ -804,7 +795,7 @@ fn do_update(
 
 /// Cập nhật một mục có khóa, bảo vệ ready và ghi nhật ký (cả khi lỗi).
 pub fn update(
-    cfg: &crate::config::BranchesCfg,
+    cfg: &crate::config::Config,
     store: &Store,
     git: &dyn Git,
     caller_terminal: Option<&str>,

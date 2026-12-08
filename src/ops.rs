@@ -287,7 +287,7 @@ pub fn branch_set(
         worktree: worktree.map(str::to_string),
     };
     let out = agmag::branches::update(
-        &cfg.branches,
+        cfg,
         store,
         &GitCli,
         hc_terminal().as_deref(),

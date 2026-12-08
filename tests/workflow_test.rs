@@ -1451,18 +1451,53 @@ fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
 }
 
 #[test]
-fn receipt_export_failure_keeps_gate_retryable() -> Result<()> {
+fn receipt_export_failure_still_advances_gate_and_persists_receipt() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     let export = Path::new(&f.row()?.repo_cwd).join(".agents/.runtime/audit/abc.json");
     std::fs::create_dir_all(&export)?;
     f.pass_gate()?;
-    assert_eq!(f.row()?.state, "gate_checking");
-    assert_eq!(f.store.audit_receipt("abc")?, None);
-    std::fs::remove_dir(&export)?;
-    f.gate.queue(true, "ok");
-    f.tick()?;
     assert_eq!(f.row()?.state, "reviewing");
-    assert!(f.store.audit_receipt("abc")?.is_some());
+    let receipt = f.store.audit_receipt("abc")?.expect("passing gate receipt");
+    assert_eq!(receipt.head_sha, *f.git.head.borrow());
+    assert_eq!(receipt.finished_ms, f.now);
+    let action_ok: bool = f.store.conn().query_row(
+        "SELECT ok FROM actions WHERE kind = 'workflow_gate' AND target = 'abc'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(action_ok);
+    assert!(export.is_dir());
+    Ok(())
+}
+
+#[test]
+fn gate_pass_with_dirty_worktree_pauses_before_spawning_reviewer() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    f.tick()?;
+    let spawns = f.hc.runs.borrow().len();
+    f.git.clean.set(false);
+    f.gate
+        .0
+        .sender
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .send(GateOutcome {
+            ok: true,
+            output: "ok".into(),
+        })?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("gate_checking"));
+    assert_eq!(f.hc.runs.borrow().len(), spawns);
+    assert_eq!(f.store.audit_receipt("abc")?, None);
+    assert!(
+        !Path::new(&row.repo_cwd)
+            .join(".agents/.runtime/audit/abc.json")
+            .exists()
+    );
     Ok(())
 }
 
@@ -1618,6 +1653,34 @@ fn block_lint_bypass_false_skips_scan() -> Result<()> {
     f.tick()?;
     assert_eq!(f.gate.starts(), 1);
     assert_eq!(f.row()?.state, "reviewing");
+    assert!(!f.store.audit_receipt("abc")?.unwrap().guard_ok);
+    Ok(())
+}
+
+#[test]
+fn receipt_records_whether_guard_ran_before_pending_gate() -> Result<()> {
+    for guard_enabled in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.block_lint_bypass = guard_enabled;
+        f.enter_gate()?;
+        f.tick()?;
+        f.cfg.workflow.block_lint_bypass = !guard_enabled;
+        f.gate
+            .0
+            .sender
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .send(GateOutcome {
+                ok: true,
+                output: "ok".into(),
+            })?;
+        f.tick()?;
+        assert_eq!(
+            f.store.audit_receipt("abc")?.unwrap().guard_ok,
+            guard_enabled
+        );
+    }
     Ok(())
 }
 
@@ -2321,6 +2384,7 @@ fn docs_terminal_exit_also_regates() -> Result<()> {
 fn docs_regate_pass_with_dirty_worktree_needs_attention() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_docs()?;
+    let prior_receipt = f.store.audit_receipt("abc")?.expect("initial gate receipt");
     let spawns = f.hc.runs.borrow().len();
     f.git
         .head
@@ -2349,6 +2413,7 @@ fn docs_regate_pass_with_dirty_worktree_needs_attention() -> Result<()> {
         Some("uncommitted changes after gate")
     );
     assert_eq!(f.hc.runs.borrow().len(), spawns);
+    assert_eq!(f.store.audit_receipt("abc")?, Some(prior_receipt));
     Ok(())
 }
 

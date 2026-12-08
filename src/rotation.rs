@@ -37,6 +37,7 @@ struct Rotation {
     handoff_ms: Option<i64>,
     updated_ms: i64,
     ctx_pct: Option<f64>,
+    detail: Option<String>,
 }
 
 pub fn handoff_text(task: &str) -> String {
@@ -122,7 +123,7 @@ fn idle(t: &TerminalRow) -> bool {
 fn active(store: &Store) -> Result<Vec<Rotation>> {
     let sql = format!(
         "SELECT id, task, old_terminal, new_terminal, app, cwd, handoff_path, state, head_before,
-                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct, handoff_ms
+                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct, handoff_ms, detail
          FROM rotations WHERE state IN ({ACTIVE_STATES_SQL}) ORDER BY id"
     );
     let mut stmt = store.conn().prepare(&sql)?;
@@ -143,6 +144,7 @@ fn active(store: &Store) -> Result<Vec<Rotation>> {
                 updated_ms: r.get(11)?,
                 ctx_pct: r.get(12)?,
                 handoff_ms: r.get(13)?,
+                detail: r.get(14)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -158,13 +160,42 @@ fn set_state(store: &Store, id: i64, state: &str, detail: Option<&str>, now: i64
 }
 
 fn rotation_wait(store: &Store, r: &Rotation, reason: &str, now: i64) -> Result<()> {
+    let detail = if r.state == "pending" {
+        format!("pending_since_ms: {}\n{reason}", pending_since(r))
+    } else {
+        reason.to_string()
+    };
     let changed = store.conn().execute(
         "UPDATE rotations SET detail = ?2, updated_ms = ?3
          WHERE id = ?1 AND COALESCE(detail, '') <> ?2",
-        params![r.id, reason, now],
+        params![r.id, detail, now],
     )?;
     if changed == 1 {
         store.log_action(POLICY_ACTOR, "rotation_wait", &r.old, reason, false, now)?;
+    }
+    Ok(())
+}
+
+fn pending_since(r: &Rotation) -> i64 {
+    // Provider waits refresh updated_ms, so retain the original pending clock in detail.
+    r.detail
+        .as_deref()
+        .and_then(|detail| detail.lines().next())
+        .and_then(|line| line.strip_prefix("pending_since_ms: "))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(r.updated_ms)
+}
+
+fn warn_waiting_idle(store: &Store, cfg: &Config, r: &Rotation, now: i64) -> Result<()> {
+    if i128::from(now) - i128::from(pending_since(r))
+        > i128::from(cfg.policy.handoff_timeout_min) * 60_000
+    {
+        let text = format!(
+            "rotation {}: terminal {} vẫn đang chờ rảnh để bàn giao.",
+            r.id, r.old
+        );
+        // Stable rotation-specific text lets open_inbox check and deduplicate atomically.
+        store.open_inbox(Some(&r.old), "rotation", Some("waiting_idle"), &text, now)?;
     }
     Ok(())
 }
@@ -357,6 +388,7 @@ fn advance_opencode(
                 )?,
             }
         }
+        "pending" => warn_waiting_idle(store, cfg, r, now)?,
         "requested" => {
             let timed_out = now - r.requested_ms.unwrap_or(now) > timeout;
             if t.turn > r.turn_before && idle(&t) {
@@ -572,12 +604,13 @@ fn advance_interactive(
                 );
             }
             if !idle(&t) {
-                return Ok(());
+                return warn_waiting_idle(store, cfg, r, now);
             }
             let Some(fresh) = fresh_idle_status(hc, &t) else {
-                return Ok(());
+                return warn_waiting_idle(store, cfg, r, now);
             };
             if let Some(reason) = successor_blocked(store, cfg, app, now)? {
+                warn_waiting_idle(store, cfg, r, now)?;
                 return rotation_wait(store, r, &reason, now);
             }
             let Some(cwd) = r
@@ -695,6 +728,7 @@ fn advance_interactive(
                     handoff_ms: Some(now),
                     updated_ms: now,
                     ctx_pct: r.ctx_pct,
+                    detail: r.detail.clone(),
                 };
                 return advance_interactive(store, cfg, hc, &ready, app, now);
             }

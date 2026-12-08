@@ -1726,21 +1726,78 @@ fn rotation_cex_cancelled_outcome_reproduces() -> Result<()> {
 }
 
 #[test]
-fn rotation_cex_busy_pending_reproduces() -> Result<()> {
-    let (store, _, _tmp) = managed_at("codex", Source::Codex, 55)?;
-    let cfg = Config::builtin();
-    let hc = interactive_hc("codex", "working");
-    let git = FakeGit::default();
-    rotation::tick(&store, &cfg, &hc, &git, 0)?;
-    assert_eq!(state(&store), "pending");
+fn busy_pending_warns_once_and_waits() -> Result<()> {
+    for app in ["opencode", "claude-code", "codex"] {
+        let (store, _tmp) = if app == "opencode" {
+            (setup(app, "working")?, tempfile::tempdir()?)
+        } else {
+            let (store, _, tmp) = managed_at(app, Source::Codex, 80)?;
+            (store, tmp)
+        };
+        let cfg = Config::builtin();
+        let hc = interactive_hc(app, "working");
+        let git = FakeGit::default();
+        rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
 
-    let expired = (i64::try_from(cfg.policy.handoff_timeout_min)? + 1) * MIN;
-    for now in [expired, 2 * expired] {
-        rotation::tick(&store, &cfg, &hc, &git, now)?;
+        let deadline = 1_000 + i64::try_from(cfg.policy.handoff_timeout_min)? * MIN;
+        for now in [deadline + 1, 2 * deadline, 3 * deadline] {
+            rotation::tick(&store, &cfg, &hc, &git, now)?;
+        }
+        assert_eq!(state(&store), "pending", "{app}");
+        assert!(hc.calls.borrow().is_empty(), "{app}");
+        let items = store.inbox(true)?;
+        assert_eq!(items.len(), 1, "{app}: {items:?}");
+        assert_eq!(items[0].source, "rotation");
+        assert_eq!(items[0].kind.as_deref(), Some("waiting_idle"));
+        assert_eq!(items[0].terminal.as_deref(), Some("t1"));
+        assert!(items[0].text.contains("rotation 1"), "{}", items[0].text);
+        assert!(items[0].text.contains("t1"), "{}", items[0].text);
     }
-    // R3: pending has no timeout while the source remains busy.
+    Ok(())
+}
+
+#[test]
+fn busy_pending_before_timeout_no_warning() -> Result<()> {
+    for app in ["opencode", "claude-code", "codex"] {
+        let (store, _tmp) = if app == "opencode" {
+            (setup(app, "working")?, tempfile::tempdir()?)
+        } else {
+            let (store, _, tmp) = managed_at(app, Source::Codex, 80)?;
+            (store, tmp)
+        };
+        let cfg = Config::builtin();
+        let hc = FakeHc::default();
+        let git = FakeGit::default();
+        rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
+        let deadline = 1_000 + i64::try_from(cfg.policy.handoff_timeout_min)? * MIN;
+        for now in [deadline - 1, deadline] {
+            rotation::tick(&store, &cfg, &hc, &git, now)?;
+            assert_eq!(state(&store), "pending", "{app}");
+            assert!(store.inbox(true)?.is_empty(), "{app}");
+            assert!(hc.calls.borrow().is_empty(), "{app}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_wait_detail_keeps_first_seen_for_busy_warning() -> Result<()> {
+    let (store, _, _tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    let cfg = Config::builtin();
+    let hc = interactive_hc("claude-code", "idle");
+    let git = FakeGit::default();
+    rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
+    go_idle(&store, 5);
+    block_claude_successor(&store, 2_000)?;
+    rotation::tick(&store, &cfg, &hc, &git, 2_000)?;
+    store.set_terminal_status("t1", Some("working"), None, None, 5, 3_000)?;
+    let deadline = 1_000 + i64::try_from(cfg.policy.handoff_timeout_min)? * MIN;
+    rotation::tick(&store, &cfg, &hc, &git, deadline + 1)?;
     assert_eq!(state(&store), "pending");
     assert!(hc.calls.borrow().is_empty());
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind.as_deref(), Some("waiting_idle"));
     Ok(())
 }
 

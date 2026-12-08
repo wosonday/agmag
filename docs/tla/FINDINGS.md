@@ -321,3 +321,167 @@ Windows gates: `cargo fmt --check` and
 `cargo test --offline --no-fail-fast` passed **1,382 tests**, with the one
 pre-existing ignored fixture unchanged. All 48 rotation tests passed.
 Existing LF endings were preserved. WSL was not run in this lane.
+
+## Workflow lifecycle
+
+Task 3, 2026-12-08. **No `src/` changes; CEO decision required before fixes.**
+The literal plan properties expose three policy/contract mismatches and
+one crash-recovery defect, not newly fixed bugs. The model uses Rust's `ready`
+for the plan's `done`; no Rust workflow transition produces `failed`.
+`needs_attention` is deliberately kept distinct from terminal and `paused`.
+
+### Bounds and checks
+
+Tool: Temurin 21.0.13.1 on Windows 11; **TLC 2026.12.06.053005,
+revision ee917f6**, the same jar/hash documented above. One worker,
+fingerprint polynomial 0, seed 1. One run, three stage roles, review cap 2,
+one explicit resume, one crash at any action boundary, logical HEAD 0..2.
+The source mapping, abstractions and executable isolated configurations are
+in [README.md](README.md#workflow-lifecycle).
+
+The full unmutated graph generated **47,356 states**, with **29,946 distinct
+states**, depth **66**. `TypeOK`, `TerminalAbsorbing`,
+`AutoResumeOnlyWhenAnswered`, `RegateOutsideAgents`, and the explicitly
+weaker `RunsProgressOrAttention` all pass over that graph. A worker and a
+reviewer can coexist; the spawn property counts terminals per run **and role**.
+`auto_resume = off` also passes these checks (27,167 generated / 17,512 distinct,
+depth 62). With `regate_after_docs = false`, the conditional regate check is
+vacuous as intended; the other checks pass (39,937 / 25,039, depth 63).
+
+| Literal property, isolated | Result | Trace states (including Init) | Distinct visited |
+| --- | --- | ---: | ---: |
+| `TerminalAbsorbing` | pass | full graph | 29,946 |
+| `NoDoubleSpawn` | violated, L4, exit 12 | 22 | 1,972 |
+| `AutoResumeOnlyWhenAnswered` | pass | full graph | 29,946 |
+| `RegateAfterDocs` | violated, L1, exit 12 | 22 | 1,917 |
+| `ReviewRoundsBounded` | violated, L2, exit 12 | 40 | 18,757 |
+| `RunsProgress` | violated, L3, exit 13 | 9 + stuttering | 25,943 |
+
+Safety traces are one-worker breadth-first prefixes. Temporal witnesses
+need not be shortest; intermediate temporal-check timing can change the
+visited count or witness without changing the result. These are bounded
+checks, not a proof for multiple daemons, unreliable host discovery,
+unbounded retries/crashes, or changing HEAD during a gate.
+
+### L1 — docs-only HEAD movement can reach ready without a gate at that HEAD
+
+Trace: queue → spawn/adopt worker → report → gate pass at HEAD 0 →
+spawn/adopt reviewer → PASS → spawn/adopt docs → docs report and commit
+HEAD 1, with no changes outside `.agents/` → `ready`. The last gate remains
+at HEAD 0. The source is `finish_docs` calling `head_moved`, whose
+`.agents/`-only exemption returns false even when HEAD differs.
+`finalize_ready` then overwrites `TaskRun.head_sha` with HEAD 1, so checking
+that DB field alone would falsely suggest a gate ran at HEAD 1.
+
+Rust: `lifecycle_cex_agents_only_docs_skip_regate_reproduces`. It first
+failed expecting `gate_checking` (actual `ready`); it now records `ready`,
+the changed stored HEAD, and exactly one gate execution. Existing
+`docs_commit_regates_then_ready` covers the neighboring code-changing case.
+Disposition: decide whether the strict per-HEAD promise should include
+`.agents/` changes, or document the existing exemption.
+
+### L2 — explicit resume can exceed max_review_rounds
+
+Trace: worker/report/gate/reviewer FAIL → rounds 1, feedback to worker →
+gate/reviewer FAIL → rounds 2, `needs_attention`, paused-from `queued` →
+user resume → worker/report/gate/reviewer FAIL → rounds **3**,
+`needs_attention`. `resume` neither resets the counter nor forbids a
+review-cap override. `review_fail` increments first, then checks `>= cap`.
+The current cap stops automatic continuation, not the lifetime counter.
+
+Rust: `lifecycle_cex_resume_exceeds_review_cap_reproduces`. It first failed
+expecting 2 (actual 3); it now asserts the cap boundary, explicit resume,
+and the third failure's counter/state. Without user resume the bound holds.
+Disposition: decide whether manual override is allowed, resets the budget,
+or must preserve the literal `review_rounds <= max_review_rounds` invariant.
+
+### L3 — needs_attention is a durable nonterminal stop
+
+An unanswered stage times out into `needs_attention`. It is neither
+`ready`/`cancelled` nor `paused`; `advance` has no automatic transition for
+it. The liveness witness ends there and stutters forever, satisfying weak
+fairness of Tick after the finite crash budget has been spent. No crash loop
+or unfair suppression of an enabled Tick is needed. User cancel/resume is
+possible but is not an assumed-fair external event.
+
+Rust: `lifecycle_cex_attention_does_not_progress_reproduces`. It first failed
+expecting `ready` after restarts/ticks (actual `needs_attention`); it now
+asserts the persistent stop. `RunsProgressOrAttention` passes separately:
+it permits both kinds of user-decision stop without pretending the literal
+`RunsProgress` passed. Disposition: likely a liveness-contract clarification,
+not permission to auto-resume `needs_attention`.
+
+### L4 — crash after saving a stage transition forgets reviewer retirement
+
+Shortest trace: worker/report/gate PASS → reviewer `r2` → reviewer PASS
+with code-changing HEAD → `regate_review` saves `gate_checking` →
+**crash before `retire_stage`** → restarted gate passes → prepare `r3` →
+spawn `r3`. Both `r2` and `r3` remain live. Spawn-name adoption protects
+against duplicating the *same* spawn identity, but the new review has a
+different sequence/name. The old `stage_terminal` is overwritten on adoption.
+`review_fail` has the same save-before-retire boundary.
+
+The model separates the durable transition and volatile retirement
+continuation instead of assuming them atomic. Host terminal identities
+include their spawn sequence; adopting any terminal with the same role
+would incorrectly hide this counterexample.
+
+Rust: `lifecycle_cex_crash_before_reviewer_retirement_reproduces` reconstructs
+the exact durable post-`regate_review` snapshot, restarts `Engine`, and passes
+the new gate. It first failed expecting the old reviewer to be `finished`
+(actual `live`). It now asserts that both reviewer rows are live and no
+kill of the old reviewer was requested. The snapshot uses the existing
+Store API, not a new production crash hook.
+Disposition: CEO approval is required for durable retirement/reconciliation;
+the normal spawn/adoption crash tests do not cover this boundary.
+
+### Mutations and sensitivity
+
+Each override is generated into its own scratch `.cfg`; no production
+Rust code is mutated. The README recipe checks property names as well as
+exit codes, so a parser failure cannot be mistaken for detection.
+
+| Mutation | Check | Exit | Trace states | Distinct visited |
+| --- | --- | ---: | ---: | ---: |
+| `terminal_escape`: tick a terminal run back to queued | `TerminalAbsorbing` | 12 | 3 | 9 |
+| `double_spawn`: skip host adoption after crash | `NoDoubleSpawn` | 12 | 7 | 31 |
+| `unanswered`: resume without an answer | `AutoResumeOnlyWhenAnswered` | 12 | 8 | 43 |
+| `skip_regate`: finalize code-changing docs directly | `RegateOutsideAgents` | 12 | 22 | 1,919 |
+| `round_cap`: ignore the review stop | `ReviewRoundsBounded` | 12 | 39 | 19,882 |
+| `stall`: leave a spawn intent unserviced forever | `RunsProgressOrAttention` | 13 | 3 + stuttering | 8 |
+
+For non-vacuity against the *literal* failing safety properties:
+
+- `OutsideDocsOnly` diagnostic constraint: unmutated `RegateAfterDocs`
+  **passes**, 42,022 generated / 26,062 distinct, depth 66. `skip_regate`
+  **fails the same literal property**, 22 states / 1,892 distinct visited.
+- `NoManualResume` diagnostic constraint: unmutated `ReviewRoundsBounded`
+  **passes**, 12,614 / 7,669, depth 53. `round_cap` **fails**, 39 states /
+  7,135 distinct visited, without a manual override.
+- `NoRetirementCrash` action constraint: unmutated `NoDoubleSpawn`
+  **passes**, 28,259 / 15,326, depth 66. `double_spawn` **fails**, 7 states /
+  31 distinct visited. The mutation duplicates a worker after a crash
+  between external spawn and DB adoption, not L4's lost retirement.
+- The progress mutant stays in `spawning`, violating even the separately
+  passing attention-permitting property. This is distinct from L3's
+  deliberate user-decision stop. The same mutation is also checked against
+  literal `RunsProgress`, which TLC reports violated with exit 13.
+
+These diagnostic constraints do not apply to the base graph and do not
+dismiss L1/L2/L4. Synthetic mutation witnesses are not findings in today's
+Rust; only unmutated L1–L4 require the new characterization tests.
+
+### Verification
+
+Four Rust tests were added, none removed. All four were observed failing
+the desired property before being flipped to characterize current behavior.
+The existing workflow API, fakes and fixtures were reused; no runtime code,
+dependency, release, lock or rotation-task files were changed.
+TLC configs, full logs and state directories are under
+`tempfile.gettempdir()/opencode/workflow-lifecycle` on the run host.
+
+Windows gates passed: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, and
+`cargo test --offline --no-fail-fast` (**1,381 passed**, zero failed, one
+pre-existing ignored fixture). Workflow test count is 119 → 123.
+WSL gates were not run in this lane.

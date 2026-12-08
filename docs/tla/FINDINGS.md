@@ -1,7 +1,8 @@
 # BRANCHES.md lock findings — 2026-12-08
 
 **Decision required from the CEO before changing `src/branches.rs`.**
-Both requested safety properties fail. The fresh-lock gap is reproducible on
+Both requested safety properties and the requested liveness property fail.
+The fresh-lock gap is reproducible on
 Windows too; it does not require POSIX rename-over-empty-directory behavior.
 
 ## Tool and bounds
@@ -15,23 +16,28 @@ binary used, **not a verified v1.8.0 binary**.
 
 Bounds: three processes, one acquisition/update each, time 0..3,
 `Stale = 2`, `Timeout = 1` (one tick represents 30 seconds).
-The README contains runnable isolated checks. Traces below are shortest
-one-worker breadth-first traces in those configurations; state counts include
-the initial state. Renaming symmetric processes gives equivalent traces.
+The README contains runnable isolated checks. Safety/error-prefix traces below
+are shortest one-worker breadth-first traces in those configurations; TLC's
+liveness lasso is not guaranteed shortest. State counts include the initial
+state. Renaming symmetric processes gives equivalent traces.
 
 | Check | Result | Trace states | Distinct states visited |
 | --- | --- | ---: | ---: |
 | `MutexWhileFresh` | violated (F2) | 10 | 2,344 |
-| `NoLostUpdate` | violated (F2 extended) | 14 | 9,404 |
-| `NoLostUpdate`, constrained to `MutexWhileFresh` | violated (F1) | 14 | 8,801 |
+| `NoLostUpdate` | violated (F2 extended) | 14 | 9,410 |
+| `NoLostUpdate`, constrained to `MutexWhileFresh` | violated (F1) | 14 | 8,807 |
 | `MUT_NO_RECHECK`, `RecheckKeepsFresh` | violated (M1) | 9 | 1,482 |
 | `MUT_NO_TOKEN`, `DropKeepsForeign` | violated (M2) | 12 | 5,098 |
-| Unmutated guard monitors + `WaitingWritersFinish` | pass | graph depth 25 | 32,980 |
+| `NoWriterError` (shortest F3 prefix) | violated (F3) | 8 | 982 |
+| Unmutated guard monitors + `WaitingWritersFinish` | violated (F3), exit 13 | 18 + stuttering; graph depth 25 | 33,085 |
+| Unmutated guard monitors + `WaitingWritersFinishOrError` | pass, exit 0 | graph depth 25 | 33,085 |
 
-The final complete check generated 76,999 states, exhausted its queue and
-checked both temporal branches. The default four-worker configuration also
-reported `MutexWhileFresh` violated. Safety-only runs deliberately exclude
-the temporal property so the shortest safety counterexamples are visible.
+Review-round-1 reruns used the corrected distinct `"error"` state and only
+`EXTENDS Integers`. Each complete temporal check generated 77,122 states,
+exhausted its queue and checked both temporal branches. All safety/error-prefix
+checks exited 12. Safety-only runs deliberately exclude the temporal property
+so the shortest safety counterexamples are visible. Full logs/configurations
+are under `tempfile.gettempdir()/opencode/branches-lock-review1` on the run host.
 
 ## F1 — expired holder can overwrite a committed update
 
@@ -100,6 +106,44 @@ guard, then performs the real rename and acquires w2 before returning.
 The recheck cannot restore, w1 times out, and two live fresh guards coexist.
 Their writes lose an entry; dropping displaced h preserves w2's token and
 the orphaned gone directory remains. The test passes on Windows.
+
+## F3 — owner publication can abort instead of acquiring or timing out
+
+After `create_dir` succeeds, reclamation can move the unpublished directory.
+Writing `dir/owner` then returns `NotFound`; `acquire_lock_with` returns `Err`
+even though the main lock path is free to retry. This is terminal `"error"`,
+not post-critical-section `"done"`. Accepting `"done"` previously hid this
+violation of the requested `WaitingWritersFinish` property.
+
+Shortest error-exit prefix, isolated with `NoWriterError` (7 transitions /
+8 states, including Init):
+
+| Transition | Action and relevant state |
+| ---: | --- |
+| 1 | `Create(w1)`: ownerless directory at time 0; pause before owner write |
+| 2–3 | Two ticks: now 2; unpublished directory is stale |
+| 4 | `Create(h)` fails because the directory exists |
+| 5 | `Age(h)` observes stale directory |
+| 6 | `Rename(h)` moves it to gone; main path is absent |
+| 7 | `Owner(w1)` fails: `pc[w1] = "error"`, main path still absent |
+
+`"error"` has no outgoing process action, so no continuation can make w1
+enter CS or time out. Other processes and Tick can finish, then stutter
+forever without violating weak fairness. The full temporal run independently
+found an 18-state lasso followed by stuttering: w2 creates, h and w1 observe
+contention, time advances to 3, w1 reclaims and creates a replacement, h times
+out, w2 publishes into that replacement and completes its update/Drop, then
+w1's owner write errors at the now-absent path. Thus merely adding fairness
+does not repair the requested property. The separately named weaker
+`WaitingWritersFinishOrError` passes; it permits errors, not successful retry.
+
+Rust: `lock_cex_owner_write_notfound_reproduces`. Channels pause the writer
+in its create hook. A reclaimer using zero TTL performs the real rename in its
+rename hook, resumes the writer and waits for its result before proceeding.
+The test asserts the underlying `io::ErrorKind::NotFound` and that the main
+path is absent when acquisition returns `Err`; reclamation subsequently
+completes successfully. Zero TTL forces the stale schedule without a real
+60-second delay. The passing test characterizes today's error, not a fix.
 
 ## M1 — removing the recheck is detected
 

@@ -1,5 +1,5 @@
 --------------------------- MODULE BranchesLock ---------------------------
-EXTENDS Integers, FiniteSets, TLC
+EXTENDS Integers
 
 CONSTANTS Stale, MaxTime, Timeout, MUT_NO_RECHECK, MUT_NO_TOKEN
 P == {"h", "w1", "w2"}
@@ -37,7 +37,7 @@ Owner(p) ==
                /\ entered' = [entered EXCEPT ![p] = now]
                /\ pc' = [pc EXCEPT ![p] = "read"]
           ELSE /\ UNCHANGED <<dir, entered>>
-               /\ pc' = [pc EXCEPT ![p] = "done"]
+               /\ pc' = [pc EXCEPT ![p] = "error"]
     /\ UNCHANGED <<now, gone, snapshot, version, lost>>
 
 Age(p) ==
@@ -147,6 +147,9 @@ MutexWhileFresh ==
 NoLostUpdate == ~lost
 RecheckKeepsFresh == recheckSafe
 DropKeepsForeign == tokenSafe
+NoWriterError == \A p \in {"w1", "w2"} : pc[p] # "error"
 WaitingWritersFinish ==
-    \A p \in {"w1", "w2"} : <>(pc[p] \in {"read", "write", "drop", "done", "timeout"})
+    \A p \in {"w1", "w2"} : <>(InCS(p) \/ pc[p] = "timeout")
+WaitingWritersFinishOrError ==
+    \A p \in {"w1", "w2"} : <>(InCS(p) \/ pc[p] \in {"timeout", "error"})
 =============================================================================

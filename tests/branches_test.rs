@@ -588,7 +588,8 @@ fn lock_cex_slow_holder_lost_update_reproduces() {
         &|a, b| std::fs::rename(a, b),
     )
     .unwrap();
-    let (newer, _) = upsert_entry(&snapshot, "a/writer", &[kv("status", "wip")]).unwrap();
+    let writer_snapshot = std::fs::read_to_string(&file).unwrap();
+    let (newer, _) = upsert_entry(&writer_snapshot, "a/writer", &[kv("status", "wip")]).unwrap();
     std::fs::write(&file, newer).unwrap();
     drop(writer);
     let (older, _) = upsert_entry(&snapshot, "a/holder", &[kv("status", "wip")]).unwrap();
@@ -609,6 +610,7 @@ fn lock_cex_fresh_rename_gap_reproduces() {
     let (created_tx, created_rx) = std::sync::mpsc::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
     let (holder_tx, holder_rx) = std::sync::mpsc::channel();
+    let channel_timeout = Duration::from_secs(15);
     let holder_dir = ld.clone();
     let thread = std::thread::spawn(move || {
         let holder = acquire_lock_with(
@@ -618,7 +620,7 @@ fn lock_cex_fresh_rename_gap_reproduces() {
             &|d| {
                 std::fs::create_dir(d)?;
                 created_tx.send(()).unwrap();
-                resume_rx.recv_timeout(T).unwrap();
+                resume_rx.recv_timeout(channel_timeout).unwrap();
                 Ok(())
             },
             &|a, b| std::fs::rename(a, b),
@@ -626,7 +628,7 @@ fn lock_cex_fresh_rename_gap_reproduces() {
         .unwrap();
         holder_tx.send(holder).unwrap();
     });
-    created_rx.recv_timeout(T).unwrap();
+    created_rx.recv_timeout(channel_timeout).unwrap();
     // The holder pauses between create_dir and publishing its owner token.
     std::thread::sleep(Duration::from_millis(2200));
     let holder = std::cell::RefCell::new(None);
@@ -639,7 +641,7 @@ fn lock_cex_fresh_rename_gap_reproduces() {
         &|d| std::fs::create_dir(d),
         &|from, to| {
             resume_tx.send(()).unwrap();
-            *holder.borrow_mut() = Some(holder_rx.recv_timeout(T).unwrap());
+            *holder.borrow_mut() = Some(holder_rx.recv_timeout(channel_timeout).unwrap());
             std::fs::rename(from, to)?;
             *moved.borrow_mut() = Some(to.to_path_buf());
             // A third process acquires before the recheck can restore the fresh dir.
@@ -664,6 +666,57 @@ fn lock_cex_fresh_rename_gap_reproduces() {
     );
     assert!(moved.borrow().as_ref().unwrap().join("owner").exists());
     drop(writer.into_inner());
+}
+
+/// FINDINGS.md F3: a writer returns NotFound when reclaim moves its unpublished lock.
+#[test]
+fn lock_cex_owner_write_notfound_reproduces() {
+    let dir = tempfile::tempdir().unwrap();
+    let ld = lock_dir(&dir.path().join("BRANCHES.md"));
+    let (created_tx, created_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let channel_timeout = Duration::from_secs(15);
+    let writer_dir = ld.clone();
+    let writer = std::thread::spawn(move || {
+        let result = acquire_lock_with(
+            &writer_dir,
+            T,
+            LOCK_STALE,
+            &|d| {
+                std::fs::create_dir(d)?;
+                created_tx.send(()).unwrap();
+                resume_rx.recv_timeout(channel_timeout).unwrap();
+                Ok(())
+            },
+            &|a, b| std::fs::rename(a, b),
+        );
+        result_tx.send(result).unwrap();
+    });
+
+    created_rx.recv_timeout(channel_timeout).unwrap();
+    let _reclaimer = acquire_lock_with(
+        &ld,
+        T,
+        Duration::ZERO,
+        &|d| std::fs::create_dir(d),
+        &|from, to| {
+            std::fs::rename(from, to)?;
+            resume_tx.send(()).unwrap();
+            let error = result_rx
+                .recv_timeout(channel_timeout)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert!(!from.exists(), "the writer could retry at the free path");
+            Ok(())
+        },
+    )
+    .unwrap();
+    writer.join().unwrap();
 }
 
 #[test]

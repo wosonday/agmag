@@ -13,7 +13,7 @@ Code today: `src/board/topbar.rs` (`ViewTab`, `LabelSet`, `slot_text`, `plan_top
 
 Gates for every task: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --offline --no-fail-fast`. TDD. Keep each file's line endings. Do not touch the project board (`Screen::Board`) or `--plain`. Do not edit CHANGELOG/Cargo version (the orchestrator adds the release note at merge).
 
-### Task 1: Decorated slots and a width-aware planner
+## Task 1: Decorated slots and a width-aware planner
 
 - Each tab gets a single-cell icon (non-ASCII only): Overview `⌂`, Quota `◔`, Usage `∑`, Terminals `▣`, Budgets `$`, Inbox `✉`, System `⚙`, Workflows `⇄`, Messages `≡`. Use only these (all `unicode-width` 1 in text presentation); do not use emoji or Nerd Font glyphs.
 - Key hint: superscript digit `¹`…`⁹` before the icon (ASCII mode: `1:` before the label, no icon).
@@ -31,7 +31,7 @@ Gates for every task: `cargo fmt --check`, `cargo clippy --all-targets -- -D war
   and finally drop the sys summary as today. Keep `plan_never_overlaps` style property tests over many widths (20..=220) and all forms; update `mockups_match_the_design` to the new strings at 200, 110, 80 and 40 columns.
 Tests: per-tab icons/hints, count shown only when > 0, ASCII forms, width via unicode-width, ladder choice at fixed widths, `TabCounts` from a snapshot fixture.
 
-### Task 2: Drawing, hover and count colors
+## Task 2: Drawing, hover and count colors
 
 - `draw_top_bar` draws each part with its own style: hint = muted (dim); icon = accent on inactive tabs; label = muted on inactive; active tab = whole slot (padding included) on accent background, bold, as today. Count: muted normally, `theme.warn` for workflows > 0, `theme.error` + bold for Inbox when `inbox_urgent`.
 - Hover: `GlobalState` gains `hover_tab: Option<ViewTab>`. A mouse `Moved` (and `Drag` with no drag in progress) event over a tab slot sets it; moving elsewhere clears it. Only redraw when `hover_tab` changes (today `Moved` is skipped — keep skipping when nothing changes, so idle mouse motion costs nothing). A hovered inactive tab draws its label in the theme's normal text/selected color and underlined. Hover is ignored while a popup or the Output panel is open (same modal rule as clicks). Works on both the global screen tabs; no effect on the project board.

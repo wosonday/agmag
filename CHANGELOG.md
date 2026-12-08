@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-08
+
+### Thêm mới
+
+- `agm workflow submit` kiểm brief theo harness: `skills:` phải là một dòng CSV, `work_type: mechanical` cần `skills:` rỗng, `snc: S/N/C` cùng `touches_hotspot:` không được đòi tier cao hơn tier đã gửi, `phase:` phải hợp lệ. Các trường mới đều tùy chọn; `[workflow].strict_brief = true` (mặc định tắt) bắt buộc đủ 12 trường brief.
+- `files_allowed:` trong brief được lưu vào CSDL lúc submit (schema v11). Gate từ chối diff chạm đường dẫn ngoài danh sách glob, trừ `.agents/`. Kiểm tra xét cả hai phía của đổi tên và sao chép, đường dẫn trích dẫn, symlink và submodule; mục diff không đọc được thì bị chặn.
+- Mô hình TLA+ của khóa `BRANCHES.md` trong `docs/tla/`, kèm `FINDINGS.md` (F1 người giữ khóa quá hạn ghi đè, F2 hai người giữ khóa còn hạn, F3 lỗi `NotFound` khi ghi `owner`) và các test Rust `lock_cex_*` tái hiện từng phản ví dụ. Bản sửa khóa thuộc 0.10.2.
+
+### Thay đổi
+
+- Gate bảo vệ thêm `mypy.ini`, `pytest.ini`, `.flake8`, các mục `[mypy]`, `[mypy-*]`, `[tool:pytest]`, `[flake8]` trong `setup.cfg` và `[pytest]`, `[flake8]`, `[testenv*]` trong `tox.ini`. `[DEFAULT]`, phần trước tiêu đề đầu tiên và mục có dòng mơ hồ cũng được bảo vệ; ký tự xuống dòng mà Python nhận nhưng agm không tách thì coi là không đọc được.
+- `package.json` có `"scripts"` trùng sẵn từ trước không còn bị chặn khi các script được bảo vệ không đổi.
+- Dấu vân tay cấu hình trong biên nhận dùng tiền tố độ dài cho mỗi trường; giá trị băm khác 0.10.0.
+- `GitCli::diff_since` ép `--submodule=short --ignore-submodules=none` để cấu hình git của repo không đổi được định dạng diff.
+- Ba skill built-in cập nhật cho guard nhiều ngôn ngữ, `files_allowed`, tag `class: scope` và biên nhận kiểm toán.
+
 ## [0.10.0] - 2026-12-08
 
 ### Thêm mới

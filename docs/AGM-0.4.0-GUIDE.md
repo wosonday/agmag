@@ -467,6 +467,7 @@ default_gate = ""                # "" = không có; dùng khi submit không truy
 gate_allow = []                  # lệnh gate đầy đủ bổ sung cho agent được submit
 block_lint_bypass = true
 require_commit_prefix = false    # chỉ áp dụng khi block_lint_bypass bật
+strict_brief = false             # từ 0.10.1: bắt buộc đủ 12 trường brief khi submit
 retire_workers = true            # chỉ dừng thợ OpenCode bị thay thế
 max_review_rounds = 2            # từ 0.10.0, mặc định đưa lượt chạy vào needs_attention sau hai review CHƯA ĐẠT
 stage_timeout_min = 120
@@ -568,6 +569,8 @@ URI `skill://` giải mã percent-encoding (`%XX`, hex hoa/thường) cho tên v
 Khi provider của phiên kế nhiệm (`codex` cho Codex, `claude` cho Claude Code) bị budget `block` vượt ngưỡng cứng, xoay vòng phiên đã `manage` **đứng yên chờ** thay vì gửi yêu cầu bàn giao: ở trạng thái `pending` agm không tạo tệp handoff và không `hc.send`; ở `handoff_ready` precheck trả `ProviderBlocked` thì giữ nguyên trạng thái. Mỗi lý do được ghi một lần bằng action `rotation_wait` (không mở thêm hộp thư vì budget đã mở). Dữ liệu quota stale/thiếu không chặn. Không có lời gọi kill/interrupt nào; phiên cũ tiếp tục chạy.
 
 Từ **0.8.1**, `agm workflow submit` kiểm `skills:` và `skill_refs:` trong task file trước khi tạo gì: tên phải có trong `agm skills ls`; mục kết thúc bằng `SKILL.md` phải là tệp tồn tại (tuyệt đối hoặc tương đối với repo); `skill://<tên>/…` phải trỏ tới kỹ năng trong danh mục; giá trị bắt đầu bằng `none` bỏ qua cả trường; ID nền tảng khác (ví dụ `superpowers:tdd`) không bị kiểm. Lỗi có dạng `unknown skills: …` hoặc `skill_refs not found: …`.
+
+Từ **0.10.1**, submit kiểm thêm brief theo harness: `skills:` phải là một dòng CSV; `work_type: mechanical` cần `skills:` rỗng; `snc: S/N/C` (0–2) cùng `touches_hotspot:` không được đòi tier cao hơn tier đã gửi (C = 2 hoặc hotspot cần `strong`); `phase:` phải hợp lệ. `files_allowed:` (glob tương đối, cách nhau bằng dấu phẩy) được lưu vào CSDL lúc submit, và gate từ chối diff chạm đường dẫn ngoài danh sách, trừ `.agents/`. Các trường mới đều tùy chọn; bật `[workflow].strict_brief = true` để bắt buộc đủ 12 trường. Lỗi có dạng `brief check failed: …`.
 
 ### 11.9. Dừng tiến trình an toàn: pidfd trên Linux và tiến trình `codex app-server` tự mở
 

@@ -1,6 +1,22 @@
 use agmag::workflow::receipt::config_hash;
 
 #[test]
+fn config_hash_matches_fnv1a_over_pairs_sorted_by_path_and_content() {
+    let files = [
+        ("ruff.toml", "line-length = 88\n"),
+        ("Cargo.toml", "z\0extra"),
+        ("Cargo.toml", "a"),
+    ];
+    let bytes = b"Cargo.toml\0a\0Cargo.toml\0z\0extra\0ruff.toml\0line-length = 88\n\0";
+    let mut expected = 14_695_981_039_346_656_037u64;
+    for &byte in bytes {
+        expected ^= u64::from(byte);
+        expected = expected.wrapping_mul(1_099_511_628_211);
+    }
+    assert_eq!(config_hash(files), format!("{expected:016x}"));
+}
+
+#[test]
 fn config_hash_is_sorted_and_changes_with_config_content_or_path() {
     let files = [
         ("src/main.rs", "ignored"),

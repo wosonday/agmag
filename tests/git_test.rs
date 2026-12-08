@@ -171,7 +171,9 @@ fn file_at_rev_skips_directories() -> anyhow::Result<()> {
 }
 
 #[test]
-fn file_at_rev_skips_gitlinks() -> anyhow::Result<()> {
+fn committed_blob_lookup_and_config_hash_skip_gitlinks() -> anyhow::Result<()> {
+    use agmag::workflow::receipt::config_hash_at;
+
     let tmp = repo()?;
     let d = tmp.path();
     let cwd = d.to_string_lossy();
@@ -198,6 +200,11 @@ fn file_at_rev_skips_gitlinks() -> anyhow::Result<()> {
     for path in ["package.json", "missing-link"] {
         assert_eq!(GitCli.file_at_rev(&cwd, "HEAD", path)?, None);
     }
+    assert_eq!(GitCli.files_at_rev(&cwd, "HEAD")?, ["a.txt"]);
+    assert_eq!(
+        config_hash_at(&GitCli, &cwd, "HEAD")?,
+        config_hash_at(&GitCli, &cwd, &sha)?
+    );
     Ok(())
 }
 

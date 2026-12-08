@@ -159,6 +159,7 @@ fn crlf_file_keeps_crlf_on_insert_and_create() {
 
 // ---- Task 2: khóa, ghi nguyên tử, update ----
 
+use agmag::config::Config;
 use agmag::git::Git;
 use agmag::store::{Store, TerminalRow};
 use std::path::{Path, PathBuf};
@@ -276,10 +277,10 @@ fn ready_requires_store_receipt_even_when_verdict_check_is_disabled() {
             },
             ..fake(true)
         };
+        let mut cfg = Config::builtin();
+        cfg.branches.require_verdict = false;
         let result = agmag::branches::update(
-            &agmag::config::BranchesCfg {
-                require_verdict: false,
-            },
+            &cfg,
             &store,
             &git,
             None,
@@ -306,7 +307,7 @@ fn update(
     now_ms: i64,
 ) -> anyhow::Result<UpdateOutcome> {
     agmag::branches::update(
-        &Default::default(),
+        &Config::builtin(),
         store,
         git,
         caller_terminal,
@@ -314,6 +315,51 @@ fn update(
         timeout,
         now_ms,
     )
+}
+
+#[test]
+fn ready_requires_successful_gate_and_requires_guard_only_when_enabled() {
+    for (guard_enabled, guard_ok, gate_exit, accepted) in [
+        (true, false, 0, false),
+        (false, false, 0, true),
+        (true, true, 1, false),
+        (false, true, 1, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("BRANCHES.md");
+        std::fs::write(&file, "# Branches\n").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_task_run(&agmag::store::TaskRun {
+                task_id: "x".into(),
+                branch_entry: Some("a/x".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        save_receipt(&store, "x", "deadbeef0000ffff");
+        let mut receipt = store.audit_receipt("x").unwrap().unwrap();
+        receipt.guard_ok = guard_ok;
+        receipt.gate_exit = gate_exit;
+        store.save_audit_receipt(&receipt).unwrap();
+        let mut cfg = Config::builtin();
+        cfg.workflow.block_lint_bypass = guard_enabled;
+        let result = agmag::branches::update(
+            &cfg,
+            &store,
+            &fake(true),
+            None,
+            &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+            T,
+            1,
+        );
+        if accepted {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("gate"), "{error}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Branches\n");
+        }
+    }
 }
 
 #[test]
@@ -329,9 +375,8 @@ fn disabling_verdict_keeps_old_review_checks_but_skips_new_checks() {
             ..Default::default()
         })
         .unwrap();
-    let cfg = agmag::config::BranchesCfg {
-        require_verdict: false,
-    };
+    let mut cfg = Config::builtin();
+    cfg.branches.require_verdict = false;
     save_receipt(&store, "x", "deadbeef0000ffff");
     for (text, changed, accepted) in [
         ("sha: aaaa11112222", vec![], true),
@@ -1347,6 +1392,44 @@ fn ready_uses_latest_workflow_run_for_review_cross_check() {
         1,
     );
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn ready_uses_latest_runs_receipt_without_falling_back_to_older_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    std::fs::write(&file, "# Branches\n").unwrap();
+    let store = Store::open_in_memory().unwrap();
+    for (task_id, created_ms, state, review_ref) in [
+        ("a-new", 200, "reviewing", None),
+        (
+            "z-old",
+            100,
+            "reviewing",
+            Some(".agents/reviews/old-1.md@aaaa11112222"),
+        ),
+        ("cancelled", 300, "cancelled", None),
+    ] {
+        store
+            .insert_task_run(&agmag::store::TaskRun {
+                task_id: task_id.into(),
+                branch_entry: Some("a/x".into()),
+                created_ms,
+                state: state.into(),
+                review_ref: review_ref.map(String::from),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let request = req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt"));
+    let git = fake(true);
+    save_receipt(&store, "z-old", "deadbeef0000ffff");
+    let error = update(&store, &git, None, &request, T, 1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a-new") && error.contains("gate"), "{error}");
+    save_receipt(&store, "a-new", "deadbeef0000ffff");
+    update(&store, &git, None, &request, T, 2).unwrap();
 }
 
 #[test]

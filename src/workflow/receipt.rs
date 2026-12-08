@@ -10,6 +10,8 @@ pub struct AuditReceipt {
     pub head_sha: String,
     pub base_sha: String,
     pub config_hash: String,
+    /// Whether the guard ran and passed. Ready requires this when
+    /// `workflow.block_lint_bypass` is enabled at ready time.
     pub guard_ok: bool,
     pub gate_exit: i32,
     pub finished_ms: i64,
@@ -45,16 +47,16 @@ pub fn config_hash_at(git: &dyn Git, cwd: &str, head: &str) -> Result<String> {
     ))
 }
 
-/// FNV-1a 64 over sorted `path\0content` pairs for committed guard config files.
+/// FNV-1a 64 over `path\0content\0` records for guard configs, sorted by path then content.
 pub fn config_hash<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     let mut files: Vec<_> = files
         .into_iter()
         .filter(|(path, _)| is_config(path))
         .collect();
-    files.sort_unstable_by_key(|(path, _)| *path);
+    files.sort_unstable();
     let mut hash = 0xcbf29ce484222325u64;
     for (path, content) in files {
-        for byte in path.bytes().chain([0]).chain(content.bytes()) {
+        for byte in path.bytes().chain([0]).chain(content.bytes()).chain([0]) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
     }

@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 pub trait Git {
-    /// Tracked blob paths at a commit, including nested configs.
+    /// Paths of tracked blobs at `rev`, including nested paths and excluding gitlinks.
     fn files_at_rev(&self, _cwd: &str, _rev: &str) -> Result<Vec<String>> {
         bail!("git: files_at_rev chưa được hỗ trợ")
     }
@@ -72,9 +72,12 @@ fn git_raw(cwd: &str, args: &[&str]) -> Result<String> {
 impl Git for GitCli {
     fn files_at_rev(&self, cwd: &str, rev: &str) -> Result<Vec<String>> {
         let sha = self.rev_parse(cwd, rev)?;
-        Ok(git_raw(cwd, &["ls-tree", "-r", "--name-only", "-z", &sha])?
+        Ok(git_raw(cwd, &["ls-tree", "-r", "-z", &sha])?
             .split_terminator('\0')
-            .map(str::to_string)
+            .filter_map(|entry| {
+                let (fields, path) = entry.split_once('\t')?;
+                (fields.split(' ').nth(1) == Some("blob")).then(|| path.to_string())
+            })
             .collect())
     }
 

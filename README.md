@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.0** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.1** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.10.0
+agm --version                   # agm 0.10.1
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -297,7 +297,7 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
-| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true` |
+| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true`. Since 0.10.1 submit also checks the task file. `skills:` must be one CSV line. `work_type: mechanical` needs an empty `skills:`. `snc: S/N/C` (each 0–2) plus `touches_hotspot:` must not resolve to a tier above the submitted one (C = 2 or a hotspot needs `strong`). `phase:` must be a known phase. `files_allowed:` is a comma-separated list of repo-relative globs (`*`, `?`, `**`, `dir/`), stored in the database at submit; the gate then fails if the diff touches any path outside it except `.agents/`. All of these fields are optional; `[workflow].strict_brief = true` makes the 12 harness brief fields mandatory |
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
 | `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; built-in skills show `(built-in)`, and shadowed skills and warnings are reported |
 | `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); built-ins are materialized under `AGM_HOME/skills/builtin-0.8.0`; unknown names fail |
@@ -426,6 +426,7 @@ default_gate = ""                  # "" = none; fallback when no gate is supplie
 gate_allow = []                    # additional full gate commands agents may submit
 block_lint_bypass = true           # check lint suppressions, lint/CI config and protected paths before running the gate
 require_commit_prefix = false      # with block_lint_bypass, require <task ID>: and exempt .agents/-only commits
+strict_brief = false               # require all 12 harness brief fields at submit
 retire_workers = true
 max_review_rounds = 2              # CHƯA ĐẠT verdicts before needs_attention (>= 1)
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)

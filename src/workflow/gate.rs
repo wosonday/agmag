@@ -1,5 +1,8 @@
+use std::collections::BTreeSet;
 use std::io::{self, Read};
+use std::iter::Peekable;
 use std::process::{Command, Stdio};
+use std::str::Lines;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -176,6 +179,98 @@ pub fn lint_bypass_violations(diff: &str) -> Vec<String> {
     lint_bypass_violations_with_files(diff, |_, _| None)
 }
 
+pub fn path_allowed(patterns: &[String], path: &str) -> bool {
+    if path.split('/').any(|segment| segment == "..") {
+        return false;
+    }
+    if path.starts_with(".agents/") {
+        return true;
+    }
+    let segments: Vec<_> = path.split('/').collect();
+    patterns
+        .iter()
+        .any(|pattern| path_matches_pattern(pattern, &segments))
+}
+
+fn path_matches_pattern(pattern: &str, path: &[&str]) -> bool {
+    let directory = pattern.strip_suffix('/');
+    let mut matched = vec![false; path.len() + 1];
+    matched[0] = true;
+    // Each entry tracks whether the pattern so far matches that prefix length.
+    for segment in directory.unwrap_or(pattern).split('/') {
+        if segment == "**" {
+            for i in 1..matched.len() {
+                matched[i] |= matched[i - 1];
+            }
+        } else {
+            for (i, part) in path.iter().enumerate().rev() {
+                matched[i + 1] = matched[i] && segment_matches_pattern(segment, part);
+            }
+            matched[0] = false;
+        }
+    }
+    if directory.is_some() {
+        matched[..path.len()].contains(&true)
+    } else {
+        matched[path.len()]
+    }
+}
+
+fn segment_matches_pattern(pattern: &str, part: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == part;
+    }
+    let chars: Vec<_> = part.chars().collect();
+    let mut matched = vec![false; chars.len() + 1];
+    matched[0] = true;
+    for token in pattern.chars() {
+        if token == '*' {
+            for i in 1..matched.len() {
+                matched[i] |= matched[i - 1];
+            }
+        } else {
+            for (i, &ch) in chars.iter().enumerate().rev() {
+                matched[i + 1] = matched[i] && (token == '?' || token == ch);
+            }
+            matched[0] = false;
+        }
+    }
+    matched[chars.len()]
+}
+
+pub fn out_of_scope_paths(diff: &str, patterns: &[String]) -> Vec<String> {
+    let mut outside = BTreeSet::new();
+    for file in diff_files(diff) {
+        let (old, new) = read_diff_paths(&mut file.lines().peekable());
+        // `--submodule=log` output has no `diff --git` header and may list several submodules.
+        let mut submodules = 0;
+        for rest in file
+            .lines()
+            .filter_map(|line| line.strip_prefix("Submodule "))
+        {
+            submodules += 1;
+            match submodule_path(rest) {
+                Some(path) if path_allowed(patterns, &path) => {}
+                Some(path) => {
+                    outside.insert(path);
+                }
+                None => {
+                    outside.insert("<unreadable diff entry>".into());
+                }
+            }
+        }
+        if old.is_none() && new.is_none() && submodules == 0 && !file.trim().is_empty() {
+            outside.insert("<unreadable diff entry>".into());
+        }
+        outside.extend(
+            old.into_iter()
+                .chain(new)
+                .filter(|path| !path_allowed(patterns, path)),
+        );
+    }
+    outside.into_iter().collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Base,
@@ -189,23 +284,9 @@ pub fn lint_bypass_violations_with_files(
     mut file_at: impl FnMut(Side, &str) -> Option<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let diff = diff.strip_prefix("diff --git ").unwrap_or(diff);
-    for file in diff.split("\ndiff --git ") {
+    for file in diff_files(diff) {
         let mut lines = file.lines().peekable();
-        let (mut old_path, mut new_path) =
-            diff_header_paths(lines.peek().copied().unwrap_or_default());
-        while let Some(line) = lines.next_if(|line| !line.starts_with("@@")) {
-            if let Some(rest) = line.strip_prefix("--- ") {
-                old_path = header_path(rest, "a/");
-            } else if let Some(rest) = line.strip_prefix("+++ ") {
-                new_path = header_path(rest, "b/");
-                break;
-            } else if let Some(rest) = line.strip_prefix("rename from ") {
-                old_path = decode_path(rest);
-            } else if let Some(rest) = line.strip_prefix("rename to ") {
-                new_path = decode_path(rest);
-            }
-        }
+        let (old_path, new_path) = read_diff_paths(&mut lines);
 
         let old = old_path.as_deref();
         let new = new_path.as_deref();
@@ -235,6 +316,44 @@ pub fn lint_bypass_violations_with_files(
         }
     }
     out
+}
+
+/// Path from `Submodule <path> <sha>..<sha>[:| (suffix)]`: the text before the first ` <hex>..` token.
+fn submodule_path(rest: &str) -> Option<String> {
+    rest.match_indices(' ').find_map(|(at, _)| {
+        let tail = &rest[at + 1..];
+        let hex = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+        (hex >= 7 && tail[hex..].starts_with("..")).then(|| decode_path(&rest[..at]))?
+    })
+}
+
+fn diff_files(diff: &str) -> impl Iterator<Item = &str> {
+    diff.strip_prefix("diff --git ")
+        .unwrap_or(diff)
+        .split("\ndiff --git ")
+}
+
+fn read_diff_paths(lines: &mut Peekable<Lines<'_>>) -> (Option<String>, Option<String>) {
+    let (mut old_path, mut new_path) = diff_header_paths(lines.peek().copied().unwrap_or_default());
+    while let Some(line) = lines.next_if(|line| !line.starts_with("@@")) {
+        if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = header_path(rest, "a/");
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            new_path = header_path(rest, "b/");
+            break;
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            old_path = decode_path(rest);
+        } else if let Some(rest) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            new_path = decode_path(rest);
+        }
+    }
+    (old_path, new_path)
 }
 
 fn scan_added_suppressions<'a>(
@@ -289,13 +408,17 @@ fn scoped_config_violation(
             &["tool", "pyright"],
             &["tool", "pytest"],
         ],
-        "package.json" => &[],
+        "package.json" | "setup.cfg" | "tox.ini" => &[],
         _ => return None,
     };
     let base = file_at(Side::Base);
     let head = file_at(Side::Head);
     let changed = if name == "package.json" {
         package_scripts_changed(base.as_deref(), head.as_deref())
+    } else if matches!(name, "setup.cfg" | "tox.ini") {
+        protected_ini_sections(name, base.as_deref())
+            .zip(protected_ini_sections(name, head.as_deref()))
+            .map(|(base, head)| base != head)
     } else if base != head {
         protected_toml_changed(base.as_deref(), head.as_deref(), subtrees)
     } else {
@@ -303,9 +426,69 @@ fn scoped_config_violation(
     };
     match changed {
         Some(true) => Some("lint/CI config changed"),
-        None if base != head => Some("lint/CI config changed (unparseable)"),
+        None if base != head || matches!(name, "setup.cfg" | "tox.ini") => {
+            Some("lint/CI config changed (unparseable)")
+        }
         _ => None,
     }
+}
+
+fn protected_ini_sections(name: &str, text: Option<&str>) -> Option<Vec<Vec<String>>> {
+    let text = text.unwrap_or_default();
+    // shortcut: lossy Git text also rejects literal U+FFFD; use raw blobs if that must be supported.
+    if text.contains('\u{fffd}') {
+        return None;
+    }
+    // Python's `str.splitlines()` (pytest's iniconfig) also breaks on these; fail closed on them.
+    if text.contains([
+        '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{0085}', '\u{2028}', '\u{2029}',
+    ]) {
+        return None;
+    }
+    let text = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut blocks = vec![("", Vec::new())];
+    for line in text.split('\n') {
+        let header = line
+            .trim_end_matches([' ', '\t'])
+            .strip_prefix('[')
+            .and_then(|header| header.strip_suffix(']'))
+            .filter(|header| !header.is_empty() && !header.contains(['[', ']']));
+        if let Some(header) = header {
+            blocks.push((header, Vec::new()));
+        } else {
+            blocks.last_mut()?.1.push(line);
+        }
+    }
+    Some(
+        blocks
+            .into_iter()
+            .filter(|(section, body)| {
+                section.is_empty()
+                    || section.eq_ignore_ascii_case("DEFAULT")
+                    || (if name == "setup.cfg" {
+                        matches!(*section, "mypy" | "tool:pytest" | "flake8")
+                            || section.starts_with("mypy-")
+                    } else {
+                        matches!(*section, "pytest" | "flake8") || section.starts_with("testenv")
+                    })
+                    || body.iter().any(|line| line.trim_start().starts_with('['))
+            })
+            .map(|(section, body)| {
+                std::iter::once(section)
+                    .chain(body.into_iter().filter_map(|line| {
+                        let line = line.trim_end();
+                        (!line.is_empty() && !line.trim_start().starts_with(['#', ';']))
+                            .then_some(line)
+                    }))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
 fn protected_toml_changed(
@@ -334,7 +517,14 @@ fn package_scripts_changed(base: Option<&str>, head: Option<&str>) -> Option<boo
     let head = parse_package_json(head).ok()?;
     let base = parse_package_json(base).ok()?;
     let (head_has_duplicates, head_scripts) = head.protected_scripts();
-    Some(head_has_duplicates || head_scripts != base.protected_scripts().1)
+    let (_, base_scripts) = base.protected_scripts();
+    let changed = if head_scripts.len() <= 1 && base_scripts.len() <= 1 {
+        head_scripts.first().unwrap_or(&[None; SCRIPT_KEYS.len()])
+            != base_scripts.first().unwrap_or(&[None; SCRIPT_KEYS.len()])
+    } else {
+        head_scripts != base_scripts
+    };
+    Some(head_has_duplicates || changed)
 }
 
 fn parse_package_json(text: Option<&str>) -> serde_json::Result<PackageJson> {
@@ -352,25 +542,25 @@ struct PackageJson {
 }
 
 impl PackageJson {
-    fn protected_scripts(&self) -> (bool, [Option<&JsonValue>; SCRIPT_KEYS.len()]) {
-        let mut scripts = self
-            .members
-            .iter()
-            .rev()
-            .filter(|(key, _)| key == "scripts");
-        let effective = scripts.next();
-        let mut duplicate = scripts.next().is_some();
-        let mut values = [None; SCRIPT_KEYS.len()];
-        if effective.is_some_and(|(_, value)| value.is_object())
-            && let Some(entries) = self.script_objects.last()
-        {
-            for (key, value) in entries {
-                if let Some(index) = SCRIPT_KEYS.iter().position(|&protected| protected == key) {
-                    duplicate |= values[index].replace(value).is_some();
+    fn protected_scripts(&self) -> (bool, Vec<[Option<&JsonValue>; SCRIPT_KEYS.len()]>) {
+        let mut duplicate = false;
+        let mut projections = Vec::new();
+        let mut objects = self.script_objects.iter();
+        for (_, value) in self.members.iter().filter(|(key, _)| key == "scripts") {
+            let mut values = [None; SCRIPT_KEYS.len()];
+            if value.is_object()
+                && let Some(entries) = objects.next()
+            {
+                for (key, value) in entries {
+                    if let Some(index) = SCRIPT_KEYS.iter().position(|&protected| protected == key)
+                    {
+                        duplicate |= values[index].replace(value).is_some();
+                    }
                 }
             }
+            projections.push(values);
         }
-        (duplicate, values)
+        (duplicate, projections)
     }
 }
 
@@ -631,6 +821,9 @@ fn is_whole_file_config(path: &str) -> bool {
         || matches!(
             name,
             "ruff.toml"
+                | "mypy.ini"
+                | "pytest.ini"
+                | ".flake8"
                 | ".ruff.toml"
                 | "clippy.toml"
                 | ".clippy.toml"

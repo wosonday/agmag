@@ -1,6 +1,7 @@
 use agmag::store::TaskRun;
 use agmag::workflow::gate::{
     Side, commit_prefix_violations, lint_bypass_violations, lint_bypass_violations_with_files,
+    out_of_scope_paths, path_allowed,
 };
 use agmag::workflow::{GateShell, Tier, meta};
 
@@ -308,6 +309,219 @@ fn reviewer_brief_names_review_record() {
     assert!(brief.ends_with(
         "Review record: before sending your verdict, write .agents/reviews/abc-2.md that names commit 0123456789ab, and commit only that file."
     ));
+}
+
+#[test]
+fn path_allowed_star_stays_in_segment() {
+    let patterns = ["src/*.rs".into()];
+    assert!(path_allowed(&patterns, "src/a.rs"));
+    assert!(!path_allowed(&patterns, "src/x/a.rs"));
+    assert!(!path_allowed(&patterns, "Src/a.rs"));
+}
+
+#[test]
+fn path_allowed_double_star_and_dir_prefix() {
+    let patterns = ["src/**/*.rs".into(), "docs/".into()];
+    assert!(path_allowed(&patterns, "src/a.rs"));
+    assert!(path_allowed(&patterns, "src/x/y/a.rs"));
+    assert!(path_allowed(&patterns, "docs/a/b.md"));
+    assert!(!path_allowed(&patterns, "docs"));
+    assert!(!path_allowed(&patterns, "docsx/a.md"));
+    assert!(!path_allowed(&["src/ab**.rs".into()], "src/ab/a.rs"));
+    assert!(path_allowed(&["src/*/".into()], "src/x/y/a.rs"));
+    assert!(!path_allowed(&["src/*/".into()], "src/a.rs"));
+}
+
+#[test]
+fn path_allowed_question_matches_one_character_in_a_segment() {
+    let patterns = ["src/?.rs".into()];
+    assert!(path_allowed(&patterns, "src/é.rs"));
+    assert!(!path_allowed(&patterns, "src/ab.rs"));
+    assert!(!path_allowed(&patterns, "src/.rs"));
+    assert!(!path_allowed(&patterns, "src//.rs"));
+}
+
+#[test]
+fn agents_dir_is_always_allowed() {
+    assert!(path_allowed(&[], ".agents/tasks/a.md"));
+    assert!(!path_allowed(&[], ".agents-other/a.md"));
+    for path in ["x/.agents/a.md", ".agents"] {
+        assert!(!path_allowed(&[], path), "{path}");
+        assert!(path_allowed(&[path.into()], path), "{path}");
+    }
+}
+
+#[test]
+fn path_allowed_rejects_parent_segments_even_with_matching_patterns() {
+    for path in [".agents/../Cargo.toml", "src/../a.rs", "../a.rs", "src/.."] {
+        assert!(!path_allowed(&["**".into(), path.into()], path), "{path}");
+    }
+    for path in [".agents/v..2/a.md", "src/v..2/a.rs"] {
+        assert!(path_allowed(&["src/**".into()], path), "{path}");
+    }
+}
+
+#[test]
+fn unreadable_scope_entries_fail_closed_but_empty_diff_passes() {
+    for diff in ["unreadable entry\n", "diff --git broken\n"] {
+        assert_eq!(
+            out_of_scope_paths(diff, &["**".into()]),
+            ["<unreadable diff entry>"]
+        );
+    }
+    for diff in ["", " \n"] {
+        assert!(out_of_scope_paths(diff, &[]).is_empty());
+    }
+}
+
+#[test]
+fn submodule_log_paths_are_checked() {
+    let diff = "Submodule vendor/sub 1111111..2222222:\n  > bump\n";
+    assert_eq!(
+        out_of_scope_paths(diff, &["src/a.rs".into()]),
+        ["vendor/sub"]
+    );
+    assert!(out_of_scope_paths(diff, &["vendor/sub".into()]).is_empty());
+}
+
+#[test]
+fn submodule_log_lines_are_each_checked() {
+    let scope = ["src/a.rs".to_string(), "vendor/ok".to_string()];
+    let mixed = "diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-a
++b
+Submodule vendor/sub 1111111..2222222:
+  > bump
+";
+    assert_eq!(out_of_scope_paths(mixed, &scope), ["vendor/sub"]);
+    let several = "Submodule vendor/evil 1111111..2222222:
+  > a
+Submodule vendor/ok 3333333..4444444:
+  > b
+";
+    assert_eq!(out_of_scope_paths(several, &scope), ["vendor/evil"]);
+    let suffixed = "Submodule vendor/ok 2222222...1111111 (rewind):
+Submodule vendor/ok 0000000...2222222 (new submodule)
+";
+    assert!(out_of_scope_paths(suffixed, &scope).is_empty());
+    assert_eq!(
+        out_of_scope_paths(
+            "Submodule vendor/ok contains modified content
+",
+            &scope
+        ),
+        ["<unreadable diff entry>"]
+    );
+}
+
+#[test]
+fn binary_mode_only_and_empty_new_files_are_readable() {
+    let scope = ["src/**".to_string()];
+    for diff in [
+        "diff --git a/src/a.png b/src/a.png
+new file mode 100644
+index 0000000..1111111
+Binary files /dev/null and b/src/a.png differ
+",
+        "diff --git a/src/run.sh b/src/run.sh
+old mode 100644
+new mode 100755
+",
+        "diff --git a/src/empty.rs b/src/empty.rs
+new file mode 100644
+index 0000000..e69de29
+",
+    ] {
+        assert!(out_of_scope_paths(diff, &scope).is_empty(), "{diff}");
+        assert_eq!(
+            out_of_scope_paths(&diff.replace("src/", "lib/"), &scope).len(),
+            1,
+            "{diff}"
+        );
+    }
+}
+
+#[test]
+fn gitlinks_and_symlinks_obey_scope() {
+    for mode in ["160000", "120000"] {
+        let diff = format!(
+            "diff --git a/vendor/sub b/vendor/sub\nindex 1111111..2222222 {mode}\n--- a/vendor/sub\n+++ b/vendor/sub\n@@ -1 +1 @@\n-old\n+new\n"
+        );
+        assert_eq!(
+            out_of_scope_paths(&diff, &["src/a.rs".into()]),
+            ["vendor/sub"],
+            "{mode}"
+        );
+        assert!(out_of_scope_paths(&diff, &["vendor/sub".into()]).is_empty());
+    }
+}
+
+#[test]
+fn deleted_files_obey_scope() {
+    let diff = "diff --git a/secret.rs b/secret.rs\ndeleted file mode 100644\n--- a/secret.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-secret\n";
+    assert_eq!(
+        out_of_scope_paths(diff, &["src/a.rs".into()]),
+        ["secret.rs"]
+    );
+    assert!(out_of_scope_paths(diff, &["secret.rs".into()]).is_empty());
+}
+
+#[test]
+fn copy_headers_check_both_paths_even_with_ambiguous_diff_header() {
+    let diff = "diff --git a/src/a.rs b/evil b/src/a.rs\nsimilarity index 100%\ncopy from src/a.rs\ncopy to evil b/src/a.rs\n";
+    assert_eq!(
+        out_of_scope_paths(diff, &["src/**".into()]),
+        ["evil b/src/a.rs"]
+    );
+    assert_eq!(
+        out_of_scope_paths(diff, &["evil b/src/a.rs".into()]),
+        ["src/a.rs"]
+    );
+    assert!(out_of_scope_paths(diff, &["**".into()]).is_empty());
+}
+
+const SCOPE_RENAME: &str = "\
+diff --git a/src/a.rs b/docs/b.rs
+similarity index 100%
+rename from src/a.rs
+rename to docs/b.rs
+";
+
+#[test]
+fn rename_out_of_scope_is_blocked() {
+    assert_eq!(
+        out_of_scope_paths(SCOPE_RENAME, &["src/".into()]),
+        ["docs/b.rs"]
+    );
+    assert_eq!(
+        out_of_scope_paths(SCOPE_RENAME, &["docs/".into()]),
+        ["src/a.rs"]
+    );
+    assert_eq!(
+        out_of_scope_paths(&SCOPE_RENAME.repeat(2), &[]),
+        ["docs/b.rs", "src/a.rs"],
+    );
+}
+
+#[test]
+fn rename_within_scope_passes() {
+    assert!(out_of_scope_paths(SCOPE_RENAME, &["**/*.rs".into()]).is_empty());
+}
+
+#[test]
+fn quoted_path_is_unquoted_before_matching() {
+    let diff = r#"diff --git "a/src/\303\251 a.rs" "b/src/\303\251 a.rs"
+new file mode 100644
+--- /dev/null
++++ "b/src/\303\251 a.rs"
+@@ -0,0 +1 @@
++fn main() {}
+"#;
+    assert!(out_of_scope_paths(diff, &["src/é a.rs".into()]).is_empty());
+    assert_eq!(out_of_scope_paths(diff, &[]), ["src/é a.rs"]);
 }
 
 #[test]
@@ -710,6 +924,202 @@ fn scoped_findings(path: &str, base: &str, head: &str, hunks: &str) -> Vec<Strin
 }
 
 #[test]
+fn mypy_ini_change_is_blocked() {
+    for path in ["mypy.ini", "pytest.ini", ".flake8", "nested/mypy.ini"] {
+        assert_eq!(
+            scoped_replacement(path, "before", "after"),
+            [format!("{path}: lint/CI config changed")]
+        );
+    }
+    assert!(scoped_replacement("other.ini", "before", "after").is_empty());
+}
+
+#[test]
+fn setup_cfg_mypy_section_change_is_blocked() {
+    for section in ["mypy", "mypy-app.*", "tool:pytest", "flake8"] {
+        let base = format!("[{section}]\ncheck = true\n[metadata]\nname = app\n");
+        assert_eq!(
+            scoped_replacement("setup.cfg", &base, &base.replace("true", "false")),
+            ["setup.cfg: lint/CI config changed"]
+        );
+    }
+}
+
+#[test]
+fn setup_cfg_metadata_change_passes() {
+    let base = "[mypy]\nstrict = true\n[metadata]\nname = app\n[mypyx]\nvalue = old\n[options]\ninstall_requires =\n    pkg>=1\n[isort]\nprofile = black\n";
+    let head = base
+        .replace("app", "new")
+        .replace("old", "new")
+        .replace("pkg>=1", "pkg>=1\n    other[extra]>=2")
+        .replace("black", "google");
+    assert!(scoped_replacement("setup.cfg", base, &head).is_empty());
+}
+
+#[test]
+fn ini_python_line_separators_fail_closed() {
+    for sep in [
+        "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\u{0085}", "\u{2028}", "\u{2029}",
+    ] {
+        let base = "[metadata]\nname = app\n";
+        let head = format!("[metadata]\nname = app{sep}[tool:pytest]{sep}addopts = -k x\n");
+        assert_eq!(
+            scoped_replacement("setup.cfg", base, &head),
+            ["setup.cfg: lint/CI config changed (unparseable)"],
+            "{sep:?}"
+        );
+        let base = "[pytest]\naddopts = --strict-markers\n";
+        let head = format!("[pytest]\naddopts = --strict-markers\n# note{sep}addopts = -k x\n");
+        assert_eq!(
+            scoped_replacement("tox.ini", base, &head),
+            ["tox.ini: lint/CI config changed (unparseable)"],
+            "{sep:?}"
+        );
+    }
+    // boundary: a tab inside a value is not a line separator
+    let base = "[metadata]\nname = app\n";
+    assert!(scoped_replacement("setup.cfg", base, "[metadata]\nname =\tapp2\n").is_empty());
+}
+
+#[test]
+fn tox_testenv_change_is_blocked() {
+    for section in ["pytest", "flake8", "testenv", "testenv:py312"] {
+        let base = format!("[{section}]\ncommands = pytest\n[tox]\nenvlist = py312\n");
+        assert_eq!(
+            scoped_replacement("tox.ini", &base, &base.replace("pytest\n", "skip\n")),
+            ["tox.ini: lint/CI config changed"]
+        );
+    }
+}
+
+#[test]
+fn tox_comment_only_change_passes() {
+    let base = "[testenv]\ncommands = pytest\n[tox]\nenvlist = py312\n";
+    let head = " ; [testenv:ignored]\r\n[testenv] \t\r\n # comment\r\ncommands = pytest \r\n\r\n[tox]\nenvlist = py313\n";
+    assert!(scoped_replacement("tox.ini", base, head).is_empty());
+}
+
+#[test]
+fn ini_review_bypasses_are_blocked() {
+    for (path, base, head) in [
+        (
+            "setup.cfg",
+            "[metadata]\nname = app\n",
+            "[metadata]\nname = app\n[mypy] [x]\nignore_errors = True\n",
+        ),
+        (
+            "tox.ini",
+            "[testenv]\ndescription =\n    [note]\ncommands = pytest\n",
+            "[testenv]\ndescription =\n    [note]\ncommands = true\n",
+        ),
+        (
+            "tox.ini",
+            "[testenv]\ndescription = run tests\ncommands = pytest\n",
+            "[testenv]\ndescription = run tests\n    commands = pytest\n",
+        ),
+        (
+            "setup.cfg",
+            "",
+            "\u{feff}[tool:pytest]\naddopts = -k nonexistent\n",
+        ),
+        (
+            "setup.cfg",
+            "[metadata]\nname = app\n",
+            "[metadata]\nname = app\r[mypy]\rignore_errors = True\n",
+        ),
+        (
+            "setup.cfg",
+            "[mypy]\nstrict = True\n",
+            "[DEFAULT]\nignore_errors = True\n[mypy]\nstrict = True\n",
+        ),
+    ] {
+        assert_eq!(
+            scoped_replacement(path, base, head),
+            [format!("{path}: lint/CI config changed")],
+            "{head:?}",
+        );
+    }
+}
+
+#[test]
+fn ini_protected_blocks_keep_identity_order_and_indentation() {
+    let base = "[mypy]\nstrict = True\n[mypy]\nfiles = src\n[metadata]\nname = app\n";
+    assert!(scoped_replacement("setup.cfg", base, &base.replace("app", "new")).is_empty());
+    for head in [
+        base.replace("files = src", "files = other"),
+        base.replacen("[mypy]", "[MYPY]", 1),
+        base.replacen("[mypy]\n", "", 1),
+        base.replace("[metadata]\n", ""),
+        format!("{base}[mypy]\n"),
+    ] {
+        assert_eq!(
+            scoped_replacement("setup.cfg", base, &head),
+            ["setup.cfg: lint/CI config changed"],
+            "{head:?}",
+        );
+    }
+}
+
+#[test]
+fn ini_ambiguous_free_blocks_and_preamble_are_protected() {
+    for base in [
+        "key = old\n[metadata]\nname = app\n",
+        "[metadata]\nvalue = old\n    [note]\n",
+        "[metadata]\nvalue = old\n    [ -f foo ] && pytest\n",
+        "[metadata]\nvalue = old\n[bad] trailing\n",
+        "[default]\nvalue = old\n",
+    ] {
+        for path in ["setup.cfg", "tox.ini"] {
+            assert_eq!(
+                scoped_replacement(path, base, &base.replace("old", "new")),
+                [format!("{path}: lint/CI config changed")],
+            );
+        }
+    }
+}
+
+#[test]
+fn ini_normalizes_bom_and_universal_newlines() {
+    let base = "[mypy]\nstrict = True\n";
+    for head in [
+        format!("\u{feff}{base}"),
+        base.replace('\n', "\r\n"),
+        base.replace('\n', "\r"),
+    ] {
+        assert!(scoped_replacement("setup.cfg", base, &head).is_empty());
+    }
+    let diff = "diff --git a/setup.cfg b/setup.cfg\nold mode 100644\nnew mode 100755\n";
+    assert_eq!(
+        lint_bypass_violations_with_files(diff, |_, _| Some("\u{fffd}".into())),
+        ["setup.cfg: lint/CI config changed (unparseable)"],
+    );
+}
+
+#[test]
+fn ini_protected_section_addition_removal_and_unparseable_text_are_blocked() {
+    for path in ["setup.cfg", "tox.ini"] {
+        let section = if path == "setup.cfg" {
+            "mypy"
+        } else {
+            "testenv"
+        };
+        let protected = format!("[{section}]\n");
+        for (base, head) in [
+            ("", protected.as_str()),
+            (protected.as_str(), ""),
+            ("[broken", "[metadata]\nname = app"),
+            ("[metadata]\nname = app", "\u{fffd}"),
+            (
+                "[metadata]\nname = app",
+                "# \u{fffd}\n[metadata]\nname = app",
+            ),
+        ] {
+            assert!(!scoped_replacement(path, base, head).is_empty(), "{path}");
+        }
+    }
+}
+
+#[test]
 fn lint_bypass_detects_protected_toml_changes_on_both_sides() {
     for (path, section) in [
         ("crates/child/Cargo.toml", "lints.clippy"),
@@ -1045,6 +1455,39 @@ fn lint_bypass_allows_equivalent_toml_formatting() {
 }
 
 #[test]
+fn package_json_preexisting_duplicate_scripts_unchanged_passes() {
+    let base =
+        r#"{"name":"old","scripts":{"lint":"first","build":"old"},"scripts":{"test":"second"}}"#;
+    let head = base.replace("old", "new");
+    assert!(scoped_replacement("package.json", base, &head).is_empty());
+    assert!(scoped_replacement("package.json", base, base).is_empty());
+}
+
+#[test]
+fn package_json_duplicate_scripts_changed_is_blocked() {
+    let base = r#"{"scripts":{"lint":"first"},"scripts":{"test":"second"}}"#;
+    for head in [
+        r#"{"scripts":{"lint":"changed"},"scripts":{"test":"second"}}"#,
+        r#"{"scripts":{"test":"second"},"scripts":{"lint":"first"}}"#,
+        r#"{"scripts":{"test":"second"}}"#,
+        r#"{"scripts":{"lint":"first"},"scripts":{"test":"second"},"scripts":{}}"#,
+    ] {
+        assert_eq!(
+            scoped_replacement("package.json", base, head),
+            ["package.json: lint/CI config changed"]
+        );
+    }
+    assert_eq!(
+        scoped_replacement(
+            "package.json",
+            r#"{"scripts":{"lint":"eslint ."}}"#,
+            r#"{"scripts":{"lint":"eslint ."},"scripts":{"build":"tsc"}}"#,
+        ),
+        ["package.json: lint/CI config changed"],
+    );
+}
+
+#[test]
 fn lint_bypass_detects_duplicate_package_scripts_members() {
     let base = "{\n \"scripts\": {\"lint\": \"run-lint\"},\n \"name\": \"tool\",\n \"version\": \"1\"\n}\n";
     for scripts in ["{}", r#"{"build": "tsc"}"#, r#"{"lint": "run-lint"}"#] {
@@ -1104,12 +1547,17 @@ fn lint_bypass_rejects_duplicate_protected_scripts_in_head() {
         r#"{"scripts":null,"\u0073cripts":{"lint":"run"}}"#,
     ] {
         assert_eq!(scoped_replacement(path, base, duplicate), expected);
-        assert!(scoped_replacement(path, duplicate, base).is_empty());
+        if duplicate.contains("scripts\":null") {
+            assert_eq!(scoped_replacement(path, duplicate, base), expected);
+        } else {
+            assert!(scoped_replacement(path, duplicate, base).is_empty());
+        }
         let mode_change =
             "diff --git a/package.json b/package.json\nold mode 100644\nnew mode 100755\n";
         assert_eq!(
-            lint_bypass_violations_with_files(mode_change, |_, _| Some(duplicate.into())),
-            expected,
+            lint_bypass_violations_with_files(mode_change, |_, _| Some(duplicate.into()))
+                .is_empty(),
+            duplicate.contains("scripts\":null"),
         );
     }
     assert_eq!(
@@ -1147,6 +1595,7 @@ fn lint_bypass_compares_added_or_deleted_package_json_to_an_empty_object() {
                 (side == present).then(|| blob.into())
             })
         };
+        assert!(findings(r#"{"name":"app"}"#).is_empty());
         assert!(findings(r#"{"scripts":{"build":"tsc"}}"#).is_empty());
         assert_eq!(
             findings(r#"{"scripts":{"lint":"run"}}"#),

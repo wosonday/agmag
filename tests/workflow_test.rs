@@ -140,6 +140,7 @@ struct WfGit {
     diff: RefCell<String>,
     head: RefCell<String>,
     head_on_clean_check: RefCell<Option<String>>,
+    on_files_at_rev: Option<Box<dyn Fn() -> Result<()>>>,
     outside: RefCell<Result<Vec<String>, String>>,
     files_at_head: RefCell<HashMap<String, String>>,
     files_at_base: RefCell<HashMap<String, String>>,
@@ -155,6 +156,7 @@ impl Default for WfGit {
             diff: RefCell::new(String::new()),
             head: RefCell::new(WORKFLOW_BASE_SHA.into()),
             head_on_clean_check: RefCell::new(None),
+            on_files_at_rev: None,
             outside: RefCell::new(Ok(vec!["src/lib.rs".into()])),
             files_at_head: RefCell::new(HashMap::new()),
             files_at_base: RefCell::new(HashMap::new()),
@@ -170,6 +172,9 @@ impl Git for WfGit {
         Ok(true)
     }
     fn files_at_rev(&self, _: &str, _: &str) -> Result<Vec<String>> {
+        if let Some(on_files_at_rev) = &self.on_files_at_rev {
+            on_files_at_rev()?;
+        }
         Ok(self.files_at_head.borrow().keys().cloned().collect())
     }
     fn head(&self, _cwd: &str) -> Result<String> {
@@ -500,6 +505,86 @@ fn submit_refuses_unknown_skill_or_missing_ref() -> Result<()> {
             "nothing recorded on refusal"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn submit_rejects_underpowered_snc_without_writing_run() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    task_file(repo.path(), "snc: 0/0/2\ntier: fast\n");
+    let store = Store::open_in_memory()?;
+    let err = submit(
+        &store,
+        &Config::builtin(),
+        &WfGit::default(),
+        &request(repo.path()),
+        &USER,
+        "ceo",
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().starts_with("brief check failed:\n"),
+        "{err}"
+    );
+    assert!(store.task_run("abc")?.is_none());
+    assert!(action_kinds(&store).is_empty());
+    Ok(())
+}
+
+#[test]
+fn submit_snc_uses_resolved_tier() -> Result<()> {
+    for (text, explicit, expected) in [
+        ("snc: 0/0/2\ntier: fast", Some("strong"), "strong"),
+        ("snc: 0/0/2\ntier: strong", None, "strong"),
+        ("snc: 1/0/0", None, "fast"),
+        ("tier: mid\ngate: git --version\nskills: none", None, "mid"),
+    ] {
+        let repo = tempfile::tempdir()?;
+        task_file(repo.path(), text);
+        let store = Store::open_in_memory()?;
+        let mut req = request(repo.path());
+        req.tier = explicit.map(str::to_string);
+        let row = submit(
+            &store,
+            &Config::builtin(),
+            &WfGit::default(),
+            &req,
+            &USER,
+            "ceo",
+            1,
+        )?;
+        assert_eq!(row.tier, expected);
+        assert_eq!(store.task_run("abc")?, Some(row));
+    }
+    Ok(())
+}
+
+#[test]
+fn submit_strict_requires_task_file_and_complete_brief() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let mut cfg = Config::builtin();
+    cfg.workflow.strict_brief = true;
+    let store = Store::open_in_memory()?;
+    let req = request(repo.path());
+    let git = WfGit::default();
+    let err = submit(&store, &cfg, &git, &req, &USER, "ceo", 1).unwrap_err();
+    assert_eq!(err.to_string(), "brief check failed: no task file");
+    task_file(repo.path(), "tier: mid");
+    let err = submit(&store, &cfg, &git, &req, &USER, "ceo", 1).unwrap_err();
+    assert!(
+        err.to_string().contains("missing required field goal:"),
+        "{err}"
+    );
+    assert!(store.task_run("abc")?.is_none());
+    task_file(
+        repo.path(),
+        "\u{feff}task_id: abc\r\nowner: ceo\r\ntier: mid\r\nphase: implementation\r\nwork_type: feature\r\nponytail: full\r\nskills: none\r\nskill_refs: none\r\nfiles_allowed: src/\r\ngoal: x\r\nout_of_scope: other\r\nverify: git --version\r\n",
+    );
+    assert_eq!(
+        submit(&store, &cfg, &git, &req, &USER, "ceo", 1)?.tier,
+        "mid"
+    );
     Ok(())
 }
 
@@ -1334,7 +1419,7 @@ fn attention_notifies_manager_but_never_sends_to_user() -> Result<()> {
 }
 
 struct GateFixture {
-    store: Store,
+    store: Rc<Store>,
     cfg: Config,
     git: WfGit,
     hc: WfHc,
@@ -1346,6 +1431,10 @@ struct GateFixture {
 
 impl GateFixture {
     fn new(tier: &str, app: &str) -> Result<Self> {
+        Self::with_brief(tier, app, None)
+    }
+
+    fn with_brief(tier: &str, app: &str, brief: Option<&str>) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let store = Store::open_in_memory()?;
         let cfg = Config::builtin();
@@ -1354,12 +1443,15 @@ impl GateFixture {
             apps: HashMap::from([(format!("worker-{tier}"), app.into())]),
             ..Default::default()
         };
+        if let Some(brief) = brief {
+            task_file(root.path(), brief);
+        }
         let mut row = queued(&store, &cfg, &git, root.path(), "abc")?;
         row.tier = tier.into();
         assert!(store.cas_task_run(&row, "queued")?);
         let gate = FakeGate::default();
         let mut f = Self {
-            store,
+            store: Rc::new(store),
             cfg,
             git,
             hc,
@@ -1447,6 +1539,41 @@ fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
             .join(".agents/.runtime/audit/abc.json")
             .exists()
     );
+    Ok(())
+}
+
+#[test]
+fn lost_cas_stores_no_receipt_and_no_export() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_gate()?;
+    let store = Rc::clone(&f.store);
+    f.git.on_files_at_rev = Some(Box::new(move || {
+        assert!(store.conn().is_autocommit());
+        let mut row = store.task_run("abc")?.unwrap();
+        row.state = "cancelled".into();
+        assert!(store.cas_task_run(&row, "gate_checking")?);
+        Ok(())
+    }));
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "cancelled");
+    assert_eq!(row.attempt, 0, "passing gate must lose the run CAS");
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.store.audit_receipt("abc")?, None);
+    let actions: i64 = f.store.conn().query_row(
+        "SELECT count(*) FROM actions WHERE kind IN ('workflow_gate', 'workflow_error')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(actions, 0);
+    for cwd in [&row.repo_cwd, &row.worktree_path] {
+        assert!(
+            !Path::new(cwd)
+                .join(".agents/.runtime/audit/abc.json")
+                .exists()
+        );
+    }
     Ok(())
 }
 
@@ -1641,6 +1768,7 @@ fn eslint_disable_blocked_with_zero_llm_tokens() -> Result<()> {
 #[test]
 fn block_lint_bypass_false_skips_scan() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
+    assert_eq!(f.row()?.files_allowed, None);
     f.cfg.workflow.block_lint_bypass = false;
     f.cfg.workflow.require_commit_prefix = true;
     f.git.diff.replace(LINT_BYPASS_DIFF.into());
@@ -1654,6 +1782,63 @@ fn block_lint_bypass_false_skips_scan() -> Result<()> {
     assert_eq!(f.gate.starts(), 1);
     assert_eq!(f.row()?.state, "reviewing");
     assert!(!f.store.audit_receipt("abc")?.unwrap().guard_ok);
+    Ok(())
+}
+
+#[test]
+fn gate_blocks_paths_outside_submitted_scope_even_without_lint_guard() -> Result<()> {
+    for guard_enabled in [true, false] {
+        let mut f = GateFixture::with_brief("fast", "opencode", Some("files_allowed: src/a.rs"))?;
+        f.cfg.workflow.block_lint_bypass = guard_enabled;
+        assert_eq!(f.row()?.files_allowed.as_deref(), Some("src/a.rs"));
+        std::fs::write(
+            f.row()?.task_file.unwrap(),
+            "files_allowed: src/a.rs, src/b.rs",
+        )?;
+        f.git
+            .diff
+            .replace("diff --git a/src/b.rs b/src/b.rs\n".into());
+        f.enter_gate()?;
+        f.tick()?;
+        assert_eq!(f.gate.starts(), 0);
+        assert_eq!(
+            f.row()?.last_error.as_deref(),
+            Some("files outside files_allowed:\nsrc/b.rs"),
+        );
+        assert!(f.store.audit_receipt("abc")?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_runs_command_for_paths_inside_submitted_scope() -> Result<()> {
+    let mut f = GateFixture::with_brief(
+        "fast",
+        "opencode",
+        Some("files_allowed: src/a.rs, , docs/,"),
+    )?;
+    assert_eq!(f.row()?.files_allowed.as_deref(), Some("src/a.rs, docs/"));
+    f.git
+        .diff
+        .replace("diff --git a/src/a.rs b/src/a.rs\n".into());
+    f.pass_gate()?;
+    assert_eq!(f.gate.starts(), 1);
+    assert_eq!(f.row()?.state, "reviewing");
+    Ok(())
+}
+
+#[test]
+fn submit_rejects_invalid_files_allowed_without_writing_run() -> Result<()> {
+    for pattern in ["../a.rs", ",", "C:src/a.rs"] {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let git = WfGit::default();
+        task_file(root.path(), &format!("files_allowed: {pattern}"));
+        let err = queued(&store, &cfg, &git, root.path(), "abc").unwrap_err();
+        assert!(err.to_string().contains("files_allowed"), "{err:#}");
+        assert!(store.task_run("abc")?.is_none());
+    }
     Ok(())
 }
 

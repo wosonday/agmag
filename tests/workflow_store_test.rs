@@ -1,4 +1,4 @@
-use agmag::store::{MessageRow, Store, TaskRun};
+use agmag::store::{MessageRow, SCHEMA_VERSION, Store, TaskRun};
 
 #[test]
 fn audit_receipt_migrates_v9_and_round_trips() -> anyhow::Result<()> {
@@ -6,20 +6,26 @@ fn audit_receipt_migrates_v9_and_round_trips() -> anyhow::Result<()> {
 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store.db");
+    let row = TaskRun {
+        files_allowed: None,
+        ..run("abc")
+    };
     {
         let store = Store::open(&path)?;
-        store.insert_task_run(&run("abc"))?;
-        store
-            .conn()
-            .execute_batch("DROP TABLE IF EXISTS audit_receipts; PRAGMA user_version = 9;")?;
+        store.insert_task_run(&row)?;
+        store.conn().execute_batch(
+            "DROP TABLE IF EXISTS audit_receipts;
+             ALTER TABLE task_runs DROP COLUMN files_allowed;
+             PRAGMA user_version = 9;",
+        )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.task_run("abc")?, Some(run("abc")));
+    assert_eq!(store.task_run("abc")?, Some(row));
     assert_eq!(
         store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        10
+        SCHEMA_VERSION
     );
     assert_eq!(store.audit_receipt("abc")?, None);
     let mut receipt = AuditReceipt {
@@ -76,6 +82,7 @@ fn run(task_id: &str) -> TaskRun {
         docs_done: false,
         review_ref: None,
         branch_entry: None,
+        files_allowed: Some("src/, tests/*.rs".into()),
     }
 }
 
@@ -129,8 +136,9 @@ fn task_runs_active_only_filters_final_states() -> anyhow::Result<()> {
 #[test]
 fn cas_updates_only_when_state_matches() -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;
-    store.insert_task_run(&run("abc"))?;
-    // Every mutable column differs, including clearing every nullable column.
+    let row = run("abc");
+    store.insert_task_run(&row)?;
+    // Clear the nullable stage columns while preserving the scope captured at submit.
     let changed = TaskRun {
         task_id: "abc".into(),
         state: "spawning".into(),
@@ -138,11 +146,15 @@ fn cas_updates_only_when_state_matches() -> anyhow::Result<()> {
         ..Default::default()
     };
     assert!(store.cas_task_run(&changed, "queued")?);
-    assert_eq!(store.task_run("abc")?, Some(changed.clone()));
+    let expected = TaskRun {
+        files_allowed: row.files_allowed,
+        ..changed
+    };
+    assert_eq!(store.task_run("abc")?, Some(expected.clone()));
     let mut stale = run("abc");
     stale.state = "cancelled".into();
     assert!(!store.cas_task_run(&stale, "queued")?);
-    assert_eq!(store.task_run("abc")?, Some(changed));
+    assert_eq!(store.task_run("abc")?, Some(expected));
     assert!(!store.cas_task_run(&run("missing"), "queued")?);
     Ok(())
 }

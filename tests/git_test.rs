@@ -328,6 +328,56 @@ fn diff_since_unquotes_non_ascii_and_splits_renames() -> anyhow::Result<()> {
 }
 
 #[test]
+fn diff_since_keeps_gitlinks_visible_despite_submodule_config() -> anyhow::Result<()> {
+    use agmag::workflow::gate::out_of_scope_paths;
+
+    let tmp = repo()?;
+    let d = tmp.path();
+    let cwd = d.to_string_lossy();
+    let first = GitCli.head(&cwd)?;
+    git(d, &["commit", "--allow-empty", "-qm", "second target"]);
+    let second = GitCli.head(&cwd)?;
+    git(
+        d,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{first},vendor/sub"),
+        ],
+    );
+    git(d, &["commit", "-qm", "add gitlink"]);
+    let base = GitCli.head(&cwd)?;
+    git(
+        d,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{second},vendor/sub"),
+        ],
+    );
+    git(d, &["commit", "-qm", "bump gitlink"]);
+    for ignore in ["none", "all"] {
+        git(d, &["config", "diff.submodule", "log"]);
+        git(d, &["config", "diff.ignoreSubmodules", ignore]);
+        let diff = GitCli.diff_since(&cwd, &base)?;
+        assert!(
+            diff.contains("diff --git a/vendor/sub b/vendor/sub"),
+            "{diff}"
+        );
+        assert!(diff.contains("160000"), "{diff}");
+        assert_eq!(
+            out_of_scope_paths(&diff, &["src/a.rs".into()]),
+            ["vendor/sub"],
+            "{ignore}: {diff}"
+        );
+        assert!(out_of_scope_paths(&diff, &["vendor/sub".into()]).is_empty());
+    }
+    assert!(GitCli.diff_since(&cwd, "HEAD")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn current_branch_of_missing_dir_errs() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let missing = tmp.path().join("no-such-dir");

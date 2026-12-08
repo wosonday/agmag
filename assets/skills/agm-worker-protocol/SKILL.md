@@ -15,11 +15,19 @@ another worktree or the main checkout.
 ## Do the work
 
 - Make the smallest complete change the task asks for, with its tests.
+- If the brief has `files_allowed:`, change only paths it allows and paths under `.agents/`. The gate rejects
+  changes outside that scope.
 - Commit on the branch in your brief.
 - Run the gate command from your brief before reporting.
-- Do not bypass lint or tests in any toolchain: no `eslint-disable`, `@ts-ignore`, `@ts-nocheck`, `#[allow(...)]`
-  added to silence a warning, `#[ignore]` on a failing test; do not edit linter config (ESLint config, `clippy.toml`,
-  `[lints]` in `Cargo.toml`).
+- Keep lint and tests enabled. Do not add `eslint-disable`, `@ts-ignore`, or `@ts-nocheck` in JS/TS, or
+  `# noqa`, `# type: ignore`, `# pyright: ignore`, or `# pylint: disable` in Python. In Rust, do not add
+  `#[allow(...)]`, `#[expect(...)]`, `#![allow(...)]`, or `cfg_attr(..., allow(...))` to silence warnings,
+  or `#[ignore]` to skip a failing test.
+- Keep protected config intact. This includes `[tool.ruff]`, `[tool.mypy]`, `[tool.pyright]`, and `[tool.pytest]`
+  in `pyproject.toml`, `[lints]` and `[workspace.lints]` in `Cargo.toml`, and the `lint`, `typecheck`, `test`,
+  `verify`, and `check` scripts in `package.json`. It also covers ESLint config, `.github/workflows/*`,
+  `tsconfig*`, `ruff.toml`, `rustfmt.toml`, `clippy.toml`, `mypy.ini`, `pytest.ini`, `.flake8`, and the protected
+  lint and test sections in `setup.cfg` and `tox.ini`.
 
 ## Report
 

@@ -3785,6 +3785,43 @@ fn queued_run_waits_while_provider_blocked() -> Result<()> {
 }
 
 #[test]
+fn stale_quota_wait_logs_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open_in_memory()?;
+    let mut cfg = common::provider_block_config();
+    cfg.policy.block_on_stale_quota = true;
+    cfg.policy.quota_stale_min = 2;
+    let git = WfGit::default();
+    let hc = WfHc::default();
+    task_file(root.path(), "tier: mid\n");
+    let row = queued(&store, &cfg, &git, root.path(), "abc")?;
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    common::seed_provider_block(&store, 60_000)?;
+    common::insert_provider_quota(&store, 60_001, 10.0)?;
+
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 240_000)?;
+    let first = store.task_run("abc")?.unwrap();
+    assert_eq!(first.state, "spawning");
+    let reason = first.last_error.expect("stale quota must record a wait");
+    assert!(reason.contains("stale or missing"), "{reason}");
+
+    engine.tick(&store, &cfg, &hc, &git, 300_000)?;
+    let second = store.task_run("abc")?.unwrap();
+    assert_eq!(second.state, "spawning");
+    assert_eq!(second.last_error.as_deref(), Some(reason.as_str()));
+    assert!(hc.runs.borrow().is_empty());
+    assert_eq!(
+        action_kinds(&store)
+            .iter()
+            .filter(|kind| *kind == "workflow_wait")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn run_spawns_after_block_lifts() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::open_in_memory()?;

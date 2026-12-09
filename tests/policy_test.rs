@@ -1,6 +1,6 @@
 mod common;
 
-use agmag::config::Config;
+use agmag::config::{Config, TemplateCfg};
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
 use agmag::policy::{self, spawn_blocked_by_budget, task_tokens, validate_budget};
 use agmag::store::{BudgetRow, Store, TerminalRow};
@@ -175,6 +175,200 @@ fn provider_block_reports_reason() -> Result<()> {
 
     insert_provider_quota(&store, now + 1, 95.0)?;
     assert!(policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now + 1)?.is_some());
+    Ok(())
+}
+
+const CODEX_SCOPE: &str = "provider:codex:10080";
+const QUOTA_NOW: i64 = 1_800_000_000_000;
+
+fn codex_quota_fixture() -> Result<(Store, Config)> {
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.templates.insert(
+        "worker-mid".into(),
+        TemplateCfg {
+            provider: Some("codex".into()),
+        },
+    );
+    budget(&store, CODEX_SCOPE, "percent", 80.0, 90.0, "block");
+    Ok((store, cfg))
+}
+
+fn insert_codex_quota(
+    store: &Store,
+    observed_ms: i64,
+    used_percent: f64,
+    resets_at_s: i64,
+) -> Result<()> {
+    store.insert_quota(&QuotaSnapshot {
+        provider: "codex".into(),
+        ts_ms: observed_ms,
+        windows: vec![QuotaWindow {
+            window_minutes: 10080,
+            used_percent,
+            resets_at_s,
+        }],
+    })
+}
+
+fn insert_stale_codex_quota(store: &Store, cfg: &Config) -> Result<()> {
+    insert_codex_quota(
+        store,
+        QUOTA_NOW - (cfg.policy.quota_stale_min as i64 + 1) * 60_000,
+        10.0,
+        QUOTA_NOW / 1000 + 86_400,
+    )
+}
+
+#[test]
+fn stale_quota_blocks_template_spawn_when_flag_on() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    insert_stale_codex_quota(&store, &cfg)?;
+    let reason = policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?;
+    assert_eq!(
+        reason.as_deref(),
+        Some(
+            "provider budget provider:codex:10080: quota data is stale or missing and [policy].block_on_stale_quota is on (template worker-mid is blocked)"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_quota_blocks_template_spawn_when_flag_on() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    let reason = policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?
+        .expect("missing quota must block a mapped template");
+    assert!(reason.contains("stale or missing"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn fresh_quota_below_hard_passes_when_flag_on() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    insert_codex_quota(&store, QUOTA_NOW - 60_000, 10.0, QUOTA_NOW / 1000 + 3600)?;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_quota_passes_when_flag_off() -> Result<()> {
+    let (store, cfg) = codex_quota_fixture()?;
+    insert_stale_codex_quota(&store, &cfg)?;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn reset_window_counts_as_fresh() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    insert_codex_quota(&store, QUOTA_NOW - 60_000, 96.0, QUOTA_NOW / 1000 - 1)?;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?,
+        None
+    );
+    assert!(matches!(
+        policy::provider_quota(&store, &cfg, "codex", 10080, QUOTA_NOW)?,
+        policy::ProviderQuota::Fresh(0.0)
+    ));
+    Ok(())
+}
+
+#[test]
+fn stale_quota_never_blocks_managed_successor() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    budget(
+        &store,
+        "provider:claude:300",
+        "percent",
+        80.0,
+        90.0,
+        "block",
+    );
+    store.insert_quota(&QuotaSnapshot {
+        provider: "claude".into(),
+        ts_ms: QUOTA_NOW - (cfg.policy.quota_stale_min as i64 + 1) * 60_000,
+        windows: vec![QuotaWindow {
+            window_minutes: 300,
+            used_percent: 10.0,
+            resets_at_s: QUOTA_NOW / 1000 + 3600,
+        }],
+    })?;
+    insert_stale_codex_quota(&store, &cfg)?;
+    for app in ["claude-code", "codex"] {
+        assert_eq!(
+            policy::successor_blocked(&store, &cfg, app, QUOTA_NOW)?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_block_reason_is_stable() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    insert_stale_codex_quota(&store, &cfg)?;
+    let reason = policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?;
+    assert!(reason.is_some());
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW + 3_600_000)?,
+        reason
+    );
+    Ok(())
+}
+
+#[test]
+fn hard_limit_takes_precedence_over_missing_quota() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    budget(
+        &store,
+        "provider:codex:1000",
+        "percent",
+        80.0,
+        90.0,
+        "block",
+    );
+    insert_codex_quota(&store, QUOTA_NOW, 90.0, QUOTA_NOW / 1000 + 3600)?;
+    let reason = policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?
+        .expect("fresh quota at the hard limit must block");
+    assert!(reason.contains("exceeded the hard limit"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn stale_quota_flag_only_checks_block_budgets_for_the_mapped_provider() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.policy.block_on_stale_quota = true;
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-fast", QUOTA_NOW)?,
+        None
+    );
+    budget(&store, CODEX_SCOPE, "percent", 80.0, 90.0, "notify");
+    budget(
+        &store,
+        "provider:claude:300",
+        "percent",
+        80.0,
+        90.0,
+        "block",
+    );
+    assert_eq!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?,
+        None
+    );
     Ok(())
 }
 

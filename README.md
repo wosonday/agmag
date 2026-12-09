@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.3** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.0** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.10.3
+agm --version                   # agm 0.11.0
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -56,7 +56,7 @@ agm --version                   # agm 0.10.3
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> The database migrates automatically on first run (rolled back on error). Version 0.10.3 uses schema v12: `task_runs` adds nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0`.
+> The database migrates automatically on first run (rolled back on error). Version 0.11.0 keeps schema v12 (introduced in 0.10.3): `task_runs` adds nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0`.
 
 ## 2. Up and running in 1 minute
 
@@ -299,7 +299,8 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm sys` | Live machine load: CPU % with a grid of **every logical core** (`#0 ██████▏░ 76%`, busiest core and idle count on the CPU line), RAM (and swap), every disk (used/free, read/write per second) and each agent's **process tree** (`claude-code`, `codex`, `opencode`, `agy`; desktop apps as `claude-app`, `codex-app`, `agy-app`): process count, RAM, % of machine CPU, plus a **Σ SUM** row. Colored report in three sections (MACHINE · DISKS · AGENTS) opening with a load verdict: green `● OK` (room for more workers), yellow `● BUSY` (CPU or RAM ≥ 60%), red `● HIGH LOAD` (≥ 85%, hold off spawning) and `⚠ <disk> nearly full` at 90%. Each agent keeps its TERMINALS color and gets a RAM-share bar. Takes about 1–1.5 s (CPU % needs two readings, plus a scan of the process table); nothing is stored. `--json` for agents, `NO_COLOR=1` for plain text. `--check` prints `ok` / `ok (warn: …)` / `busy: …`: exit code **0** (warnings included) or **7** when busy; `--samples N` overrides the CPU sample count for one check (CPU is advisory) |
 | `agm tui [--refresh 2]` | Dashboard. The header always shows `cpu · ram · fullest disk` (green < 60%, yellow < 85%, red); `view system` adds the full SYSTEM section, with one colored column per core (`┊ cores ▆▃▆▅▅▅`) |
 | `agm ps [--all]` | herdr-core terminals known to agm |
-| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Headless run records: `start` prints the id and sends the ASSIGN to the parent, `finish` records the authoritative outcome, `agm run show <id>` prints the prompt, messages and the retake hint, `prompt` re-prints the prompt with a note, `cancel --batch` stops a batch before the next worker. `scripts/agm-run.sh one\|tasks\|retake` drives the workers and reports through agm |
+| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Headless run records: `start` prints the id and sends the ASSIGN to the parent, `finish` records the authoritative outcome, `agm run show <id>` prints the prompt, messages and the retake hint, `prompt` re-prints the prompt with a note, `cancel --batch` stops a batch before the next worker. `ls` and `show` print JSON when piped; the others print text unless `--json` is given. `scripts/agm-run.sh one\|tasks\|retake` drives the workers and reports through agm |
+| `agm ratchet report [DIR] [--threshold N] [--json]` | Aggregate `class:` tags in `.agents/reviews/*.md` into pushdown candidates (no database, no Python); default `DIR` is `.agents/reviews`, default threshold `2` |
 | `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Delete old messages and resolved inbox items (user only, `y` confirmation; keeps open inbox items and messages of running runs / active workflow tasks) |
 | `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Inbox; answer an agent's question; dismiss inbox item(s) |
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
@@ -322,6 +323,10 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm hook install` · `agm hook statusline` | Install / run the Claude Code statusline hook |
 
 Global flag: `--json` (default when output is not a terminal).
+
+Since 0.11.0, `agm run ls` and `agm run show` follow that rule: they print JSON when stdout is not a terminal, with or without `--json`. `run start`, `finish`, `cancel`, `prompt` and `check` still print text unless `--json` is given, so `scripts/agm-run.sh` can parse them.
+
+**Ratchet report (0.11.0).** `agm ratchet report [DIR] [--threshold N] [--json]` scans the `*.md` files directly in `DIR` (default `.agents/reviews`) and reports each `class:` tag with its count, high-severity count and list of review files. A class becomes a pushdown candidate at `count >= threshold` (default 2) or when it has `severity: high`/`critical`. The command only reads files — no database, no Python — and matches `ratchet_report.py` field for field. Use it for the downward ratchet loop in [VERIFICATION-LAYERS.md §3](docs/VERIFICATION-LAYERS.md#3-downward-ratchet-gardener-loop--memory-format).
 
 **Workflow recovery (0.10.3).** `agm workflow resume <ID> --extra-round` grants one additional review round when a run stopped at the review cap; without the flag that resume is refused. Other attention reasons still resume without the flag (and ignore it if supplied). `needs_attention` remains a user stop, never automatic progress.
 
@@ -365,7 +370,7 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # har
 
 - **Soft** limit exceeded → an inbox item (and a message to the manager terminal if `manager` is configured).
 - **Hard** limit exceeded → inbox + action (`notify` by default); `agm spawn` for that task is refused.
-- `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). A managed Claude/Codex rotation also waits (`rotation_wait`) instead of requesting a hand-off, because the successor session could not start. Map a template with `[templates."worker-mid"].provider = "codex"`; stale or missing quota data does not block. Inbox text says spawns are blocked. No Codex/Claude session is killed.
+- `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). A managed Claude/Codex rotation also waits (`rotation_wait`) instead of requesting a hand-off, because the successor session could not start. Map a template with `[templates."worker-mid"].provider = "codex"`. By default stale or missing quota data does not block; since 0.11.0, set `[policy].block_on_stale_quota = true` to block template spawns (`agm spawn`, workflow stage spawns and OpenCode rotation successors) when a `block` budget's reading is stale or missing. The block reason is fixed text with no age or timestamp, so a waiting workflow does not rewrite `last_error` on every tick. Managed Claude Code/Codex successors stay exempt: their waits have no deadline, so blocking them on stale quota could stall a rotation forever. To unblock, refresh the quota or turn the key off. Inbox text says spawns are blocked. No Codex/Claude session is killed.
 - Each level fires **once**; dismissing the inbox item doesn't re-trigger it. Codex/Claude are never stopped automatically — only a suggestion in the inbox.
 
 **OpenCode worker rotation** (worker = spawned with `agm spawn` using `--role worker`):
@@ -426,6 +431,7 @@ stats_months = 4                # number of recent calendar months for statistic
 agy_quota_poll_min = 15         # minutes between agy quota reads (`agy --print /usage`); 0 = off
 codex_quota_poll_min = 15       # minutes between Codex quota reads (`codex app-server`); 0 = off
 quota_stale_min = 60            # minutes before quota data is treated as stale (also stale if newer package usage exists)
+block_on_stale_quota = false    # 0.11.0+: also block template spawns on stale/missing quota for a `block` provider budget
 spawn_max_ram_pct = 95          # RAM used % that blocks spawn; omit (None) to disable (1..=100)
 spawn_warn_cpu_pct = 95         # average CPU % that only warns, never blocks; omit (None) to disable
 spawn_cpu_samples = 5           # CPU samples averaged for the warning (1..=30)
@@ -517,6 +523,17 @@ Models without a declared price or context window show `?` — agm never invents
 CI runs on GitHub Actions for every push and pull request. Linux and Windows run `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --no-fail-fast`; a Linux
 harness job runs `python scripts/lint_harness.py` and the markdown/routing pytest suites.
+
+Since 0.11.0, `scripts/agm-run.sh` picks its gates from marker files at the worktree root when `--gates` / `GATE_CMD` is not set:
+
+| Marker | Language | Gates |
+|---|---|---|
+| `Cargo.toml` | rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --offline --no-fail-fast` |
+| `pyproject.toml`, `setup.py`, `setup.cfg` | python | `ruff check .`, `ruff format --check .`, `python3 -m pytest -q` (`AGM_RUN_PYTHON` overrides the interpreter) |
+| `package.json` | node | `npm run --if-present lint`, `npm run --if-present typecheck`, `npm test` |
+| `go.mod` | go | `gofmt -l .` (must print nothing), `go vet ./...`, `go test ./...` |
+
+Every detected language runs in that order and the first failure stops the run, so no commit is made. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate.
 
 ```powershell
 cargo test                                    # ~190 tests

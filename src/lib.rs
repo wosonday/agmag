@@ -8,6 +8,7 @@ pub mod codex_quota;
 pub mod config;
 pub mod correlate;
 pub mod daemon;
+pub mod daemon_ctl;
 pub mod dashboard;
 pub mod gate_cmd;
 pub mod git;

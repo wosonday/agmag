@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +10,7 @@ use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_COND
 use serde::Serialize;
 
 use agmag::config::Config;
+use agmag::daemon_ctl::{self, DaemonPaths, DaemonState, StopOutcome};
 use agmag::gate_cmd::{GatePrecondition, GateRunReq, run_gate};
 use agmag::git::GitCli;
 use agmag::ingest::{Roots, ingest_source};
@@ -110,14 +111,7 @@ enum Cmd {
         kind: Option<String>,
     },
     /// Monitor hc events, scan logs, link terminals, enforce budgets, and rotate workers
-    Daemon {
-        /// Seconds between scans, linking, policy checks, and rotation
-        #[arg(long, default_value_t = 10)]
-        interval: u64,
-        /// Replay hc events from a JSONL file and exit (for debugging)
-        #[arg(long)]
-        replay: Option<PathBuf>,
-    },
+    Daemon(DaemonArgs),
     /// List herdr-core terminals known to agmag
     Ps {
         /// Include finished terminals
@@ -351,6 +345,33 @@ enum Cmd {
     Ratchet {
         #[command(subcommand)]
         cmd: RatchetCmd,
+    },
+}
+
+#[derive(Args)]
+struct DaemonArgs {
+    /// Seconds between scans, linking, policy checks, and rotation
+    #[arg(long, default_value_t = 10)]
+    interval: u64,
+    /// Replay hc events from a JSONL file and exit (for debugging)
+    #[arg(long)]
+    replay: Option<PathBuf>,
+    /// Start the daemon in the background
+    #[arg(long, conflicts_with = "replay")]
+    bg: bool,
+    #[command(subcommand)]
+    cmd: Option<DaemonCmd>,
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Show whether the daemon is running
+    Status,
+    /// Request a graceful stop
+    Stop {
+        /// Seconds to wait before forcing a stop
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
     },
 }
 
@@ -896,6 +917,10 @@ fn run_caller_allowed(cmd: &Cmd) -> bool {
             }
             | Cmd::Mcp { .. }
             | Cmd::Sys { .. }
+            | Cmd::Daemon(DaemonArgs {
+                cmd: Some(DaemonCmd::Status),
+                ..
+            })
             | Cmd::Hook {
                 cmd: HookCmd::Statusline
             }
@@ -914,13 +939,16 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
         anyhow::bail!("headless run {party} may not use '{name}'");
     }
     let home = agm_home();
+    let json = cli.json || !std::io::stdout().is_terminal();
+    if let Cmd::Daemon(args) = &cli.cmd {
+        return run_daemon(&home, args, json);
+    }
     let cfg_path = home.join("providers.toml");
     // Chỉ nạp cấu hình khi lệnh cần: `policy off`, `kill`, `inbox`, `done` phải chạy được cả khi providers.toml hỏng.
     let cfg =
         || Config::load(&cfg_path).with_context(|| format!("đọc cấu hình {}", cfg_path.display()));
     let db_path = home.join("agm.db");
     let store = Store::open(&db_path)?;
-    let json = cli.json || !std::io::stdout().is_terminal();
     // Skills output follows --json only: piped sessions use `resolve` to fill skill_refs with plain paths.
     let explicit_json = cli.json;
     let now = now_ms();
@@ -976,40 +1004,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
         Cmd::Hook {
             cmd: HookCmd::Install,
         } => ops::hook_install(&std::env::current_exe()?),
-        Cmd::Daemon {
-            replay: Some(file), ..
-        } => {
-            let n = ops::daemon_replay(&store, &file, now)?;
-            agmag::correlate::link_all(&store)?;
-            emit(json, &serde_json::json!({ "applied": n }), || {
-                println!("Applied {n} events.")
-            })
-        }
-        Cmd::Daemon {
-            interval,
-            replay: None,
-        } => {
-            let cfg = cfg()?;
-            // Hạn mức agy: gọi `agy --print /usage` thưa và trên luồng riêng; lỗi chỉ cảnh báo.
-            let mut agy_quota = agmag::agy_quota::AgyQuotaPoller::new(
-                cfg.policy.agy_quota_poll_min,
-                std::sync::Arc::new(agmag::agy_quota::fetch_usage),
-            );
-            let mut codex_quota = agmag::codex_quota::CodexQuotaPoller::new(
-                cfg.policy.codex_quota_poll_min,
-                std::sync::Arc::new(agmag::codex_quota::fetch_usage),
-            );
-            let mut opencode_quota = agmag::opencode_quota::OpenCodeQuotaPoller::new(
-                cfg.policy.opencode_quota_poll_min,
-                std::sync::Arc::new(agmag::opencode_quota::fetch_usage),
-            );
-            ops::daemon_loop(&store, &cfg, interval, |s| {
-                scan(s, now_ms() - SCAN_DAYS * DAY_MS)?;
-                agy_quota.tick(s, now_ms())?;
-                codex_quota.tick(s, now_ms())?;
-                opencode_quota.tick(s, now_ms())
-            })
-        }
+        Cmd::Daemon(_) => unreachable!("handled before opening the store"),
         Cmd::Ps { all } => {
             let rows = store.terminals(!all)?;
             emit(json, &rows, || print_terminals(&rows))
@@ -1806,6 +1801,119 @@ fn print_terminals(rows: &[agmag::store::TerminalRow]) {
         ]);
     }
     println!("{t}");
+}
+
+fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
+    let paths = DaemonPaths::new(home);
+    match &args.cmd {
+        Some(DaemonCmd::Status) => return daemon_status(&paths, json),
+        Some(DaemonCmd::Stop { timeout }) => {
+            require_daemon_operator(home, "stop")?;
+            let outcome = daemon_ctl::stop(
+                &paths,
+                std::time::Duration::from_secs(*timeout),
+                &|pid, start_time| {
+                    // TerminateProcess is asynchronous; stop() decides success by the released lock.
+                    agmag::proc::kill_tree(pid, Some(start_time))?;
+                    Ok(())
+                },
+            )?;
+            match outcome {
+                StopOutcome::Graceful => println!("stopped"),
+                StopOutcome::Forced => println!("stopped (forced after {timeout}s)"),
+                StopOutcome::NotRunning => println!("not running"),
+                StopOutcome::Refused(reason) => anyhow::bail!("{reason}"),
+            }
+            return Ok(());
+        }
+        None if args.bg => {
+            require_daemon_operator(home, "--bg")?;
+            let record =
+                daemon_ctl::spawn_background(&std::env::current_exe()?, args.interval, &paths)?;
+            println!(
+                "agm daemon started (pid {}, log {})",
+                record.pid,
+                paths.log.display()
+            );
+            return Ok(());
+        }
+        None => {}
+    }
+    if let Some(file) = &args.replay {
+        let store = Store::open(&home.join("agm.db"))?;
+        let n = ops::daemon_replay(&store, file, now_ms())?;
+        agmag::correlate::link_all(&store)?;
+        return emit(json, &serde_json::json!({ "applied": n }), || {
+            println!("Applied {n} events.")
+        });
+    }
+
+    let (_guard, (store, cfg)) = daemon_ctl::acquire_initialized(&paths, || {
+        let cfg_path = home.join("providers.toml");
+        let cfg = Config::load(&cfg_path)
+            .with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
+        let store = Store::open(&home.join("agm.db"))?;
+        Ok((store, cfg))
+    })?;
+    // Hạn mức agy: gọi `agy --print /usage` thưa và trên luồng riêng; lỗi chỉ cảnh báo.
+    let mut agy_quota = agmag::agy_quota::AgyQuotaPoller::new(
+        cfg.policy.agy_quota_poll_min,
+        std::sync::Arc::new(agmag::agy_quota::fetch_usage),
+    );
+    let mut codex_quota = agmag::codex_quota::CodexQuotaPoller::new(
+        cfg.policy.codex_quota_poll_min,
+        std::sync::Arc::new(agmag::codex_quota::fetch_usage),
+    );
+    let mut opencode_quota = agmag::opencode_quota::OpenCodeQuotaPoller::new(
+        cfg.policy.opencode_quota_poll_min,
+        std::sync::Arc::new(agmag::opencode_quota::fetch_usage),
+    );
+    ops::daemon_loop(
+        &store,
+        &cfg,
+        args.interval,
+        |s| {
+            scan(s, now_ms() - SCAN_DAYS * DAY_MS)?;
+            agy_quota.tick(s, now_ms())?;
+            codex_quota.tick(s, now_ms())?;
+            opencode_quota.tick(s, now_ms())
+        },
+        || daemon_ctl::stop_requested(&paths),
+    )
+}
+
+fn require_daemon_operator(home: &Path, command: &str) -> Result<()> {
+    if let Some(terminal) = ops::hc_terminal() {
+        let db = home.join("agm.db");
+        if db.try_exists()?
+            && let Some(row) = Store::open(&db)?.terminal(&terminal)?
+            && row.role.as_deref() == Some("worker")
+        {
+            anyhow::bail!("worker terminals may not run agm daemon {command}");
+        }
+    }
+    Ok(())
+}
+
+fn daemon_status(paths: &DaemonPaths, json: bool) -> Result<()> {
+    match daemon_ctl::status(paths)? {
+        DaemonState::Running(record) => emit(
+            json,
+            &serde_json::json!({
+                "running": true, "pid": record.pid, "start_time": record.start_time,
+                "started_ms": record.started_ms, "version": record.version,
+            }),
+            || println!("agm daemon is running (pid {})", record.pid),
+        ),
+        DaemonState::NotRunning { stale_pid } => emit(
+            json,
+            &serde_json::json!({ "running": false, "stale_pid": stale_pid }),
+            || match stale_pid {
+                Some(record) => println!("agm daemon is not running (stale pid {})", record.pid),
+                None => println!("agm daemon is not running"),
+            },
+        ),
+    }
 }
 
 fn emit<T: Serialize + ?Sized>(json: bool, value: &T, human: impl FnOnce()) -> Result<()> {

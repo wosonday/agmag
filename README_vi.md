@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.0** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.1** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.11.0
+agm --version                   # agm 0.11.1
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -54,7 +54,7 @@ agm --version                   # agm 0.11.0
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.0 giữ schema v12 (có từ 0.10.3): `task_runs` thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0`.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.1 lên schema v13 với bảng mới `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; đây là bước nối tiếp schema v12 (có từ 0.10.3), nơi `task_runs` đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0`.
 
 ## 2. Dùng ngay trong 1 phút
 
@@ -273,7 +273,7 @@ Người gửi là `HC_TERMINAL_ID` của bên gọi, hoặc `agent` — không 
 
 Khi ghi, agm giữ khóa tệp HĐH tại `<thư mục chứa BRANCHES.md>/.agents/.runtime/locks/branches.lock` (chờ tối đa 30 s, không có TTL hay thu hồi khóa) và ghi bằng tệp tạm + đổi tên. Kernel nhả khóa khi tiến trình thoát hoặc chết; tiến trình tạm dừng vẫn giữ khóa. **Không bao giờ xóa tệp khóa**, kể cả sau khi nhả khóa. Thư mục khóa `branches/` cũ được bỏ qua và giữ nguyên. WSL và Windows không dùng chung khóa trên `/mnt/*`: không cập nhật cùng `BRANCHES.md` từ cả hai đồng thời.
 
-Trạng thái hợp lệ: `wip blocked ready merging merged deployed needs-rebase failed`. Khóa hợp lệ: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` cần `head` hex 12–40 ký tự, `--worktree`, worktree sạch, HEAD khớp và bằng chứng `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Dòng verdict đầu tiên phải là `verdict: PASS` hoặc `verdict: ĐẠT` (cũng nhận `kết luận: ĐẠT`, không phân biệt hoa/thường, nhận tiền tố danh sách/in đậm Markdown). PASS có mục/tiêu đề Blocker hoặc tag `class:` ngoài tập cho phép bị từ chối. Nếu lượt workflow lưu bản ghi PASS cho mục này, đường dẫn và SHA phải khớp `review=`. `[branches].require_verdict = false` tắt kiểm tra verdict, Blocker, tag `class:` và đối chiếu bản ghi review của workflow. Nếu mục gắn với lượt workflow chưa bị huỷ, agm yêu cầu biên nhận gate trong CSDL khớp HEAD. SHA của tổ tiên được chấp nhận nếu diff từ lần gate đạt chỉ có thay đổi trong `.agents/`. Nếu thiếu biên nhận hoặc biên nhận đã cũ, hãy chạy lại gate. Đổi `head` hoặc `review` của mục đã `ready` cũng chạy lại guard. Terminal có vai trò `worker` bị từ chối.
+Trạng thái hợp lệ: `wip blocked ready merging merged deployed needs-rebase failed`. Khóa hợp lệ: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` cần `head` hex 12–40 ký tự, `--worktree`, worktree sạch, HEAD khớp và bằng chứng `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Dòng verdict đầu tiên phải là `verdict: PASS` hoặc `verdict: ĐẠT` (cũng nhận `kết luận: ĐẠT`, không phân biệt hoa/thường, nhận tiền tố danh sách/in đậm Markdown). PASS có mục/tiêu đề Blocker hoặc tag `class:` ngoài tập cho phép bị từ chối. Nếu lượt workflow lưu bản ghi PASS cho mục này, đường dẫn và SHA phải khớp `review=`. `[branches].require_verdict = false` tắt kiểm tra verdict, Blocker, tag `class:` và đối chiếu bản ghi review của workflow. Nếu mục gắn với lượt workflow chưa bị huỷ, agm yêu cầu biên nhận gate trong CSDL khớp HEAD. SHA của tổ tiên được chấp nhận nếu diff từ lần gate đạt chỉ có thay đổi trong `.agents/`. Nếu thiếu biên nhận hoặc biên nhận đã cũ, hãy chạy lại gate. Khi `[branches].require_lane_receipt = true`, mục **không** có lượt workflow chưa huỷ cũng cần biên nhận lane từ `agm gate run --entry <ENTRY>` phủ HEAD (cùng quy tắc tổ tiên chỉ đổi `.agents/`); biên nhận lỗi bị coi là bằng chứng cũ. Mục đã có lượt workflow giữ quy tắc biên nhận workflow và bỏ qua biên nhận lane. Đổi `head` hoặc `review` của mục đã `ready` cũng chạy lại guard. Terminal có vai trò `worker` bị từ chối.
 
 Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời workflow](docs/tla/WorkflowLifecycle.tla), [xoay vòng phiên](docs/tla/ManagedRotation.tla). Xem [phát hiện và giới hạn](docs/tla/FINDINGS.md): các phản ví dụ workflow/xoay vòng chỉ được tái hiện bằng test, chưa sửa trong bản này.
 
@@ -297,6 +297,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm send <đích> --type <LOẠI> [--task ID] <tin>` | Gửi tin có ghi lại; đích `user` → hộp thư |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <đối số…>` | Sinh agent (`hc run --bg --outlive-parent`), giữ nguyên từng đối số sau `--`; nếu `<template>` là template của hc, các đối số được gộp thành một chuỗi nhiệm vụ. Trên Windows, khi `hc run <template>` lỗi `cannot start "sh"`, agm dự phòng chạy thẳng `command:` của template và gửi thân template cùng nhiệm vụ vào terminal; nếu không gửi được brief đó (agent chưa sẵn sàng sau 20 giây, terminal đã thoát), brief vào hộp thư (`brief_failed`), địa chỉ vẫn được in và agm thoát mã **3** — terminal vẫn chạy, nên không dọn worktree và không spawn lại. Kiểm `max_workers`, ngân sách và sức khỏe máy: RAM/đĩa quá ngưỡng → từ chối (`machine busy: …`), CPU cao chỉ cảnh báo. `--ignore-health` chỉ có tác dụng với người dùng ở TTY — MCP/workflow/xoay vòng không bao giờ bypass được; xem verdict bằng `agm sys --check` |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Đọc / cập nhật một mục của `BRANCHES.md` dưới khóa, ghi nguyên tử |
+| `agm gate run --worktree WT --base REV --gates "CMD" [--shell S] [--entry REPO/SLUG] [--task ID]` | Gate cho lane thủ công: từ chối worktree bẩn, chạy guard lint-bypass và tiền tố commit trên diff từ `--base`, rồi các lệnh gate cách nhau bằng `;`. Mã thoát 0 khi đạt, 1 khi guard/gate lỗi, 2 khi điều kiện đầu vào sai. Có `--entry` thì upsert biên nhận lane cho HEAD (đạt hay lỗi) để `ready` có thể yêu cầu; không có thì vẫn chạy guard và gate nhưng không lưu. Bị từ chối trong lượt chạy headless (đã đặt `AGM_RUN_ID`) |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Gửi việc cho engine workflow (worktree + branch do daemon tạo); in bản ghi `TaskRun`. `--gate-shell` mặc định lấy `[workflow].gate_shell`, rồi shell nền tảng, và chỉ người dùng tương tác mới chọn được. `--branch-entry` chọn mục `BRANCHES.md` và cần `[workflow].update_branches = true`. Từ 0.10.1, submit còn kiểm task file. `skills:` phải nằm trên một dòng CSV. `work_type: mechanical` cần `skills:` rỗng. `snc: S/N/C` (mỗi số 0–2) cùng `touches_hotspot:` không được cho ra tier cao hơn tier đã gửi (C = 2 hoặc hotspot cần `strong`). `phase:` phải là phase đã biết. `files_allowed:` là danh sách glob tương đối với repo, cách nhau bằng dấu phẩy (`*`, `?`, `**`, `thư-mục/`), được lưu vào CSDL lúc submit; sau đó gate thất bại nếu diff chạm đường dẫn nằm ngoài danh sách, trừ `.agents/`. Các trường này đều tùy chọn; `[workflow].strict_brief = true` bắt buộc đủ 12 trường brief của harness |
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | Liệt kê lượt đang chạy (`--all`: kể cả đã xong), xem mọi trường, tiếp tục lượt `paused`/`needs_attention`, hủy lượt chạy |
 | `agm skills ls [--json]` | Liệt kê kỹ năng đã cấu hình: `name`, thư mục nguồn, mô tả và URI; kỹ năng built-in hiện `(built-in)`, kỹ năng bị che và cảnh báo cũng được báo lại |
@@ -431,6 +432,7 @@ spawn_cpu_interval_ms = 1000    # ms giữa hai lần đo CPU (bị ép lên chu
 
 [branches]
 require_verdict = true            # kiểm verdict và đối chiếu bản ghi review của workflow nếu có
+require_lane_receipt = false     # mục không có workflow cũng cần biên nhận agm gate run đạt
 
 [workflow]
 fast_template = "worker-fast"      # tier → template của hc
@@ -515,16 +517,16 @@ CI chạy trên GitHub Actions cho mỗi lần push và pull request. Linux và 
 `cargo clippy --locked --all-targets -- -D warnings` và `cargo test --locked --no-fail-fast`; một job
 harness trên Linux chạy `python scripts/lint_harness.py` và các bộ pytest markdown/routing.
 
-Từ 0.11.0, `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở gốc worktree khi chưa đặt `--gates` / `GATE_CMD`:
+Từ 0.11.1, `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở gốc worktree khi chưa đặt `--gates` / `GATE_CMD`:
 
 | Tệp đánh dấu | Ngôn ngữ | Gate |
 |---|---|---|
 | `Cargo.toml` | rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --offline --no-fail-fast` |
-| `pyproject.toml`, `setup.py`, `setup.cfg` | python | `ruff check .`, `ruff format --check .`, `python3 -m pytest -q` (`AGM_RUN_PYTHON` đổi thông dịch viên) |
-| `package.json` | node | `npm run --if-present lint`, `npm run --if-present typecheck`, `npm test` |
-| `go.mod` | go | `gofmt -l .` (phải không in gì), `go vet ./...`, `go test ./...` |
+| `pyproject.toml`, `setup.py`, `setup.cfg` | python | luôn `ruff check .` và `ruff format --check .`; `<PY> -m mypy .` khi có `mypy.ini`, `.mypy.ini` hoặc `[tool.mypy]`; `pyright` khi có `pyrightconfig.json` hoặc `[tool.pyright]`; test bằng pytest khi có `pytest.ini`, `conftest.py`, `tests/conftest.py` hoặc `[tool.pytest.ini_options]`, nếu không `<PY> -m unittest discover -s tests` (hoặc không `-s tests` khi không có thư mục `tests/`) |
+| `package.json` | node | `<pm> run verify` khi có `scripts.verify`; nếu không `<pm> run lint`, `<pm> run typecheck` (chỉ khi có) và `<pm> test`. `<pm>` là `pnpm` khi có `pnpm-lock.yaml`, `yarn` khi có `yarn.lock`, còn lại `npm` |
+| `go.mod` | go | `test -z "$(gofmt -l .)"` (phải không in gì), `go vet ./...`, `go test ./...` |
 
-Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Gate tự nhận diện chỉ là mức tối thiểu: repo dùng pnpm/yarn, mypy/pyright, `unittest` hay script `verify` phải truyền `--gates` / `GATE_CMD`. `agm-run.sh` không chạy guard chặn lint-bypass, nên trước khi merge vẫn cần `scripts/check_guardrails.py`, `agm workflow` hoặc một reviewer độc lập.
+`<PY>` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`. Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Thiếu script Node `lint`/`test` bắt buộc cũng fail-closed và nêu tên script; không gate nào dùng `--if-present`. `agm-run.sh` commit trước, rồi chạy `agm gate run` trên commit đó (guard lint-bypass cộng gate); gate lỗi thì `reset --soft` về trạng thái trước commit. Truyền `--entry REPO/SLUG` (hoặc đặt `AGM_RUN_ENTRY`) để lưu biên nhận lane mà `agm branch set <ENTRY> status=ready` có thể yêu cầu. `scripts/check_guardrails.py` và một reviewer độc lập vẫn cần trước khi merge.
 
 ```powershell
 cargo test                                    # ~190 test
@@ -536,7 +538,7 @@ python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # làm sạch 
 | Thư mục / tệp | Nội dung |
 |---|---|
 | `src/parse/`, `src/ingest.rs`, `src/opencode.rs`, `src/agy.rs` | Đọc log Codex/Claude/agy (jsonl) và OpenCode (SQLite) |
-| `src/store/` | CSDL SQLite (WAL, schema v12) dùng chung giữa daemon và CLI |
+| `src/store/` | CSDL SQLite (WAL, schema v13) dùng chung giữa daemon và CLI |
 | `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | Sự kiện herdr-core, client `hc`, ghép terminal ↔ phiên |
 | `src/actions.rs`, `src/policy.rs`, `src/rotation.rs`, `src/launch.rs`, `src/git.rs` | Gửi/trả lời/sinh/dừng có bảo vệ, ngân sách, xoay vòng & bàn giao, `launch_spec`, kiểm git |
 | `src/hook.rs`, `src/ask.rs` | Hook statusline Claude, agy một lần |

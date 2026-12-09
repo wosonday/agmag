@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-09
+
+### Thêm mới
+
+- `agm gate run --worktree WT --base REV --gates "CMD" [--shell sh|bash|pwsh|powershell|cmd] [--entry REPO/SLUG] [--task ID]`: gate cho lane thủ công. Lệnh từ chối worktree bẩn (mã thoát 2), chạy guard chặn lint-bypass và tiền tố commit trên diff từ `--base`, rồi chạy các lệnh gate cách nhau bằng `;`. Mã thoát 0 khi đạt, 1 khi guard/gate lỗi, 2 khi điều kiện đầu vào sai. Có `--entry` thì lưu biên nhận lane cho HEAD (đạt hay lỗi đều ghi đè biên nhận cũ); không có `--entry` thì vẫn chạy guard và gate nhưng không lưu. Lệnh chỉ dành cho CLI: tiến trình có `AGM_RUN_ID` bị từ chối.
+- `[branches].require_lane_receipt` (mặc định `false`): khi bật, mục `ready` không có lượt workflow chưa huỷ cần biên nhận `agm gate run --entry` phủ HEAD; biên nhận của tổ tiên được chấp nhận nếu từ lúc gate đạt chỉ đổi tệp trong `.agents/`. Mục đã có lượt workflow giữ quy tắc biên nhận workflow, biên nhận lane bị bỏ qua.
+- `scripts/agm-run.sh --entry REPO/SLUG` (hoặc `AGM_RUN_ENTRY`): lưu biên nhận lane cho lượt chạy; thiếu `--entry` thì không lưu biên nhận.
+
+### Thay đổi
+
+- `scripts/agm-run.sh` commit trước rồi chạy `agm gate run`, nên mọi commit của runner đều qua guard lint-bypass và gate; gate lỗi thì `reset --soft` về trạng thái trước commit để thợ thấy lại đúng diff.
+- Gate Node chọn package manager theo lockfile (`pnpm-lock.yaml` → `pnpm`, `yarn.lock` → `yarn`, còn lại `npm`); có `scripts.verify` thì chỉ chạy `verify`, nếu không bắt buộc `lint` và `test` (thiếu thì fail-closed nêu tên script) và chạy `typecheck` khi có. Không còn `--if-present`.
+- Gate Python luôn chạy `ruff check .` và `ruff format --check .`; thêm `"$PY" -m mypy .` khi có `mypy.ini`, `.mypy.ini` hoặc `[tool.mypy]`, thêm `pyright` khi có `pyrightconfig.json` hoặc `[tool.pyright]`; test dùng pytest khi có marker pytest, nếu không dùng `"$PY" -m unittest discover -s tests` (hoặc không `-s tests` nếu không có thư mục `tests/`). `"$PY"` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`.
+- Gate Go dùng `test -z "$(gofmt -l .)"` thay cho `gofmt -l .`, vì lệnh cũ vẫn thoát 0 khi có tệp chưa định dạng.
+
+### Nâng cấp
+
+- CSDL lên schema v13, thêm bảng `lane_receipts` (khóa chính `entry`) lưu biên nhận gate của lane thủ công: task, worktree, HEAD/base, lệnh gate, dấu vân tay cấu hình, guard, mã thoát và thời điểm.
+
 ## [0.11.0] - 2026-12-09
 
 ### Thêm mới

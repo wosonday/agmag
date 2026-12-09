@@ -58,7 +58,7 @@ fn script_has_required_calls() {
 fn usage_documents_gate_limits() {
     let s = script_text();
     for needle in [
-        "minimal baseline",
+        "fail closed",
         "pnpm/yarn",
         "mypy/pyright",
         "unittest",
@@ -166,6 +166,38 @@ fn runs(cwd: &Path) -> Vec<serde_json::Value> {
         .clone()
 }
 
+#[cfg(unix)]
+fn assert_detected_ok(out: &Output, tmp: &Path) {
+    assert!(
+        out.status.success(),
+        "stdout: {} stderr: {} runs: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(out),
+        runs(tmp)
+    );
+}
+
+/// A PATH with the shell and git, but no python interpreter.
+#[cfg(unix)]
+fn minimal_bin_dir(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::symlink;
+    let bin = dir.join("nopy-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let parent: Vec<PathBuf> = std::env::split_paths(&std::env::var("PATH").unwrap()).collect();
+    for name in [
+        "bash", "cat", "date", "git", "grep", "head", "mkdir", "sed", "seq", "tail", "tee",
+        "timeout", "tr", "wc",
+    ] {
+        let src = parent
+            .iter()
+            .map(|p| p.join(name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("{name} must be on PATH"));
+        symlink(src, bin.join(name)).unwrap();
+    }
+    bin
+}
+
 /// Worker stub: runs in the worktree with the prompt as `$1`.
 #[cfg(unix)]
 fn write_stub(dir: &Path, body: &str) {
@@ -242,21 +274,67 @@ fn tasks_detected(tmp: &Path, repo: &Path, env: &[(&str, &str)]) -> Output {
 }
 
 #[cfg(unix)]
-fn gate_stubs(tmp: &Path) {
+fn node_available() -> bool {
+    Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn write_gate_stub(dir: &Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir(tmp.join("bin")).unwrap();
-    for name in ["ruff", "python3", "python", "npm", "go", "gofmt", "cargo"] {
-        let path = tmp.join("bin").join(name);
-        fs::write(
-            &path,
-            format!(
-                "#!/usr/bin/env bash\necho \"{name} $*\" >> \"$TMP/gate-calls\"\nexit \"${{STUB_{}_EXIT:-0}}\"\n",
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn gate_stubs(tmp: &Path) {
+    let bin = tmp.join("bin");
+    fs::create_dir(&bin).unwrap();
+    for name in [
+        "ruff", "python3", "python", "npm", "pnpm", "yarn", "mypy", "pyright", "go", "gofmt",
+        "cargo",
+    ] {
+        write_gate_stub(
+            &bin,
+            name,
+            &format!(
+                "echo \"{name} $*\" >> \"$TMP/gate-calls\"\nexit \"${{STUB_{}_EXIT:-0}}\"",
                 name.to_uppercase()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
+    // gofmt -l lists unformatted files but exits 0; emulate that when it "fails".
+    write_gate_stub(
+        &bin,
+        "gofmt",
+        "echo \"gofmt $*\" >> \"$TMP/gate-calls\"\n\
+         if [ \"${STUB_GOFMT_EXIT:-0}\" -ne 0 ]; then echo a.go; fi\n\
+         exit \"${STUB_GOFMT_EXIT:-0}\"",
+    );
+    // node -e must really read package.json; fall back to NODE_STUB_SCRIPTS when node is absent.
+    if !node_available() {
+        write_gate_stub(
+            &bin,
+            "node",
+            "printf 'node %s\\n' \"$*\" >> \"$TMP/node-calls\"\n\
+             name=\"${@: -1}\"\n\
+             case \" ${NODE_STUB_SCRIPTS:-} \" in *\" $name \"*) exit 0 ;; *) exit 1 ;; esac",
+        );
+    }
+}
+
+#[cfg(unix)]
+fn package_json(scripts: &[&str]) -> String {
+    let body = scripts
+        .iter()
+        .map(|s| format!("\"{s}\":\"true\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"scripts\":{{{body}}}}}")
 }
 
 #[cfg(unix)]
@@ -268,7 +346,7 @@ fn python_repo_runs_ruff_and_pytest() {
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
     assert!(
@@ -295,9 +373,12 @@ fn relative_worktree_detects_gates() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
     gate_stubs(tmp);
-    write_stub(tmp, "printf 'def test_a(): pass\\n' > test_a.py");
+    write_stub(
+        tmp,
+        "printf '' > conftest.py; printf 'def test_a(): pass\\n' > test_a.py",
+    );
     let out = tasks_detected(tmp, Path::new("repo"), &[]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
@@ -317,14 +398,19 @@ fn node_repo_runs_lint_typecheck_and_test() {
     )
     .unwrap();
     let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(
+        repo.join("package.json"),
+        package_json(&["lint", "typecheck", "test"]),
+    )
+    .unwrap();
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\n\" > a.test.js");
-    let out = tasks_detected(tmp, &repo, &[]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint typecheck test")]);
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
-        "npm run --if-present lint\nnpm run --if-present typecheck\nnpm test\n"
+        "npm run lint\nnpm run typecheck\nnpm test\n"
     );
     let runs = runs(tmp);
     assert_eq!(runs[0]["tests_before"], 2);
@@ -337,12 +423,458 @@ fn node_only_test_does_not_count_as_growth() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it.only('a', () => {});\\n\" > a.test.js");
-    let out = tasks_detected(tmp, &repo, &[]);
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
     assert!(!out.status.success());
     assert_eq!(commits(&repo), "1");
     assert_eq!(runs(tmp)[0]["reason"], "no_tests");
+}
+
+#[cfg(unix)]
+#[test]
+fn pnpm_lockfile_uses_pnpm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json", "pnpm-lock.yaml"]);
+    fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "pnpm run lint\npnpm test\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn yarn_lockfile_uses_yarn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json", "yarn.lock"]);
+    fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "yarn run lint\nyarn test\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_lockfile_uses_npm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "npm run lint\nnpm test\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_script_runs_only_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(
+        repo.join("package.json"),
+        package_json(&["verify", "lint", "typecheck", "test"]),
+    )
+    .unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(
+        tmp,
+        &repo,
+        &[("NODE_STUB_SCRIPTS", "verify lint typecheck test")],
+    );
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "npm run verify\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_lint_script_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["test"])).unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "test")]);
+    assert!(
+        !out.status.success(),
+        "stdout: {} stderr: {} runs: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out),
+        runs(tmp)
+    );
+    assert_eq!(commits(&repo), "1");
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["reason"], "gates");
+    assert!(
+        runs[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("package.json has no \"lint\" script; add it or pass --gates \"CMD\""),
+        "detail: {}",
+        runs[0]["detail"]
+    );
+    assert!(!tmp.join("gate-calls").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_test_script_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["lint"])).unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint")]);
+    assert!(
+        !out.status.success(),
+        "stdout: {} stderr: {} runs: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out),
+        runs(tmp)
+    );
+    assert_eq!(commits(&repo), "1");
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["reason"], "gates");
+    let log = fs::read_to_string(tmp.join("logs/task1-stub_model-gates.log")).unwrap();
+    assert!(
+        log.contains("package.json has no \"test\" script; add it or pass --gates \"CMD\""),
+        "gates log: {log}"
+    );
+    assert!(!tmp.join("gate-calls").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn typecheck_runs_only_when_present() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(
+        repo.join("package.json"),
+        package_json(&["lint", "typecheck", "test"]),
+    )
+    .unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint typecheck test")]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "npm run lint\nnpm run typecheck\nnpm test\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mypy_runs_when_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    fs::write(repo.join("pyproject.toml"), "[tool.mypy]\n").unwrap();
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m mypy .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mypy_skipped_without_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    fs::write(repo.join("pyproject.toml"), "[project]\nname = 'x'\n").unwrap();
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mypy_not_selected_by_comment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[project]\nname = 'x'\n# [tool.mypy]\n",
+    )
+    .unwrap();
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    let calls = fs::read_to_string(tmp.join("gate-calls")).unwrap();
+    assert!(!calls.contains("mypy"), "gate-calls: {calls}");
+    assert_eq!(
+        calls,
+        "ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mypy_ini_selects_mypy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "mypy.ini"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m mypy .\npython3 -m unittest discover -s tests\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dot_mypy_ini_selects_mypy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", ".mypy.ini"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m mypy .\npython3 -m unittest discover -s tests\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pyright_in_pyproject_runs_pyright() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    fs::write(repo.join("pyproject.toml"), "[tool.pyright]\n").unwrap();
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npyright .\npython3 -m unittest discover -s tests\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pytest_ini_selects_pytest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "pytest.ini"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unittest_without_tests_dir_uses_discover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf 'def test_a(): pass\\\\n' > test_a.py");
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m unittest discover\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn python_missing_interpreter_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let bin = minimal_bin_dir(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[("PATH", bin.to_str().unwrap())]);
+    assert!(
+        !out.status.success(),
+        "stdout: {} stderr: {} runs: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out),
+        runs(tmp)
+    );
+    assert_eq!(commits(&repo), "1");
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["reason"], "gates");
+    let detail = runs[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("no python interpreter found; set AGM_RUN_PYTHON or pass --gates \"CMD\""),
+        "detail: {detail}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn python_interpreter_path_with_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    let dir = tmp.join("my py");
+    fs::create_dir_all(&dir).unwrap();
+    write_gate_stub(&dir, "python", "echo \"python $*\" >> \"$TMP/gate-calls\"");
+    let py = dir.join("python");
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[("AGM_RUN_PYTHON", py.to_str().unwrap())]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython -m unittest discover -s tests\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pyright_runs_when_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "pyrightconfig.json"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npyright .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unittest_used_without_pytest_markers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m unittest discover -s tests\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pytest_used_with_conftest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf '' > tests/conftest.py; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_summary_lists_failing_gofmt_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["go.mod"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '%s\\n' \"$1\" > \"$TMP/prompt\"\n\
+         printf 'func TestA(t *testing.T) {}\\n' > a_test.go",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert_detected_ok(&out, tmp);
+    let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("test -z \"$(gofmt -l .)\""),
+        "prompt: {prompt}"
+    );
 }
 
 #[cfg(unix)]
@@ -358,7 +890,7 @@ fn task_prompt_lists_detected_gates_without_rust() {
          mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
     assert!(prompt.contains("ruff check"), "{prompt}");
     assert!(!prompt.contains("cargo"), "{prompt}");
@@ -378,7 +910,7 @@ fn task_prompt_keeps_cargo_gates_for_rust_repo() {
          printf '#[test] fn t() {}\\n' >> src/a.rs",
     );
     let out = tasks_detected(tmp, &repo, &[]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
     assert!(
         prompt.contains("cargo clippy --all-targets -- -D warnings"),
@@ -406,7 +938,7 @@ fn go_repo_runs_fmt_vet_and_test() {
     gate_stubs(tmp);
     write_stub(tmp, "printf 'func TestA(t *testing.T) {}\\n' > a_test.go");
     let out = tasks_detected(tmp, &repo, &[]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
@@ -462,12 +994,17 @@ fn failing_language_gate_blocks_commit() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["pyproject.toml", "package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
     gate_stubs(tmp);
     write_stub(
         tmp,
         "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
-    let out = tasks_detected(tmp, &repo, &[("STUB_RUFF_EXIT", "1")]);
+    let out = tasks_detected(
+        tmp,
+        &repo,
+        &[("STUB_RUFF_EXIT", "1"), ("NODE_STUB_SCRIPTS", "lint test")],
+    );
     assert!(!out.status.success());
     assert_eq!(commits(&repo), "1");
     let runs = runs(tmp);
@@ -504,7 +1041,7 @@ fn explicit_gates_override_detection() {
         tmp,
         &[("STUB_RUFF_EXIT", "1")],
     );
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
     assert_eq!(runs(tmp)[0]["status"], "done");
     assert!(!tmp.join("gate-calls").exists());
@@ -539,13 +1076,13 @@ fn mixed_repo_runs_both_and_counts_both() {
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '    async def test_a(): pass\\n' > tests/test_a.py\n\
+        "printf '' > conftest.py; printf '    async def test_a(): pass\\n' > tests/test_a.py\n\
          mkdir -p target node_modules\n\
          printf '#[test] fn ignored() {}\\n' > target/ignored.rs\n\
          printf 'def test_ignored(): pass\\n' > node_modules/ignored.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
@@ -555,10 +1092,9 @@ fn mixed_repo_runs_both_and_counts_both() {
     let runs = runs(tmp);
     assert_eq!(runs[0]["tests_before"], 2);
     assert_eq!(runs[0]["tests_after"], 3);
-    assert_eq!(
-        fs::read_to_string(tmp.join("logs/task1-stub_model-gates.log")).unwrap(),
-        "== gates: rust\n== gates: python\n"
-    );
+    let log = fs::read_to_string(tmp.join("logs/task1-stub_model-gates.log")).unwrap();
+    assert!(log.contains("cargo fmt --check"), "{log}");
+    assert!(log.contains("ruff check ."), "{log}");
 }
 
 #[cfg(unix)]
@@ -571,10 +1107,16 @@ fn python_markers_and_interpreter_override() {
         gate_stubs(tmp);
         write_stub(tmp, "printf 'def test_a(): pass\\n' > test_a.py");
         let out = tasks_detected(tmp, &repo, &[("AGM_RUN_PYTHON", "python")]);
-        assert!(out.status.success(), "{marker}: {}", stderr(&out));
+        assert!(
+            out.status.success(),
+            "{marker}: stdout: {} stderr: {} runs: {:?}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out),
+            runs(tmp)
+        );
         assert_eq!(
             fs::read_to_string(tmp.join("gate-calls")).unwrap(),
-            "ruff check .\nruff format --check .\npython -m pytest -q\n"
+            "ruff check .\nruff format --check .\npython -m unittest discover\n"
         );
     }
 }
@@ -612,7 +1154,7 @@ fn tasks_done_path() {
         &format!("{ADD_TEST}\n\"$AGM_BIN\" send parent --type REPORT \"added t\""),
     );
     let out = tasks(tmp, &repo, "1:stub/model");
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
 
     let runs = runs(tmp);
@@ -768,7 +1310,7 @@ fn tasks_question_path() {
         "\"$AGM_BIN\" send user --type QUESTION \"need a decision\"",
     );
     let out = tasks(tmp, &repo, "1:stub/model,stub/model");
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
 
     let runs = runs(tmp);
     assert_eq!(runs.len(), 1);
@@ -793,7 +1335,7 @@ fn retake_links_the_new_run_and_carries_the_note() {
         &["retake", "1", "--note", "remove it", "--gates", "true"],
         tmp,
     );
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
 
     let v = agm_json(tmp, &["run", "show", "2", "--json"]);
@@ -824,7 +1366,7 @@ fn one_runs_in_the_worktree_and_finishes_by_exit_code() {
         ],
         tmp,
     );
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_detected_ok(&out, tmp);
 
     let runs = runs(tmp);
     assert_eq!(runs.len(), 1);

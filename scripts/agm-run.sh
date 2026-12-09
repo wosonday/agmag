@@ -48,7 +48,7 @@ count_lang_tests() { # $1 = language, remaining args = git grep revision or work
   case "$lang" in
     rust) pattern='#\[test\]'; paths=(src tests) ;;
     python) pattern='^[[:space:]]*(async[[:space:]]+)?def test_'; paths=('*.py') ;;
-    node) pattern='^[[:space:]]*(it|test)(\.only)?\('; paths=('*.test.*' '*.spec.*') ;;
+    node) pattern='^[[:space:]]*(it|test)\('; paths=('*.test.*' '*.spec.*') ;;
     go) pattern='^func Test'; paths=('*_test.go') ;;
   esac
   git -C "$WT" grep -h -E -e "$pattern" "$@" -- "${paths[@]}" 2>/dev/null | wc -l
@@ -112,6 +112,27 @@ gates() { # $1 = log file
   ) >"$1" 2>&1
 }
 
+# The commands gates() would run, for the worker prompt.
+gate_summary() {
+  if [ -n "$GATE_CMD" ]; then printf '%s\n' "$GATE_CMD"; return 0; fi
+  local langs lang out="" c cmds=()
+  langs=$(detect_langs)
+  if [ -z "$langs" ]; then
+    printf '%s\n' 'the command passed with --gates'
+    return 0
+  fi
+  for lang in $langs; do
+    case "$lang" in
+      rust) cmds+=('cargo fmt --check' 'cargo clippy --all-targets -- -D warnings' 'cargo test --offline --no-fail-fast') ;;
+      python) cmds+=('ruff check .' 'ruff format --check .' "${AGM_RUN_PYTHON:-python3} -m pytest -q") ;;
+      node) cmds+=('npm run --if-present lint' 'npm run --if-present typecheck' 'npm test') ;;
+      go) cmds+=('gofmt -l .' 'go vet ./...' 'go test ./...') ;;
+    esac
+  done
+  for c in "${cmds[@]}"; do out="${out:+$out; }$c"; done
+  printf '%s\n' "$out"
+}
+
 # MODEL → M_TOOL + M_MODEL: `codex`, `codex:<model>`, `copilot[:<model>]`, or an OpenCode provider/model.
 split_model() {
   case "$1" in
@@ -159,7 +180,7 @@ EOF
 
 task_prompt() { # $1 = task number, $2 = title
   cat <<EOF
-You are implementing ONE task of the plan $PLAN in the Rust repo at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test --offline --no-fail-fast. Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
+You are implementing ONE task of the plan $PLAN in the repository at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: $(gate_summary). Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
 EOF
   prompt_tail
 }
@@ -314,6 +335,10 @@ Default gates run all languages detected at the worktree root, in order:
   go.mod: Go (gofmt, go vet, go test)
 Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH.
 --gates "CMD" / GATE_CMD overrides detection; no markers fails closed and requires --gates.
+Auto-detected gates are a minimal baseline: repos using pnpm/yarn, mypy/pyright,
+unittest or a verify script must pass --gates / GATE_CMD.
+agm-run.sh does not run the lint-bypass guard, so scripts/check_guardrails.py,
+agm workflow or an independent review is still required before merge.
 
 Examples:
   scripts/agm-run.sh one --tool codex --model gpt-6.2-sol --worktree . --title "Task 1: x" --task 1 --batch b1 --prompt-file p.txt

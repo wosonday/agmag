@@ -54,6 +54,23 @@ fn script_has_required_calls() {
     );
 }
 
+#[test]
+fn usage_documents_gate_limits() {
+    let s = script_text();
+    for needle in [
+        "minimal baseline",
+        "pnpm/yarn",
+        "mypy/pyright",
+        "unittest",
+        "check_guardrails.py",
+    ] {
+        assert!(
+            s.contains(needle),
+            "usage must document gate limits: missing {needle}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn script_parses() {
@@ -301,7 +318,7 @@ fn node_repo_runs_lint_typecheck_and_test() {
     .unwrap();
     let repo = new_repo_with_markers(tmp, &["package.json"]);
     gate_stubs(tmp);
-    write_stub(tmp, "printf \"test.only('a', () => {});\\n\" > a.test.js");
+    write_stub(tmp, "printf \"it('a', () => {});\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(commits(&repo), "2");
@@ -310,8 +327,63 @@ fn node_repo_runs_lint_typecheck_and_test() {
         "npm run --if-present lint\nnpm run --if-present typecheck\nnpm test\n"
     );
     let runs = runs(tmp);
-    assert_eq!(runs[0]["tests_before"], 3);
-    assert_eq!(runs[0]["tests_after"], 4);
+    assert_eq!(runs[0]["tests_before"], 2);
+    assert_eq!(runs[0]["tests_after"], 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn node_only_test_does_not_count_as_growth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it.only('a', () => {});\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+    assert_eq!(runs(tmp)[0]["reason"], "no_tests");
+}
+
+#[cfg(unix)]
+#[test]
+fn task_prompt_lists_detected_gates_without_rust() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '%s\\n' \"$1\" > \"$TMP/prompt\"\n\
+         mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
+    assert!(prompt.contains("ruff check"), "{prompt}");
+    assert!(!prompt.contains("cargo"), "{prompt}");
+    assert!(!prompt.contains("Rust"), "{prompt}");
+}
+
+#[cfg(unix)]
+#[test]
+fn task_prompt_keeps_cargo_gates_for_rust_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '%s\\n' \"$1\" > \"$TMP/prompt\"\n\
+         printf '#[test] fn t() {}\\n' >> src/a.rs",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("cargo clippy --all-targets -- -D warnings"),
+        "{prompt}"
+    );
 }
 
 #[cfg(unix)]

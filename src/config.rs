@@ -370,6 +370,7 @@ pub struct WorkflowCfg {
     pub gate_allow: Vec<String>,
     pub block_lint_bypass: bool,
     pub strict_brief: bool,
+    pub max_brief_skills: u32,
     pub require_commit_prefix: bool,
     pub retire_workers: bool,
     pub max_review_rounds: u32,
@@ -394,6 +395,7 @@ impl Default for WorkflowCfg {
             gate_allow: Vec::new(),
             block_lint_bypass: true,
             strict_brief: false,
+            max_brief_skills: 3,
             require_commit_prefix: false,
             retire_workers: true,
             max_review_rounds: 2,
@@ -423,6 +425,9 @@ impl WorkflowCfg {
             ("docs_template", self.docs_template.as_str()),
         ] {
             Self::validate_template(key, name, true)?;
+        }
+        if self.max_brief_skills == 0 {
+            anyhow::bail!("max_brief_skills must be >= 1");
         }
         if self.max_review_rounds == 0 {
             anyhow::bail!("max_review_rounds must be >= 1");

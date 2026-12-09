@@ -501,6 +501,34 @@ fn workflow_gate_allow_defaults_for_builtin_and_old_config() {
 }
 
 #[test]
+fn max_brief_skills_defaults_to_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[workflow]\nmax_brief_skills = 3\n").unwrap();
+    let explicit = Config::load(&path).unwrap().workflow;
+    assert_eq!(explicit.max_brief_skills, 3);
+    assert_eq!(Config::builtin().workflow, explicit);
+    for text in ["", "[workflow]\n"] {
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Config::load(&path).unwrap().workflow, explicit);
+    }
+}
+
+#[test]
+fn max_brief_skills_zero_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[workflow]\nmax_brief_skills = 0\n").unwrap();
+    let err = Config::load(&path).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("max_brief_skills must be >= 1"),
+        "{err:#}"
+    );
+    std::fs::write(&path, "[workflow]\nmax_brief_skills = 1\n").unwrap();
+    assert_eq!(Config::load(&path).unwrap().workflow.max_brief_skills, 1);
+}
+
+#[test]
 fn workflow_parses_commit_prefix_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("providers.toml");

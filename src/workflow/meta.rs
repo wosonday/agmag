@@ -305,8 +305,7 @@ pub fn stage_name(task: &str, role_letter: char, seq: i64) -> String {
     format!("wf-{task}-{role_letter}{seq}")
 }
 
-const BYPASS_RULES: &str =
-    "Forbidden: eslint-disable, @ts-ignore, @ts-nocheck; do not edit ESLint config.";
+const BYPASS_RULES: &str = "Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them.";
 
 pub fn worker_brief(run: &TaskRun, report_to: &str) -> String {
     let mut out = format!(
@@ -364,13 +363,12 @@ pub fn reviewer_brief(run: &TaskRun, report_to: &str) -> String {
 
 pub fn docs_brief(run: &TaskRun, report_to: &str) -> String {
     format!(
-        "You are updating docs for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nGate: {}\n{}\nReport: agm send {} --type REPORT --task {} \"<summary>\"\nQuestion: agm send {} --type QUESTION --task {} \"<question>\"",
+        "You are updating docs for task {}.\nWorktree: {}\nBranch: {}\nRead .agents/tasks/{}.md\nGate: {}\nReport: agm send {} --type REPORT --task {} \"<summary>\"\nQuestion: agm send {} --type QUESTION --task {} \"<question>\"",
         run.task_id,
         run.worktree_path,
         run.branch,
         run.task_id,
         run.gate_cmd,
-        BYPASS_RULES,
         report_to,
         run.task_id,
         report_to,

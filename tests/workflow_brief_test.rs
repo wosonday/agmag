@@ -101,14 +101,14 @@ fn brief_keeps_first_column_zero_value_even_when_empty() {
 #[test]
 fn snc_c2_on_fast_is_rejected() {
     assert_eq!(
-        validate_brief(&parse_brief("snc: 0/0/2"), Tier::Fast, "abc", false),
+        validate_brief(&parse_brief("snc: 0/0/2"), Tier::Fast, "abc", false, 3),
         ["tier fast is below SNC 0/0/2 (hotspot=false) → needs strong"]
     );
 }
 
 #[test]
 fn snc_c2_on_strong_passes() {
-    assert!(validate_brief(&parse_brief("snc: 0/0/2"), Tier::Strong, "abc", false).is_empty());
+    assert!(validate_brief(&parse_brief("snc: 0/0/2"), Tier::Strong, "abc", false, 3).is_empty());
 }
 
 #[test]
@@ -118,7 +118,8 @@ fn snc_hotspot_on_mid_is_rejected() {
             &parse_brief("snc: 0/0/0\ntouches_hotspot: yes"),
             Tier::Mid,
             "abc",
-            false
+            false,
+            3
         ),
         ["tier mid is below SNC 0/0/0 (hotspot=true) → needs strong"]
     );
@@ -126,13 +127,14 @@ fn snc_hotspot_on_mid_is_rejected() {
 
 #[test]
 fn snc_on_stronger_tier_passes() {
-    assert!(validate_brief(&parse_brief("snc: 0/0/0"), Tier::Mid, "abc", false).is_empty());
+    assert!(validate_brief(&parse_brief("snc: 0/0/0"), Tier::Mid, "abc", false, 3).is_empty());
     assert!(
         validate_brief(
             &parse_brief("snc: 0/0/0\ntouches_hotspot: true"),
             Tier::Strong,
             "abc",
-            false
+            false,
+            3
         )
         .is_empty()
     );
@@ -141,7 +143,7 @@ fn snc_on_stronger_tier_passes() {
 #[test]
 fn malformed_snc_is_rejected() {
     assert_eq!(
-        validate_brief(&parse_brief("snc: high"), Tier::Strong, "abc", false),
+        validate_brief(&parse_brief("snc: high"), Tier::Strong, "abc", false, 3),
         ["snc: use S/N/C such as 1/1/2, each 0..2"]
     );
 }
@@ -153,7 +155,8 @@ fn mechanical_with_skills_is_rejected() {
             &parse_brief("work_type: mechanical\nskills: tdd"),
             Tier::Fast,
             "abc",
-            false
+            false,
+            3
         ),
         ["work_type: mechanical needs an empty skills: field"]
     );
@@ -167,7 +170,8 @@ fn mechanical_with_empty_or_none_skills_passes() {
                 &parse_brief(&format!("work_type: mechanical\nskills: {skills}")),
                 Tier::Fast,
                 "abc",
-                false
+                false,
+                3
             )
             .is_empty()
         );
@@ -177,7 +181,13 @@ fn mechanical_with_empty_or_none_skills_passes() {
 #[test]
 fn yaml_list_skills_is_rejected() {
     assert_eq!(
-        validate_brief(&parse_brief("skills:\n  - tdd"), Tier::Fast, "abc", false),
+        validate_brief(
+            &parse_brief("skills:\n  - tdd"),
+            Tier::Fast,
+            "abc",
+            false,
+            3
+        ),
         ["skills: must be one CSV line, not a YAML list"]
     );
 }
@@ -188,10 +198,10 @@ fn yaml_skills_check_uses_only_the_first_occurrence() {
         "tier: mid\ngate: cargo test\nskills: a, b\n\nExample to avoid:\nskills:\n  - tdd",
     );
     assert_eq!(brief.get("skills"), Some("a, b"));
-    assert!(validate_brief(&brief, Tier::Mid, "abc", false).is_empty());
+    assert!(validate_brief(&brief, Tier::Mid, "abc", false, 3).is_empty());
     let brief = parse_brief("skills:\n  - tdd\nskills: a, b");
     assert_eq!(
-        validate_brief(&brief, Tier::Mid, "abc", false),
+        validate_brief(&brief, Tier::Mid, "abc", false, 3),
         ["skills: must be one CSV line, not a YAML list"]
     );
 }
@@ -205,15 +215,45 @@ fn csv_skills_passes() {
         "skills: a\n  - tdd",
     ] {
         assert!(
-            validate_brief(&parse_brief(text), Tier::Fast, "abc", false).is_empty(),
+            validate_brief(&parse_brief(text), Tier::Fast, "abc", false, 3).is_empty(),
             "{text}"
         );
     }
 }
 
 #[test]
+fn brief_with_three_skills_passes() {
+    let brief = parse_brief(&FULL_BRIEF.replace("skills: none", "skills: a, b, , c,"));
+    for strict in [false, true] {
+        assert!(validate_brief(&brief, Tier::Mid, "abc", strict, 3).is_empty());
+    }
+}
+
+#[test]
+fn brief_with_four_skills_is_rejected() {
+    let brief = parse_brief(&FULL_BRIEF.replace("skills: none", "skills: a, b, c, d"));
+    for strict in [false, true] {
+        assert_eq!(
+            validate_brief(&brief, Tier::Mid, "abc", strict, 3),
+            ["skills: lists 4 skills; the limit is 3 ([workflow].max_brief_skills)"]
+        );
+        assert!(validate_brief(&brief, Tier::Mid, "abc", strict, 4).is_empty());
+    }
+}
+
+#[test]
+fn brief_skills_none_counts_zero() {
+    for skills in ["", "none", "None selected, note a, note b, note c"] {
+        let brief = parse_brief(&FULL_BRIEF.replace("skills: none", &format!("skills: {skills}")));
+        for strict in [false, true] {
+            assert!(validate_brief(&brief, Tier::Mid, "abc", strict, 3).is_empty());
+        }
+    }
+}
+
+#[test]
 fn strict_reports_each_missing_field() {
-    let errors = validate_brief(&parse_brief(""), Tier::Fast, "abc", true);
+    let errors = validate_brief(&parse_brief(""), Tier::Fast, "abc", true, 3);
     assert_eq!(errors.len(), 12);
     for field in REQUIRED_FIELDS {
         assert!(errors.contains(&format!("missing required field {field}:")));
@@ -222,16 +262,16 @@ fn strict_reports_each_missing_field() {
 
 #[test]
 fn strict_full_brief_passes() {
-    assert!(validate_brief(&parse_brief(FULL_BRIEF), Tier::Mid, "abc", true).is_empty());
+    assert!(validate_brief(&parse_brief(FULL_BRIEF), Tier::Mid, "abc", true, 3).is_empty());
 }
 
 #[test]
 fn strict_task_id_mismatch_is_rejected() {
     assert_eq!(
-        validate_brief(&parse_brief(FULL_BRIEF), Tier::Mid, "other", true),
+        validate_brief(&parse_brief(FULL_BRIEF), Tier::Mid, "other", true, 3),
         ["task_id abc does not match other"]
     );
-    assert!(validate_brief(&parse_brief(FULL_BRIEF), Tier::Mid, "other", false).is_empty());
+    assert!(validate_brief(&parse_brief(FULL_BRIEF), Tier::Mid, "other", false, 3).is_empty());
 }
 
 #[test]
@@ -241,7 +281,8 @@ fn old_style_brief_has_no_errors() {
             &parse_brief("tier: mid\ngate: cargo test\nskills: a, b\n"),
             Tier::Mid,
             "abc",
-            false
+            false,
+            3
         )
         .is_empty()
     );
@@ -254,13 +295,14 @@ fn crlf_bom_brief_parses_like_lf() {
     for field in REQUIRED_FIELDS {
         assert_eq!(crlf.get(field), lf.get(field));
     }
-    assert!(validate_brief(&crlf, Tier::Mid, "abc", true).is_empty());
+    assert!(validate_brief(&crlf, Tier::Mid, "abc", true, 3).is_empty());
     assert_eq!(
         validate_brief(
             &parse_brief("\u{feff}skills:\r\n  - tdd\r\n"),
             Tier::Fast,
             "abc",
-            false
+            false,
+            3
         ),
         ["skills: must be one CSV line, not a YAML list"]
     );
@@ -273,7 +315,8 @@ fn invalid_hotspot_is_rejected_and_boolean_spellings_pass() {
             &parse_brief("touches_hotspot: maybe"),
             Tier::Strong,
             "abc",
-            false
+            false,
+            3
         ),
         ["touches_hotspot: use true or false"]
     );
@@ -283,7 +326,8 @@ fn invalid_hotspot_is_rejected_and_boolean_spellings_pass() {
                 &parse_brief(&format!("touches_hotspot: {value}")),
                 Tier::Strong,
                 "abc",
-                false
+                false,
+                3
             )
             .is_empty()
         );
@@ -293,7 +337,7 @@ fn invalid_hotspot_is_rejected_and_boolean_spellings_pass() {
 #[test]
 fn unknown_phase_is_rejected_and_all_harness_phases_pass() {
     assert_eq!(
-        validate_brief(&parse_brief("phase: unknown"), Tier::Fast, "abc", false),
+        validate_brief(&parse_brief("phase: unknown"), Tier::Fast, "abc", false, 3),
         ["phase unknown is not a known phase"]
     );
     for phase in [
@@ -319,7 +363,8 @@ fn unknown_phase_is_rejected_and_all_harness_phases_pass() {
                 &parse_brief(&format!("phase: {phase}")),
                 Tier::Fast,
                 "abc",
-                false
+                false,
+                3
             )
             .is_empty()
         );
@@ -333,7 +378,8 @@ fn present_empty_content_fields_are_rejected_but_nonempty_pass() {
             &parse_brief("files_allowed:\ngoal:\nverify:"),
             Tier::Fast,
             "abc",
-            false
+            false,
+            3
         ),
         [
             "files_allowed: cannot be empty",
@@ -346,7 +392,8 @@ fn present_empty_content_fields_are_rejected_but_nonempty_pass() {
             &parse_brief("files_allowed: src/\ngoal: x\nverify: cargo test"),
             Tier::Fast,
             "abc",
-            false
+            false,
+            3
         )
         .is_empty()
     );

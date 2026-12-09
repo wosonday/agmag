@@ -599,8 +599,14 @@ fn builtin_skills_cover_0_10_1_rules() {
         builtin: true,
     });
     for (name, rules) in [
-        ("agm-worker-protocol", &["files_allowed", "# noqa"][..]),
-        ("agm-reviewer-protocol", &["class: scope"][..]),
+        (
+            "agm-worker-protocol",
+            &[
+                "files_allowed",
+                "The gate rejects lint, type and test suppressions",
+            ][..],
+        ),
+        ("agm-reviewer-protocol", &["scope breach"][..]),
         ("agm-branch-ready-protocol", &["audit receipt"][..]),
     ] {
         let uri = format!("skill://{name}/SKILL.md");
@@ -608,7 +614,28 @@ fn builtin_skills_cover_0_10_1_rules() {
         for rule in rules {
             assert!(content.text.contains(rule), "{name} is missing {rule:?}");
         }
+        if name == "agm-worker-protocol" {
+            for suppression in ["eslint", "noqa", "ts-ignore", "ts-nocheck"] {
+                assert!(
+                    !content.text.contains(suppression),
+                    "{name} lists {suppression}"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn reviewer_skill_does_not_repeat_class_list() {
+    let cat = skills::catalog(&SkillsCfg {
+        paths: vec![],
+        builtin: true,
+    });
+    let content = skills::read_resource(&cat, "skill://agm-reviewer-protocol/SKILL.md").unwrap();
+    for tag in ["try-except-scope", "lint-bypass-directives", "class: scope"] {
+        assert!(!content.text.contains(tag), "reviewer skill repeats {tag}");
+    }
+    assert!(content.text.contains("tags listed in your brief"));
 }
 
 #[test]

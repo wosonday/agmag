@@ -19,15 +19,8 @@ another worktree or the main checkout.
   changes outside that scope.
 - Commit on the branch in your brief.
 - Run the gate command from your brief before reporting.
-- Keep lint and tests enabled. Do not add `eslint-disable`, `@ts-ignore`, or `@ts-nocheck` in JS/TS, or
-  `# noqa`, `# type: ignore`, `# pyright: ignore`, or `# pylint: disable` in Python. In Rust, do not add
-  `#[allow(...)]`, `#[expect(...)]`, `#![allow(...)]`, or `cfg_attr(..., allow(...))` to silence warnings,
-  or `#[ignore]` to skip a failing test.
-- Keep protected config intact. This includes `[tool.ruff]`, `[tool.mypy]`, `[tool.pyright]`, and `[tool.pytest]`
-  in `pyproject.toml`, `[lints]` and `[workspace.lints]` in `Cargo.toml`, and the `lint`, `typecheck`, `test`,
-  `verify`, and `check` scripts in `package.json`. It also covers ESLint config, `.github/workflows/*`,
-  `tsconfig*`, `ruff.toml`, `rustfmt.toml`, `clippy.toml`, `mypy.ini`, `pytest.ini`, `.flake8`, and the protected
-  lint and test sections in `setup.cfg` and `tox.ini`.
+- The gate rejects lint, type and test suppressions and edits to protected configuration.
+  Use its diagnostics to fix violations.
 
 ## Report
 

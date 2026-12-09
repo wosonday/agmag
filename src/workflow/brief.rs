@@ -173,17 +173,33 @@ pub fn tier_for_snc(snc: Snc, touches_hotspot: bool) -> Tier {
     }
 }
 
-pub fn validate_brief(brief: &Brief, tier: Tier, task_id: &str, strict: bool) -> Vec<String> {
+pub fn validate_brief(
+    brief: &Brief,
+    tier: Tier,
+    task_id: &str,
+    strict: bool,
+    max_skills: u32,
+) -> Vec<String> {
     let mut errors = Vec::new();
     if brief.yaml_skills {
         errors.push("skills: must be one CSV line, not a YAML list".into());
     }
-    if brief.get("work_type") == Some("mechanical")
-        && let Some(skills) = brief.get("skills")
+    if let Some(skills) = brief.get("skills")
         && !skills.is_empty()
         && !skills.to_ascii_lowercase().starts_with("none")
     {
-        errors.push("work_type: mechanical needs an empty skills: field".into());
+        if brief.get("work_type") == Some("mechanical") {
+            errors.push("work_type: mechanical needs an empty skills: field".into());
+        }
+        let count = skills
+            .split(',')
+            .filter(|skill| !skill.trim().is_empty())
+            .count();
+        if count > max_skills as usize {
+            errors.push(format!(
+                "skills: lists {count} skills; the limit is {max_skills} ([workflow].max_brief_skills)"
+            ));
+        }
     }
     let hotspot = brief.get("touches_hotspot").map(str::to_ascii_lowercase);
     let touches_hotspot = matches!(hotspot.as_deref(), Some("true" | "yes" | "1"));

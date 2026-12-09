@@ -63,6 +63,7 @@ fn with_ctx_hc_role_at<R>(
         caller_terminal: caller_terminal.map(String::from),
         clock: || 0,
         role: role.map(String::from),
+        skills_allow: None,
     };
     f(&ctx, &hc)
 }
@@ -117,6 +118,193 @@ fn request(ctx: &McpCtx, method: &str, params: Value) -> Value {
         &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
     )
     .unwrap()
+}
+
+fn skills_command(home: &std::path::Path) -> Command {
+    let root = home.join("skills");
+    for name in ["alpha", "beta"] {
+        let skill = root.join(name);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Skill {name}\n---\n# Skill {name}\n"),
+        )
+        .unwrap();
+    }
+    let root = root.display().to_string().replace('\\', "/");
+    fs::write(
+        home.join("providers.toml"),
+        format!("[skills]\npaths = [{root:?}]\n"),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agm"));
+    command
+        .arg("mcp")
+        .env("AGM_HOME", home)
+        .env_remove("AGM_RUN_ID")
+        .env_remove("HC_TERMINAL_ID");
+    command
+}
+
+fn mcp_responses(command: &mut Command, requests: &[(&str, Value)]) -> Vec<Value> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for (id, (method, params)) in requests.iter().enumerate() {
+            let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            writeln!(stdin, "{message}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses: Vec<_> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), requests.len());
+    responses
+}
+
+fn names(entries: &Value) -> Vec<&str> {
+    entries
+        .as_array()
+        .expect("expected a list")
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect()
+}
+
+fn assert_skill_catalog(command: &mut Command, expected: &[&str]) {
+    let responses = mcp_responses(
+        command,
+        &[
+            ("resources/list", json!({})),
+            ("prompts/list", json!({})),
+            ("resources/read", json!({"uri": "skill://index.json"})),
+        ],
+    );
+    let resources = names(&responses[0]["result"]["resources"]);
+    assert_eq!(resources[0], "skill-index");
+    assert_eq!(&resources[1..], expected);
+    assert_eq!(names(&responses[1]["result"]["prompts"]), expected);
+    let text = responses[2]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let index: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(names(&index["skills"]), expected);
+}
+
+#[test]
+fn skills_flag_filters_lists() {
+    let home = tempfile::tempdir().unwrap();
+    assert_skill_catalog(
+        skills_command(home.path()).args(["--skills", "alpha"]),
+        &["alpha"],
+    );
+}
+
+#[test]
+fn skills_flag_refuses_unlisted_read() {
+    let home = tempfile::tempdir().unwrap();
+    let requests = [
+        ("resources/read", json!({"uri": "skill://beta/SKILL.md"})),
+        ("resources/read", json!({"uri": "skill://missing/SKILL.md"})),
+        ("prompts/get", json!({"name": "beta"})),
+        ("prompts/get", json!({"name": "missing"})),
+    ];
+    let responses = mcp_responses(
+        skills_command(home.path()).args(["--skills", "alpha"]),
+        &requests,
+    );
+    assert_eq!(responses[0]["error"]["code"], -32002);
+    assert_eq!(responses[2]["error"]["code"], -32602);
+    for [unlisted, unknown] in responses.as_chunks::<2>().0 {
+        assert_eq!(
+            unlisted["error"]["message"]
+                .as_str()
+                .unwrap()
+                .replace("beta", "missing"),
+            unknown["error"]["message"],
+        );
+        assert_eq!(unlisted["error"]["code"], unknown["error"]["code"]);
+    }
+}
+
+#[test]
+fn skills_flag_allows_listed_read() {
+    let home = tempfile::tempdir().unwrap();
+    let responses = mcp_responses(
+        skills_command(home.path()).args(["--skills", "alpha,beta"]),
+        &[
+            ("resources/read", json!({"uri": "skill://alpha/SKILL.md"})),
+            ("prompts/get", json!({"name": "beta"})),
+        ],
+    );
+    assert!(
+        responses[0]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# Skill alpha")
+    );
+    assert!(
+        responses[1]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# Skill beta")
+    );
+}
+
+#[test]
+fn worker_role_with_skills_keeps_worker_protocol() {
+    let home = tempfile::tempdir().unwrap();
+    assert_skill_catalog(
+        skills_command(home.path()).args(["--role", "worker", "--skills", "alpha"]),
+        &["agm-worker-protocol", "alpha"],
+    );
+}
+
+#[test]
+fn skills_flag_unknown_name_exits_2() {
+    let home = tempfile::tempdir().unwrap();
+    let output = skills_command(home.path())
+        .args(["--skills", "alpha,missing"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown skill") && stderr.contains("missing"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_skills_flag_lists_everything() {
+    let home = tempfile::tempdir().unwrap();
+    assert_skill_catalog(
+        &mut skills_command(home.path()),
+        &[
+            "agm-branch-ready-protocol",
+            "agm-reviewer-protocol",
+            "agm-worker-protocol",
+            "alpha",
+            "beta",
+        ],
+    );
 }
 
 #[test]
@@ -744,6 +932,7 @@ fn approval_check_tool_returns_decision_json_and_reads_global_and_grants() {
         caller_terminal: None,
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
 
     let r = call(
@@ -1281,6 +1470,7 @@ fn spawn_respects_max_workers() {
         caller_terminal: None,
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     store
         .upsert_terminal(&TerminalRow {
@@ -1309,6 +1499,7 @@ fn branch_update_refuses_worker_caller() {
         caller_terminal: Some("t9".into()),
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     store
         .upsert_terminal(&TerminalRow {
@@ -1375,6 +1566,7 @@ fn workflow_submit_rejects_unlisted_gate_from_each_agent_source() {
         caller_terminal: Some("ceo-1".into()),
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     std::fs::write(&ctx.cfg_path, "[workflow]\ndefault_gate = 'echo ok'\n").unwrap();
 
@@ -1414,6 +1606,7 @@ fn workflow_submit_accepts_allow_list_and_uses_configured_spelling() {
         caller_terminal: None,
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     std::fs::write(&ctx.cfg_path, "[workflow]\ngate_allow = ['echo ok']\n").unwrap();
     let result = call(
@@ -1468,6 +1661,7 @@ fn workflow_submit_tool_inserts_queued_run() {
         caller_terminal: Some("ceo-1".into()),
         clock: || 42,
         role: None,
+        skills_allow: None,
     };
     std::fs::write(
         &ctx.cfg_path,
@@ -1552,6 +1746,7 @@ fn workflow_resubmit_checks_fresh_terminal_status() -> Result<()> {
             caller_terminal: None,
             clock: || 42,
             role: None,
+            skills_allow: None,
         };
         let result = call(
             &ctx,
@@ -1588,6 +1783,7 @@ fn workflow_submit_refuses_worker_caller() {
         caller_terminal: Some("t9".into()),
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     for role in ["worker", " Worker "] {
         store
@@ -1702,6 +1898,7 @@ fn no_tool_call_ever_kills() {
         caller_terminal: None,
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     let dir = std::env::temp_dir().join(format!("agm-mcp-nk-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1833,6 +2030,7 @@ fn caller_terminal_user_is_never_used_as_sender() {
         caller_terminal: Some("User".into()),
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     let r = call(
         &ctx,
@@ -1925,6 +2123,7 @@ fn send_failed_delivery_is_tool_error() {
         caller_terminal: None,
         clock: || 0,
         role: None,
+        skills_allow: None,
     };
     live_term(&store, "t1", "live", None);
     let r = call(
@@ -2004,6 +2203,7 @@ fn mcp_spawn_refuses_busy_machine_without_creating_terminal() -> Result<()> {
         caller_terminal: None,
         role: None,
         clock: || 1,
+        skills_allow: None,
     };
     let r = call(
         &ctx,

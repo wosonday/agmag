@@ -226,7 +226,6 @@ fn briefs_contain_contract() {
         "feat/abc",
         "cargo test --offline",
         "--type REPORT --task abc",
-        "eslint-disable",
     ] {
         assert!(brief.contains(token), "worker brief lacks {token}: {brief}");
     }
@@ -245,6 +244,31 @@ fn briefs_contain_contract() {
     assert!(docs.contains("abc"), "{docs}");
     let feedback = meta::gate_feedback(1, "fast", "cargo test", "boom");
     assert!(feedback.contains("boom"), "{feedback}");
+}
+
+const NEUTRAL_BYPASS_LINE: &str = "Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them.";
+
+#[test]
+fn worker_and_reviewer_briefs_carry_neutral_bypass_line() {
+    let run = TaskRun::default();
+    for brief in [
+        meta::worker_brief(&run, "user"),
+        meta::reviewer_brief(&run, "user"),
+    ] {
+        assert!(
+            brief.lines().any(|line| line == NEUTRAL_BYPASS_LINE),
+            "{brief}"
+        );
+        assert!(!brief.contains("eslint-disable"), "{brief}");
+    }
+}
+
+#[test]
+fn docs_brief_has_no_bypass_line() {
+    let brief = meta::docs_brief(&TaskRun::default(), "user");
+    for rule in [NEUTRAL_BYPASS_LINE, "eslint-disable"] {
+        assert!(!brief.contains(rule), "{brief}");
+    }
 }
 
 #[test]
@@ -291,15 +315,6 @@ fn reviewer_brief_names_review_record() {
         "Note any gaps",
         "start with verdict: PASS or verdict: FAIL",
         "class: <tag>",
-        "try-except-scope",
-        "try-except-in-tests",
-        "silent-catch-or-bare-except",
-        "dead-code-and-unused",
-        "redundant-abstraction",
-        "function-naming-intent",
-        "function-naming-consistency",
-        "lint-bypass-directives",
-        "spec, security, scope, concurrency, other",
     ] {
         assert!(
             brief.contains(instruction),
@@ -309,6 +324,17 @@ fn reviewer_brief_names_review_record() {
     assert!(brief.ends_with(
         "Review record: before sending your verdict, write .agents/reviews/abc-2.md that names commit 0123456789ab, and commit only that file."
     ));
+}
+
+#[test]
+fn reviewer_brief_lists_every_review_class() {
+    let brief = meta::reviewer_brief(&TaskRun::default(), "user");
+    let (_, allowed) = brief.split_once("Allowed tags: ").unwrap();
+    let (tags, _) = allowed.split_once('.').unwrap();
+    assert_eq!(
+        tags.split(", ").collect::<Vec<_>>(),
+        agmag::branches::REVIEW_CLASSES
+    );
 }
 
 #[test]

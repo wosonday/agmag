@@ -310,6 +310,7 @@ fn dedupe_is_scoped_to_session_and_no_future_tables_exist() -> anyhow::Result<()
             "cursors",
             "headless_runs",
             "inbox",
+            "lane_receipts",
             "messages",
             "messages_fts",
             "messages_fts_config",

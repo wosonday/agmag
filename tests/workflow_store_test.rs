@@ -108,7 +108,7 @@ fn migration_v11_to_v12_defaults() -> anyhow::Result<()> {
             store
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            12
+            SCHEMA_VERSION
         );
         assert_eq!(store.task_run("abc")?, Some(row.clone()));
         assert_eq!(store.conn().query_row(
@@ -134,6 +134,89 @@ fn migration_v11_to_v12_defaults() -> anyhow::Result<()> {
             ..row
         })
     );
+    Ok(())
+}
+
+#[test]
+fn v12_db_migrates_to_v13_with_empty_lane_receipts() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store.db");
+    let row = run("abc");
+    {
+        let store = Store::open(&path)?;
+        store.insert_task_run(&row)?;
+        store.conn().execute_batch(
+            "DROP TABLE IF EXISTS lane_receipts;
+             PRAGMA user_version = 12;",
+        )?;
+    }
+
+    for _ in 0..2 {
+        let store = Store::open(&path)?;
+        assert_eq!(
+            store
+                .conn()
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            13
+        );
+        let receipt_count: i64 =
+            store
+                .conn()
+                .query_row("SELECT COUNT(*) FROM lane_receipts", [], |r| r.get(0))?;
+        assert_eq!(receipt_count, 0);
+        assert_eq!(store.task_run("abc")?, Some(row.clone()));
+    }
+    Ok(())
+}
+
+#[test]
+fn lane_receipt_round_trip_and_upsert() -> anyhow::Result<()> {
+    use agmag::workflow::receipt::LaneReceipt;
+
+    let store = Store::open_in_memory()?;
+    let passing = LaneReceipt {
+        entry: "repo/manual".into(),
+        task_id: Some("manual-task".into()),
+        worktree: "D:/repo.wt/manual".into(),
+        head_sha: "head".into(),
+        base_sha: "base".into(),
+        gate_cmd: "cargo test --offline".into(),
+        config_hash: "cbf29ce484222325".into(),
+        guard_ok: true,
+        gate_exit: 0,
+        finished_ms: 4_000_000_123,
+    };
+    store.save_lane_receipt(&passing)?;
+    assert_eq!(store.lane_receipt(&passing.entry)?, Some(passing.clone()));
+
+    let other = LaneReceipt {
+        entry: "repo/other".into(),
+        ..passing.clone()
+    };
+    store.save_lane_receipt(&other)?;
+
+    let failing = LaneReceipt {
+        entry: passing.entry,
+        task_id: None,
+        worktree: "D:/repo.wt/next".into(),
+        head_sha: "new-head".into(),
+        base_sha: "new-base".into(),
+        gate_cmd: "cargo clippy".into(),
+        config_hash: "0123456789abcdef".into(),
+        guard_ok: false,
+        gate_exit: 1,
+        finished_ms: 4_000_000_456,
+    };
+    store.save_lane_receipt(&failing)?;
+    assert_eq!(store.lane_receipt(&failing.entry)?, Some(failing));
+    assert_eq!(store.lane_receipt(&other.entry)?, Some(other));
+    Ok(())
+}
+
+#[test]
+fn lane_receipt_missing_entry_is_none() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    assert_eq!(store.lane_receipt("repo/missing")?, None);
     Ok(())
 }
 

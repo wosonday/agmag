@@ -17,6 +17,20 @@ pub struct AuditReceipt {
     pub finished_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaneReceipt {
+    pub entry: String,
+    pub task_id: Option<String>,
+    pub worktree: String,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub gate_cmd: String,
+    pub config_hash: String,
+    pub guard_ok: bool,
+    pub gate_exit: i32,
+    pub finished_ms: i64,
+}
+
 impl AuditReceipt {
     /// Export only: readiness always reads the store, never this worker-writable file.
     pub fn export(&self, repo: &Path, head: &str) -> Result<()> {

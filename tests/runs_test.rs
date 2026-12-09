@@ -373,6 +373,39 @@ fn batch_cancel_flag() -> Result<()> {
 }
 
 #[test]
+fn show_text_lists_prompt_and_parent() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let run = start(&store, request(), "t1q", 100)?;
+    let shown = show_text(&store, run.id, 200)?;
+    assert!(
+        shown.contains("Implement Task 3.\nRun the gates.\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("Parent: t1q"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn ls_text_lists_done_commit() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let run = start(&store, request(), "t1q", 100)?;
+    let finished = finish(
+        &store,
+        run.id,
+        &FinishReq {
+            status: "done".into(),
+            commit: Some("abc1234".into()),
+            ..FinishReq::default()
+        },
+        200,
+    )?;
+    let listing = ls_text(&[finished], 200);
+    assert!(listing.contains("run:1"), "{listing}");
+    assert!(listing.contains("done abc1234"), "{listing}");
+    Ok(())
+}
+
+#[test]
 fn show_text_contains_prompt_and_hint() -> Result<()> {
     let store = Store::open_in_memory()?;
     let run = start(&store, request(), "t1q", 100)?;

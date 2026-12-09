@@ -319,8 +319,8 @@ enum Cmd {
     },
     /// Record and inspect headless runs
     ///
-    /// Run output defaults to text even when piped. Use --json with start, finish, ls,
-    /// show, or cancel for structured output.
+    /// `ls` and `show` print JSON when piped; start, finish, cancel, prompt and check
+    /// print text unless `--json` is given.
     Run {
         #[command(subcommand)]
         cmd: RunCmd,
@@ -1361,7 +1361,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             let rows = report::quota_with_config(&store, &cfg_loaded, now / 1000)?;
             emit(json, &rows, || print_quota(&rows, now / 1000))
         }
-        // Run commands default to text even when piped for use by runner scripts.
+        // Only ls and show use implicit JSON so runner scripts can keep parsing text.
         Cmd::Run { cmd } => match cmd {
             RunCmd::Start(RunStartArgs {
                 tool,
@@ -1435,9 +1435,9 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                     limit,
                     now_ms: now,
                 },
-                explicit_json,
+                json,
             ),
-            RunCmd::Show { id } => ops::run_show(&store, id, explicit_json, now),
+            RunCmd::Show { id } => ops::run_show(&store, id, json, now),
             RunCmd::Prompt { id, note } => ops::run_prompt(&store, id, note.as_deref()),
             RunCmd::Cancel { batch } => ops::run_cancel(&store, &batch, explicit_json, now),
             RunCmd::Check { batch } => ops::run_check(&store, &batch),

@@ -274,20 +274,42 @@ fail_run() { # $1 = run id, $2 = is last (0/1), rest = finish args
   CURRENT_RUN=""
 }
 
-# A hard reset can delete gate-created paths, including paths added to the index.
+# A hard reset can delete gate-created paths, including paths added to the index and
+# gate-created files sitting where the reset must restore a tracked file.
 check_restore_paths() {
-  local paths
+  local paths path parent
   paths=$(git -C "$WT" diff --cached --ita-visible-in-index --name-only \
     --no-renames --diff-filter=AU --ignore-submodules=none "$1" --) || return 1
   if [ -n "$paths" ]; then
     printf 'added or unmerged index path blocks restore: %s\n' "${paths%%$'\n'*}" >&2
     return 1
   fi
-  paths=$(git -C "$WT" ls-files --others --directory --no-empty-directory) || return 1
+  # Ignored files neither block the restore nor get deleted by it.
+  paths=$(git -C "$WT" ls-files --others --exclude-standard --directory --no-empty-directory) || return 1
   if [ -n "$paths" ]; then
     printf 'untracked path blocks restore: %s\n' "${paths%%$'\n'*}" >&2
     return 1
   fi
+  # Hard reset would recreate each deleted/typechanged tracked path. Refuse when the
+  # path or a parent is occupied by something the reset would replace (an ignored file
+  # or a directory holding ignored files).
+  paths=$(git -C "$WT" diff --name-only --no-renames --diff-filter=DT \
+    --ignore-submodules=none "$1" --) || return 1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    if [ -e "$WT/$path" ] || [ -L "$WT/$path" ]; then
+      printf 'ignored path would be replaced by restore: %s\n' "$path" >&2
+      return 1
+    fi
+    parent=$path
+    while [[ "$parent" == */* ]]; do
+      parent=${parent%/*}
+      if [ -e "$WT/$parent" ] && [ ! -d "$WT/$parent" ]; then
+        printf 'tracked path blocked by a file at %s: %s\n' "$parent" "$path" >&2
+        return 1
+      fi
+    done
+  done <<<"$paths"
 }
 
 restore_worker_diff() { # $1 = runner commit, $2 = pre-commit HEAD

@@ -1433,6 +1433,75 @@ fn gate_restore_keeps_files_created_by_the_failing_gate() {
 
 #[cfg(unix)]
 #[test]
+fn gitignored_build_dir_does_not_block_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    commit_all(&repo, "ignore target");
+    let before = head_sha(&repo);
+    fs::create_dir_all(repo.join("target")).unwrap();
+    fs::write(repo.join("target/keep.txt"), "keep\n").unwrap();
+    write_stub(
+        tmp,
+        &format!("{ADD_TEST}\ngit add -A && git diff --cached > ../worker.diff"),
+    );
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "echo x >> src/a.rs; git commit -qam gate; echo y >> src/a.rs; exit 1",
+        "1:stub/model",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(runs(tmp)[0]["reason"], "gates");
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        git(&repo, &["diff", "--cached"]).stdout,
+        fs::read(tmp.join("worker.diff")).unwrap()
+    );
+    assert!(git(&repo, &["diff", "--exit-code"]).status.success());
+    assert_eq!(
+        fs::read_to_string(repo.join("target/keep.txt")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ignored_file_colliding_with_deleted_tracked_path_blocks_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    commit_all(&repo, "ignore logs");
+    let before = head_sha(&repo);
+    write_stub(tmp, ADD_TEST);
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "git rm -q -f src/a.rs; mkdir -p src/a.rs; echo keep > src/a.rs/ignored.log; exit 1",
+        "1:stub/a,stub/b",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        fs::read_to_string(repo.join("src/a.rs/ignored.log")).unwrap(),
+        "keep\n"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1, "a restore would replace the ignored file");
+    assert!(
+        runs[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("would be replaced"),
+        "{}",
+        runs[0]["detail"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn commit_prefix_config_does_not_break_runner() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();

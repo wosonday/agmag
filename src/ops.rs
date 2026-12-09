@@ -403,6 +403,7 @@ pub fn daemon_loop(
     cfg: &Config,
     interval: u64,
     mut periodic: impl FnMut(&Store) -> Result<()>,
+    should_stop: impl Fn() -> bool,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel::<String>();
     let hc_bin = std::env::var("AGM_HC_BIN").unwrap_or_else(|_| "hc".into());
@@ -435,9 +436,11 @@ pub fn daemon_loop(
     let mut workflow = agmag::workflow::Engine::new(Box::new(agmag::workflow::gate::ShellGate));
     eprintln!("agm daemon: watching (every {interval}s). Ctrl+C to stop.");
     let mut last: Option<std::time::Instant> = None;
-    loop {
+    while !should_stop() {
         let wait = last.map_or(Duration::ZERO, |l| {
-            Duration::from_secs(interval).saturating_sub(l.elapsed())
+            Duration::from_secs(interval)
+                .saturating_sub(l.elapsed())
+                .min(Duration::from_secs(1))
         });
         match rx.recv_timeout(wait) {
             Ok(line) => {
@@ -449,6 +452,9 @@ pub fn daemon_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("luồng sự kiện hc đã dừng"),
+        }
+        if should_stop() {
+            break;
         }
         if last.is_none_or(|l| l.elapsed() >= Duration::from_secs(interval)) {
             // Rút cạn sự kiện đã đến để policy chạy trên trạng thái mới nhất.
@@ -471,6 +477,49 @@ pub fn daemon_loop(
             report("xoay vòng", rotation::tick(store, cfg, &hc, &git, now));
             report("workflow", workflow.tick(store, cfg, &hc, &git, now));
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn daemon_loop_exits_when_stop_requested() -> Result<()> {
+        const CHILD: &str = "AGM_DAEMON_LOOP_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::tempdir()?;
+            let out = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "ops::daemon_tests::daemon_loop_exits_when_stop_requested",
+                ])
+                .env(CHILD, "1")
+                .env("AGM_HC_BIN", tmp.path().join("missing-hc"))
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return Ok(());
+        }
+
+        let ticks = Cell::new(0);
+        daemon_loop(
+            &Store::open_in_memory()?,
+            &Config::builtin(),
+            60,
+            |_| {
+                ticks.set(ticks.get() + 1);
+                Ok(())
+            },
+            || ticks.get() > 0,
+        )?;
+        assert_eq!(ticks.get(), 1);
+        Ok(())
     }
 }
 

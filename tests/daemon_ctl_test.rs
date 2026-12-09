@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -10,7 +10,11 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 fn agm(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agm"));
+    agm_from(home, Path::new(env!("CARGO_BIN_EXE_agm")))
+}
+
+fn agm_from(home: &Path, exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
     cmd.env("AGM_HOME", home)
         .env("AGM_HC_BIN", home.join("missing-hc"))
         .env("AGM_CODEX_DIR", home.join("codex"))
@@ -368,13 +372,20 @@ fn second_bg_start_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn stop_forces_after_timeout_with_matching_identity() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let paths = DaemonPaths::new(tmp.path());
-    let _guard = acquire(&paths)?;
+fn with_stop_target(
+    home: &Path,
+    exe: &Path,
+    test: impl FnOnce(&DaemonPaths, File, PidRecord) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let paths = DaemonPaths::new(home);
+    // Simulate an OS-released lock without running DaemonGuard's graceful cleanup.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&paths.lock)?;
+    lock.try_lock()?;
     // An idle agm child supplies a real executable identity and ignores daemon.stop.
-    let mut child = agm(tmp.path())
+    let mut child = agm_from(home, exe)
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -386,25 +397,111 @@ fn stop_forces_after_timeout_with_matching_identity() -> anyhow::Result<()> {
         let sys_pid = sysinfo::Pid::from_u32(pid);
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true);
         let start_time = system.process(sys_pid).unwrap().start_time();
-        let mut record: PidRecord = serde_json::from_slice(&fs::read(&paths.pid)?)?;
-        record.pid = pid;
-        record.start_time = start_time;
+        let record = PidRecord {
+            pid,
+            start_time,
+            started_ms: 0,
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
         fs::write(&paths.pid, serde_json::to_vec(&record)?)?;
-        let called = std::cell::Cell::new(None);
-        let timeout = Duration::from_millis(10);
-        let started = Instant::now();
-        let outcome = stop(&paths, timeout, &|pid, start_time| {
-            assert!(stop_requested(&paths));
-            assert!(started.elapsed() >= timeout);
-            called.set(Some((pid, start_time)));
-            Ok(())
-        })?;
-        assert!(matches!(outcome, StopOutcome::Forced), "{outcome:?}");
-        assert_eq!(called.get(), Some((pid, start_time)));
-        anyhow::Ok(())
+        test(&paths, lock, record)
     })();
     child.wait()?;
     result
+}
+
+#[test]
+fn stop_forces_after_timeout_with_matching_identity() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    with_stop_target(
+        tmp.path(),
+        Path::new(env!("CARGO_BIN_EXE_agm")),
+        |paths, lock, record| {
+            std::thread::scope(|scope| {
+                let lock = std::cell::Cell::new(Some(lock));
+                let timeout = Duration::from_millis(10);
+                let started = Instant::now();
+                let outcome = stop(paths, timeout, &|pid, start_time| {
+                    assert!(stop_requested(paths));
+                    assert!(started.elapsed() >= timeout);
+                    assert_eq!((pid, start_time), (record.pid, record.start_time));
+                    let lock = lock.take().unwrap();
+                    scope.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        drop(lock);
+                    });
+                    Ok(())
+                })?;
+                assert!(matches!(outcome, StopOutcome::Forced), "{outcome:?}");
+                assert!(lock.take().is_none(), "the kill callback was skipped");
+                assert!(!paths.pid.exists());
+                assert!(!paths.stop.exists());
+                Ok(())
+            })
+        },
+    )
+}
+
+#[test]
+fn forced_stop_preserves_files_when_pid_record_changes() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    with_stop_target(
+        tmp.path(),
+        Path::new(env!("CARGO_BIN_EXE_agm")),
+        |paths, lock, _| {
+            let lock = std::cell::Cell::new(Some(lock));
+            let outcome = stop(paths, Duration::ZERO, &|_, _| {
+                fs::write(&paths.pid, PID_JSON)?;
+                fs::write(&paths.stop, PID_JSON)?;
+                drop(lock.take());
+                Ok(())
+            })?;
+            assert!(matches!(outcome, StopOutcome::Forced), "{outcome:?}");
+            assert_eq!(fs::read_to_string(&paths.pid)?, PID_JSON);
+            assert_eq!(fs::read_to_string(&paths.stop)?, PID_JSON);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn forced_stop_fails_if_daemon_lock_stays_held() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    with_stop_target(
+        tmp.path(),
+        Path::new(env!("CARGO_BIN_EXE_agm")),
+        |paths, _lock, _| {
+            let err = stop(paths, Duration::ZERO, &|_, _| Ok(())).unwrap_err();
+            assert!(err.to_string().contains("lock"), "{err:#}");
+            assert!(paths.pid.is_file());
+            assert!(paths.stop.is_file());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn stop_checks_executable_case_according_to_platform() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let exe = tmp.path().join("AGM.EXE");
+    fs::copy(env!("CARGO_BIN_EXE_agm"), &exe)?;
+    with_stop_target(tmp.path(), &exe, |paths, lock, _| {
+        let lock = std::cell::Cell::new(Some(lock));
+        let outcome = stop(paths, Duration::ZERO, &|_, _| {
+            drop(lock.take());
+            Ok(())
+        })?;
+        if cfg!(windows) {
+            assert!(matches!(outcome, StopOutcome::Forced), "{outcome:?}");
+            assert!(lock.take().is_none(), "the kill callback was skipped");
+        } else {
+            assert!(
+                matches!(outcome, StopOutcome::Refused(reason) if reason.contains("executable"))
+            );
+            assert!(lock.take().is_some(), "a case mismatch called kill");
+        }
+        Ok(())
+    })
 }
 
 #[test]

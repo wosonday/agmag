@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FORCED_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct DaemonPaths {
     pub lock: PathBuf,
@@ -318,13 +319,45 @@ pub fn stop(
         .exe()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
-    if !matches!(name, Some("agm" | "agm.exe")) {
+    if !name.is_some_and(is_agm_exe) {
         return Ok(StopOutcome::Refused(format!(
             "Refusing to stop pid {pid}: executable is not agm"
         )));
     }
     kill(record.pid, record.start_time)?;
-    Ok(StopOutcome::Forced)
+    // TerminateProcess is asynchronous, so the lock is the only reliable signal that the daemon died.
+    let forced = Instant::now();
+    loop {
+        if !lock_is_held(&lock, paths)? {
+            // Only clean up files that still describe the daemon we just stopped.
+            if read_pid(&paths.pid)?.as_ref() == Some(&record) {
+                remove_if_present(&paths.pid)?;
+                remove_if_present(&paths.stop)?;
+            }
+            return Ok(StopOutcome::Forced);
+        }
+        if forced.elapsed() >= FORCED_LOCK_TIMEOUT {
+            bail!(
+                "Forced stop of pid {} did not release {} within {}s",
+                record.pid,
+                paths.lock.display(),
+                FORCED_LOCK_TIMEOUT.as_secs()
+            );
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn is_agm_exe(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        // Windows executable names compare case-insensitively.
+        name.eq_ignore_ascii_case("agm") || name.eq_ignore_ascii_case("agm.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(name, "agm" | "agm.exe")
+    }
 }
 
 fn open_lock(paths: &DaemonPaths) -> Result<Option<File>> {

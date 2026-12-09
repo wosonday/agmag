@@ -1803,12 +1803,8 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
                 &paths,
                 std::time::Duration::from_secs(*timeout),
                 &|pid, start_time| {
-                    let report = agmag::proc::kill_tree(pid, Some(start_time))?;
-                    anyhow::ensure!(
-                        report.survivors.is_empty(),
-                        "Daemon tree still has running processes: {:?}",
-                        report.survivors
-                    );
+                    // TerminateProcess is asynchronous; stop() decides success by the released lock.
+                    agmag::proc::kill_tree(pid, Some(start_time))?;
                     Ok(())
                 },
             )?;

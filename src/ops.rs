@@ -4,6 +4,10 @@ use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -407,78 +411,109 @@ pub fn daemon_loop(
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel::<String>();
     let hc_bin = std::env::var("AGM_HC_BIN").unwrap_or_else(|_| "hc".into());
-    std::thread::spawn(move || {
-        loop {
-            match Command::new(&hc_bin)
-                .args(["events", "--json"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    if let Some(out) = child.stdout.take() {
-                        for line in BufReader::new(out).lines().map_while(Result::ok) {
-                            if tx.send(line).is_err() {
-                                return;
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    {
+        let stop = Arc::clone(&stop);
+        let child_slot = Arc::clone(&child_slot);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match Command::new(&hc_bin)
+                    .args(["events", "--json"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        let out = child.stdout.take();
+                        *child_slot.lock().expect("hc child slot") = Some(child);
+                        // A stop that lands between the flag check and the spawn must not block on the pipe.
+                        if !stop.load(Ordering::SeqCst)
+                            && let Some(out) = out
+                        {
+                            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                                if tx.send(line).is_err() {
+                                    break;
+                                }
                             }
                         }
+                        match child_slot.lock().expect("hc child slot").take() {
+                            Some(mut child) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            None => break, // The loop already killed and reaped it.
+                        }
                     }
-                    let _ = child.wait();
+                    Err(e) => eprintln!("agm daemon: không chạy được `{hc_bin} events`: {e}"),
                 }
-                Err(e) => eprintln!("agm daemon: không chạy được `{hc_bin} events`: {e}"),
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(5));
             }
-            std::thread::sleep(Duration::from_secs(5));
-        }
-    });
+        });
+    }
     let hc = HcCli::default();
     let git = GitCli;
     let mut workflow = agmag::workflow::Engine::new(Box::new(agmag::workflow::gate::ShellGate));
     eprintln!("agm daemon: watching (every {interval}s). Ctrl+C to stop.");
     let mut last: Option<std::time::Instant> = None;
-    while !should_stop() {
-        let wait = last.map_or(Duration::ZERO, |l| {
-            Duration::from_secs(interval)
-                .saturating_sub(l.elapsed())
-                .min(Duration::from_secs(1))
-        });
-        match rx.recv_timeout(wait) {
-            Ok(line) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&line)
-                    && let Err(e) = daemon::apply_event(store, &v, crate::now_ms())
-                {
-                    eprintln!("agm daemon: sự kiện lỗi: {e:#}");
+    let result = 'run: {
+        while !should_stop() {
+            let wait = last.map_or(Duration::ZERO, |l| {
+                Duration::from_secs(interval)
+                    .saturating_sub(l.elapsed())
+                    .min(Duration::from_secs(1))
+            });
+            match rx.recv_timeout(wait) {
+                Ok(line) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line)
+                        && let Err(e) = daemon::apply_event(store, &v, crate::now_ms())
+                    {
+                        eprintln!("agm daemon: sự kiện lỗi: {e:#}");
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break 'run Err(anyhow::anyhow!("luồng sự kiện hc đã dừng"));
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("luồng sự kiện hc đã dừng"),
-        }
-        if should_stop() {
-            break;
-        }
-        if last.is_none_or(|l| l.elapsed() >= Duration::from_secs(interval)) {
-            // Rút cạn sự kiện đã đến để policy chạy trên trạng thái mới nhất.
-            while let Ok(line) = rx.try_recv() {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    let _ = daemon::apply_event(store, &v, crate::now_ms());
-                }
+            if should_stop() {
+                break;
             }
-            last = Some(std::time::Instant::now());
-            let now = crate::now_ms();
-            // Mỗi bước độc lập: một bước lỗi không làm bỏ qua các bước sau.
-            let report = |name: &str, r: Result<()>| {
-                if let Err(e) = r {
-                    eprintln!("agm daemon: {name} lỗi: {e:#}");
+            if last.is_none_or(|l| l.elapsed() >= Duration::from_secs(interval)) {
+                // Rút cạn sự kiện đã đến để policy chạy trên trạng thái mới nhất.
+                while let Ok(line) = rx.try_recv() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        let _ = daemon::apply_event(store, &v, crate::now_ms());
+                    }
                 }
-            };
-            report("quét log", periodic(store));
-            report("ghép terminal", correlate::link_all(store).map(|_| ()));
-            report("policy", policy::tick(store, cfg, &hc, now));
-            report("xoay vòng", rotation::tick(store, cfg, &hc, &git, now));
-            report("workflow", workflow.tick(store, cfg, &hc, &git, now));
+                last = Some(std::time::Instant::now());
+                let now = crate::now_ms();
+                // Mỗi bước độc lập: một bước lỗi không làm bỏ qua các bước sau.
+                let report = |name: &str, r: Result<()>| {
+                    if let Err(e) = r {
+                        eprintln!("agm daemon: {name} lỗi: {e:#}");
+                    }
+                };
+                report("quét log", periodic(store));
+                report("ghép terminal", correlate::link_all(store).map(|_| ()));
+                report("policy", policy::tick(store, cfg, &hc, now));
+                report("xoay vòng", rotation::tick(store, cfg, &hc, &git, now));
+                report("workflow", workflow.tick(store, cfg, &hc, &git, now));
+            }
         }
+        Ok(())
+    };
+    // Reap the exact hc child we spawned; it ignores the stop file on its own.
+    stop.store(true, Ordering::SeqCst);
+    if let Some(mut child) = child_slot.lock().expect("hc child slot").take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -519,6 +554,121 @@ mod daemon_tests {
             || ticks.get() > 0,
         )?;
         assert_eq!(ticks.get(), 1);
+        Ok(())
+    }
+
+    const HC_PID_FILE: &str = "AGM_DAEMON_TEST_HC_PID_FILE";
+
+    fn hc_fixture(tmp: &tempfile::TempDir) -> Result<std::path::PathBuf> {
+        let source = tmp.path().join("hc.rs");
+        let exe = tmp
+            .path()
+            .join(format!("hc{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(
+            &source,
+            r#"
+use std::{env, fs, io::Write, path::PathBuf, thread, time::{Duration, Instant}};
+
+fn main() {
+    assert!(env::args().skip(1).eq(["events", "--json"]));
+    let pid_file = PathBuf::from(env::var_os("AGM_DAEMON_TEST_HC_PID_FILE").unwrap());
+    let mut launches = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(pid_file.with_extension("launches"))
+        .unwrap();
+    writeln!(launches, "{}", std::process::id()).unwrap();
+    let pending = pid_file.with_extension("tmp");
+    fs::write(&pending, std::process::id().to_string()).unwrap();
+    fs::rename(pending, &pid_file).unwrap();
+    let start = Instant::now();
+    while !pid_file.with_extension("stop").exists() && start.elapsed() < Duration::from_secs(15) {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+"#,
+        )?;
+        let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(source)
+            .arg("-o")
+            .arg(&exe)
+            .output()?;
+        assert!(built.status.success(), "{built:?}");
+        Ok(exe)
+    }
+
+    fn run_isolated(test: &str, tmp: &tempfile::TempDir, pid_file: &std::path::Path) -> Result<()> {
+        let out = Command::new(std::env::current_exe()?)
+            .args(["--exact", test])
+            .env(HC_PID_FILE, pid_file)
+            .env("AGM_HC_BIN", hc_fixture(tmp)?)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        Ok(())
+    }
+
+    fn run_until_hc_starts() -> Result<std::path::PathBuf> {
+        let pid_file = std::path::PathBuf::from(std::env::var_os(HC_PID_FILE).unwrap());
+        let started = std::time::Instant::now();
+        daemon_loop(
+            &Store::open_in_memory()?,
+            &Config::builtin(),
+            60,
+            |_| Ok(()),
+            || pid_file.is_file() || started.elapsed() >= Duration::from_secs(10),
+        )?;
+        Ok(pid_file)
+    }
+
+    #[test]
+    fn daemon_loop_reaps_hc_events_child_on_stop() -> Result<()> {
+        if std::env::var_os(HC_PID_FILE).is_none() {
+            let tmp = tempfile::tempdir()?;
+            return run_isolated(
+                "ops::daemon_tests::daemon_loop_reaps_hc_events_child_on_stop",
+                &tmp,
+                &tmp.path().join("hc.pid"),
+            );
+        }
+
+        let pid_file = run_until_hc_starts()?;
+        let pid = std::fs::read_to_string(&pid_file).context("hc events did not start")?;
+        let pid = sysinfo::Pid::from_u32(pid.parse()?);
+        let mut system = sysinfo::System::new()?;
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        // Let the fixture exit on its own if the assertion fails against the old loop.
+        std::fs::write(pid_file.with_extension("stop"), "")?;
+        assert!(
+            system.process(pid).is_none(),
+            "hc events child {pid} was not reaped"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_loop_does_not_respawn_hc_events_after_stop() -> Result<()> {
+        if std::env::var_os(HC_PID_FILE).is_none() {
+            let tmp = tempfile::tempdir()?;
+            return run_isolated(
+                "ops::daemon_tests::daemon_loop_does_not_respawn_hc_events_after_stop",
+                &tmp,
+                &tmp.path().join("hc.pid"),
+            );
+        }
+
+        let pid_file = run_until_hc_starts()?;
+        // The event thread sleeps 5s between launches, so give it longer than one cycle.
+        std::thread::sleep(Duration::from_secs(7));
+        let launches = std::fs::read_to_string(pid_file.with_extension("launches"))?;
+        assert_eq!(
+            launches.lines().count(),
+            1,
+            "hc events respawned after the loop stopped: {launches}"
+        );
         Ok(())
     }
 }

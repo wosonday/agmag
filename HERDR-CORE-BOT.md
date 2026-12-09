@@ -1,6 +1,6 @@
 # Điều phối nền với herdr-core và `agm` (`agmag`), quy tắc tin nhắn và Understand-Anything (`.ua/`)
 
-Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [BOT-CEO.md](BOT-CEO.md). Phạm vi: (1) dùng **`agm` (`agmag` v0.11.0)** đứng trên `hc` (`herdr-core`) để chạy nền, giao việc, đo token/quota, xoay vòng, ghi `BRANCHES.md` có khóa (`agm branch`), MCP server cho quản lý/duyệt kèm `resources` `skill://` và lọc theo vai (`agm mcp`; chi tiết [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)), engine workflow `agm workflow`, báo cáo ratchet (`agm ratchet report`), và kiểm sức khoẻ trước spawn (`agm sys --check`); (2) tin nhắn ngắn & hộp thư; (3) thiết lập **Understand-Anything (`.ua/`)**, kiểm soát quyền ghi Shared Memory và **Ponytail** trên từng template.
+Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [BOT-CEO.md](BOT-CEO.md). Phạm vi: (1) dùng **`agm` (`agmag` v0.11.1)** đứng trên `hc` (`herdr-core`) để chạy nền, giao việc, đo token/quota, xoay vòng, ghi `BRANCHES.md` có khóa (`agm branch`), MCP server cho quản lý/duyệt kèm `resources` `skill://` và lọc theo vai (`agm mcp`; chi tiết [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)), engine workflow `agm workflow`, `agm gate run` cho lane thủ công, báo cáo ratchet (`agm ratchet report`), và kiểm sức khoẻ trước spawn (`agm sys --check`); (2) tin nhắn ngắn & hộp thư; (3) thiết lập **Understand-Anything (`.ua/`)**, kiểm soát quyền ghi Shared Memory và **Ponytail** trên từng template.
 
 ---
 
@@ -11,7 +11,7 @@ Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (
 | Thành phần | Đảm nhận | Lệnh chính |
 |---|---|---|
 | **`hc` (`herdr-core`)** | Chạy nền terminal, đọc màn hình, gõ phím, phát `hc events --json`, đặt `HC_TERMINAL_ID` | `hc run`, `hc read`, `hc attach`, `hc ls`, `hc server start\|status` |
-| **`agm` (`agmag` v0.11.0)** | Theo dõi `hc events`, đo token & hạn mức (Claude, Codex, `agy`, **OpenCode Go** `5h`/`7d`/`mo`), hộp thư, `agm send`, `max_workers`, ngân sách (kể cả chặn provider & `block_on_stale_quota`), xoay vòng phiên, khóa tệp `BRANCHES.md`, engine workflow bền vững + cổng đa ngôn ngữ/`audit_receipts`, tổng hợp `ratchet report`, MCP stdio 10 tool + `resources` `skill://` + lọc theo vai, kiểm sức khoẻ trước spawn & bảo vệ không tự kill Claude/Codex | `agm daemon`, `agm tui`, `agm spawn [--ignore-health]`, `agm send`, `agm inbox`, `agm reply`, `agm quota --refresh`, `agm manage`, `agm rotate`, `agm cleanup`, `agm budget`, `agm policy`, `agm approval`, `agm hook`, `agm branch get\|set`, `agm workflow submit\|ls\|show\|resume\|cancel`, `agm ratchet report`, `agm skills ls\|resolve`, `agm sys --check`, `agm log --grep`, `agm mcp [--role]` |
+| **`agm` (`agmag` v0.11.1)** | Theo dõi `hc events`, đo token & hạn mức (Claude, Codex, `agy`, **OpenCode Go** `5h`/`7d`/`mo`), hộp thư, `agm send`, `max_workers`, ngân sách (kể cả chặn provider & `block_on_stale_quota`), xoay vòng phiên, khóa tệp `BRANCHES.md`, engine workflow bền vững + cổng đa ngôn ngữ/`audit_receipts`, `agm gate run` + `lane_receipts` cho lane thủ công, tổng hợp `ratchet report`, MCP stdio 10 tool + `resources` `skill://` + lọc theo vai, kiểm sức khoẻ trước spawn & bảo vệ không tự kill Claude/Codex | `agm daemon`, `agm tui`, `agm spawn [--ignore-health]`, `agm send`, `agm inbox`, `agm reply`, `agm quota --refresh`, `agm manage`, `agm rotate`, `agm cleanup`, `agm budget`, `agm policy`, `agm approval`, `agm hook`, `agm branch get\|set`, `agm gate run`, `agm workflow submit\|ls\|show\|resume\|cancel`, `agm ratchet report`, `agm skills ls\|resolve`, `agm sys --check`, `agm log --grep`, `agm mcp [--role]` |
 | **Wrapper worktree (tùy chọn)** | Tạo `git worktree`, đọc `tier:` / `skills:` dạng CSV trong `.agents/tasks/<ID>.md`, gọi `agm spawn`; chọn skill theo giai đoạn, không chặn cứng ở 2 | `dispatch.sh`, `cleanup-wt.sh` |
 
 **Lưu ý đo lường:** `agm cost --by model` tách tự động OpenCode theo `provider/id` (`opencode-go/deepseek-v4-pro`, `openai/gpt-6.1-sol`, `nvidia-kimi/moonshotai/kimi-k3.1-pro`). Cột **USD** là giá trị quy đổi theo giá API niêm yết (`assets/prices.toml`); chi phí API thực trả nằm ở `billed (API)` của `agm cost --summary`. Cài `agm` bằng `cargo install --path .` (dữ liệu mặc định tại `~/.agmag/`, đổi qua `AGM_HOME`).
@@ -97,14 +97,14 @@ Các mẫu dưới đây dùng [Skill Routing](docs/SKILL-ROUTING.md): một wor
 **Ngữ cảnh CEO/Codex High:** theo [Context Rotation](docs/CONTEXT-ROTATION.md), phiên đã managed tự gọi `agm rotate <terminal-của-mình>` ở 50%, dự trữ đến 55% chỉ để bàn giao; task dài thường chọn 40% (35–45%) hoặc thấp hơn khi có dự báo cụ thể. Daemon cũng tự xoay vòng mọi phiên Claude Code/Codex đã managed ở `interactive_ctx_rotate` (mặc định 50%), nên mốc 40% là việc phiên tự chủ động; không đổi `ctx_rotate` chung (dành cho thợ OpenCode) để đạt ngưỡng theo vai. Trước khi giao lại phải giữ task đang chạy và quyền đã duyệt trong handoff.
 
 > **Quy tắc `agm` nhúng vào `AGENTS.md` / `CLAUDE.md`:**
-> - Gửi tin ngắn (1–3 dòng, không truyền lịch sử hội thoại): `agm send <terminal> --type ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL --task <ID> "<tóm tắt; xem tệp>"` (tin lưu bằng mã tiếng Anh; mã tiếng Việt của agm < 0.9 vẫn được nhận)
+> - Gửi tin ngắn (1–3 dòng, không truyền lịch sử hội thoại): `agm send <terminal> --type <KIND> --task <ID> "<tóm tắt; xem tệp>"` (nhận cả mã tiếng Anh `ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL`)
 > - Cần người dùng quyết định: `agm send user --type QUESTION --task <ID> "<câu hỏi>"`
 > - Không dùng `agm kill` với Claude/Codex. Không sửa `.agents/memory/published/` hay `.ua/` trừ Claude CEO.
 > - Ghi `BRANCHES.md` chỉ qua `agm branch set` / `agm_branch_update`. Profile quản lý/review mount `agm mcp` đầy đủ; thợ có thể mount `agm mcp --role worker` (chỉ `agm_send`, `agm_quota`, `agm_branch_get` + `resources/*`, không spawn/ghi `BRANCHES.md`).
 
 **1) `worker-fast.md` / `worker-mid.md` / `worker-strong.md` (OpenCode Workers — Ponytail rút gọn):**
 
-*(Ưu tiên `opencode-go/deepseek-v4.1-flash` cho `fast/mid`, `opencode-go/deepseek-v4-pro` cho `strong` sau qualification; `command: opencode` không tự khóa model nên cần kiểm model thực hoặc truyền `--model` khi dùng `opencode run`.)*
+*(`command: opencode` và `dispatch.sh` bên dưới chỉ chọn template, không khóa model. Cho `explore` hoặc `worker-fast` đủ điều kiện, dùng [lệnh `opencode run --model` chỉ đích danh Free](docs/OPENCODE-WORKERS-REVIEWER.md#dispatch-with-opencode-free) trong đúng worktree. `worker-mid` dùng Go Flash; `strong` dùng Go Pro sau qualification.)*
 
 ```markdown
 ---
@@ -130,16 +130,16 @@ ready: quiet
 ---
 Bạn là Audit. Không sửa mã nguồn.
 Ưu tiên script/CI, không gọi LLM chỉ để chạy lệnh xác định. Nếu được giao diễn giải lỗi, chỉ đọc workflow phù hợp và giữ verification trước khi báo kết quả.
-Chạy kiểm trên worktree của `<ID>`:
-1. Phạm vi & quyền ghi: `git diff --name-only <base>...HEAD` nằm hoàn toàn trong `files_allowed`, khớp `.agents/log/<ID>.md`, KHÔNG chạm cấu hình lint, `.agents/memory/published/`, `.ua/` hay `BRANCHES.md`.
-2. Chặn lách rule: từ chối `CHƯA ĐẠT` ngay nếu diff thêm mới `eslint-disable`, `@ts-ignore`, `@ts-nocheck`.
+Chạy kiểm trên worktree của `<ID>` (dùng `scripts/check_guardrails.py --base <base> --head HEAD --files-allowed .agents/tasks/<ID>.md --commit-prefix "<ID>:"`):
+1. Phạm vi & quyền ghi: `git diff --name-only <base>...HEAD` nằm hoàn toàn trong `files_allowed`, khớp `.agents/log/<ID>.md`, KHÔNG chạm cấu hình lint/type/CI, `.agents/memory/published/`, `.ua/` hay `BRANCHES.md`.
+2. Chặn lách rule: từ chối `CHƯA ĐẠT` ngay nếu diff thêm mới `eslint-disable`, `@ts-ignore`, `@ts-nocheck`, `# noqa`, `# type: ignore`, `# pyright: ignore`, hoặc `#[allow(...)]`.
 3. Lint & Test: chạy đúng lệnh kiểm trong Brief đạt 100%.
 Ghi kết quả vào `.agents/log/<ID>.md`, commit và báo qua `agm send <MANAGER> --type REPORT --task <ID> "..."`.
 ```
 
 **3) `reviewer.md` (Reviewer độc lập — Ponytail `full` khi dùng Codex Reviewer):**
 
-*(Ưu tiên `opencode-go/deepseek-v4-pro` sau qualification; đổi họ model khác nếu Pro đã viết code. Không đọc lịch sử hội thoại của thợ.)*
+*(Đây là template reviewer **dự phòng của OpenCode**. Bình thường giao `agy` Hydrogen High; khi cần OpenCode thì dùng `opencode-go/deepseek-v4-pro` đã kiểm năng lực, trừ khi Pro đã viết code. Không đọc lịch sử hội thoại của thợ.)*
 
 ```markdown
 ---
@@ -149,10 +149,10 @@ ready: quiet
 ---
 Bạn là Reviewer. Không sửa mã sản phẩm. Không đọc lịch sử chat của thợ.
 Workflow chính là `code-review` đã kiểm khả dụng theo `skill_refs`, thêm domain liên quan khi cần; Ponytail full bổ trợ complexity, không thay review correctness/security. `requesting-code-review` thuộc quản lý; `receiving-code-review` thuộc implementer sửa feedback.
-1. Đọc `.agents/tasks/<ID>.md`, `.agents/log/<ID>.md`, `git diff <base>...HEAD`, và truy vấn `.ua/` (hiểu tác động diff) + `.agents/memory/published/` (kiểm bất biến).
+1. Đọc task, log và `git diff <base>...HEAD` của đúng worktree. Tại SHA đang duyệt, đối chiếu các bất biến `published/` liên quan. Nếu đổi mã, ghi caller/test thực sự đã kiểm; nếu chỉ đổi tài liệu, ghi liên kết, ví dụ hoặc kết quả lint đã kiểm. Nêu phần chưa xác minh. Graph chỉ giúp tìm điểm vào.
 2. Kiểm tập trung: correctness, security, testing, performance, complexity (Ponytail full; không chất vấn phạm vi CEO đã duyệt).
 3. Ghi kết quả ngắn gọn vào `.agents/reviews/<ID>-<n>.md` (ĐẠT | CHƯA ĐẠT; mỗi Blocker ghi `file:line`, hậu quả, cách sửa tối thiểu). Nếu có phát hiện dài hạn hoặc xung đột bộ nhớ, ghi đề xuất vào `.agents/memory/inbox/<ID>-<agent>.md`.
-4. Áp dụng verification, ghi base/head đầu vào (dòng `Đối tượng: HEAD <sha>` — guard `ready` đòi tệp review nhắc đúng SHA này) và phần chưa kiểm, commit tệp review trên nhánh rồi báo `agm send <MANAGER> --type PASS|FAIL --task <ID> "xem .agents/reviews/<ID>-<n>.md"`.
+4. Áp dụng verification, ghi base/head đầu vào (dòng `Đối tượng: HEAD <sha>` — guard `ready` đòi tệp review nhắc đúng SHA này) và phần chưa kiểm, commit tệp review trên nhánh. Nếu đạt, báo `agm send <MANAGER> --type PASS --task <ID> "xem .agents/reviews/<ID>-<n>.md"`; nếu chưa đạt, dùng `--type FAIL`.
 ```
 
 **4) `sparring-opus.md` (Đồng Kiến trúc sư & Reviewer cấp cao — `agy` Opus High):**
@@ -162,26 +162,27 @@ Workflow chính là `code-review` đã kiểm khả dụng theo `skill_refs`, th
 ```markdown
 ---
 description: Đồng Kiến trúc sư & Reviewer cấp cao qua agy Opus High (chỉ đọc).
-command: agy --model <opus-high-slug> --mode plan --sandbox
+command: agy --model claude-opus-5-5-high --mode plan --sandbox
 ---
-Bạn là Đồng Kiến trúc sư & Reviewer cấp cao (chỉ đọc). Dùng `.ua/` và `.agents/memory/published/` để phản biện thiết kế, chia `.agents/tasks/<ID>.md`, hoặc phân xử review ca khó và gắn cờ xung đột (`type: conflict`) vào `.agents/memory/inbox/`. Báo quản lý qua `agm send`.
+Bạn là Đồng Kiến trúc sư & Reviewer cấp cao (chỉ đọc). Dùng mã tại SHA đang xét và bất biến trong `published/` (UA tùy chọn) để phản biện thiết kế, chia `.agents/tasks/<ID>.md`, hoặc phân xử review ca khó và gắn cờ xung đột (`type: conflict`) vào `.agents/memory/inbox/`. Báo quản lý qua `agm send`.
 Khi thiết kế: chọn `system-design`, thêm `architecture` khi cần ADR, Ponytail off/lite. Khi review: chọn `code-review`, domain liên quan và verification, Ponytail full. Không nạp cả hai luồng nếu chỉ được giao một vai.
 ```
 
 **5) `docs-light.md` (Cập nhật docs & báo cáo cuối — ưu tiên bậc nhẹ `agy`):**
 
-*(Dùng `gemini-3.8-flash-medium` hoặc `gemini-4-hydrogen-low` cho `.agents/reports/<ID>.md` và docs ngắn; chỉ chuyển `gemini-4-hydrogen-medium` khi sửa tài liệu kiến trúc dài.)*
+*(Dùng `gemini-4-hydrogen-low` cho `.agents/reports/<ID>.md` và docs ngắn; chuyển sang `gemini-4-hydrogen-medium` khi sửa tài liệu kiến trúc dài.)*
 
 ```markdown
 ---
 description: Cập nhật docs ngắn và tổng hợp báo cáo cuối sau Reviewer, trước Copilot.
-command: agy --model gemini-3.8-flash-medium
+command: agy --model gemini-4-hydrogen-low
 ---
 Bạn là agent Docs & Báo cáo. Không sửa code nghiệp vụ.
 Chọn `documentation` theo skill_refs đã kiểm; chỉ thêm skill artifact khi có yêu cầu định dạng cụ thể, và giữ verification khi kết thúc.
 1. Đọc `.agents/tasks/<ID>.md`, `.agents/log/<ID>.md`, `.agents/reviews/<ID>-*.md` và `git diff --stat <base>...HEAD`.
 2. Cập nhật docs bị ảnh hưởng (nếu có) và viết báo cáo ngắn gọn (≤ 300 từ) vào `.agents/reports/<ID>.md`.
 3. Ghi 1 mục vào `.agents/log/<ID>.md`, commit (`<ID>: docs: ...`), và báo `agm send <MANAGER> --type REPORT --task <ID> "SHA mới: <sha>"`.
+4. Nếu commit này đổi tệp ngoài `.agents/`, review trước đó hết hiệu lực: Reviewer duyệt lại SHA mới trước khi đặt `ready`.
 ```
 
 **6) `argon-advisor.md` (Cố vấn kỹ thuật & Tối ưu Harness — `agy` Gemini Argon):**
@@ -189,7 +190,7 @@ Chọn `documentation` theo skill_refs đã kiểm; chỉ thêm skill artifact k
 ```markdown
 ---
 description: Cố vấn kỹ thuật & tối ưu harnessing (Gemini Argon, Ponytail full khi sửa).
-command: agy --model gemini-4-argon-high
+command: agy --model gemini-pro-orchestrator-argon
 ---
 Bạn là Cố vấn Harnessing (Gemini Argon). Đọc `agm ratchet report` (hoặc `templates/ratchet_report.py`), `.agents/reports/`, `.agents/reviews/` và `.agents/memory/inbox/` để đề xuất `type: pushdown` (Lớp 7 → Lớp 1–6) hoặc cập nhật tệp harness trên nhánh riêng (áp dụng Ponytail full; không sửa code nghiệp vụ, không tự nới quy tắc cứng khi chưa có người dùng duyệt).
 Ponytail off/lite lúc phân tích, full lúc sửa đã rõ phạm vi. Dùng `writing-skills` khi chỉnh skill tái sử dụng hoặc `skill-creator` khi tạo skill mới; sửa câu chữ harness thông thường không cần nạp cả bộ công cụ tạo skill.
@@ -263,9 +264,7 @@ fi
 - **Hai tầng lưu trữ:**
   - **Bền trong Git:** `.ua/` (Knowledge Graph), `.agents/memory/published/` (tri thức dài hạn CEO duyệt), `.agents/tasks|log|reviews|reports/` (hồ sơ đầu việc chuẩn hóa).
   - **Sổ máy & Tạm:** `~/.agmag/agm.db` (tin nhắn, inbox, quota, token), `.agents/handoff/` (trong `git info/exclude`), `.agents/.runtime/` (gitignored).
-- **Quy tắc `agm send`:** đúng 7 loại (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`; mã tiếng Việt của agm < 0.9 vẫn được nhận), 1–3 dòng trỏ tới tệp bền, **không dán lịch sử chat**.
-- **Lượt chạy headless (`agm run`):** `scripts/agm-run.sh one|tasks|retake` chạy thợ `opencode run` / `codex exec` / `copilot -p`; mỗi lượt mang `AGM_RUN_ID` (`run:<id>`). Trong lượt, thợ báo `agm send parent --type REPORT` và hỏi người dùng bằng `agm send user --type QUESTION`. Kết quả do runner ghi (`agm-run`) là có thẩm quyền; xem bằng `agm run ls|show|prompt`, dừng loạt bằng `agm run cancel --batch`. Hộp thư chỉ nhận `QUESTION`/`BLOCKED` (kèm mục `STOP`) từ lượt chạy; mọi tin khác chỉ được ghi lại.
-- **Dọn tin cũ:** `agm messages prune --older-than <N>d|<N>h [--dry-run]` (chỉ người dùng ở TTY, xác nhận `y/N`) xóa tin cũ và mục hộp thư đã xử lý, giữ mục còn mở và tin của lượt chạy/workflow đang hoạt động.
+- **Quy tắc `agm send`:** đúng 7 loại (`GIAO`, `BÁO CÁO`, `LỖI`, `HỎI`, `CHẶN`, `ĐẠT`, `CHƯA ĐẠT`, hoặc mã tiếng Anh `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`), 1–3 dòng trỏ tới tệp bền, **không dán lịch sử chat**.
 - **Dọn dẹp 2 lớp tách biệt:**
   1. `agm cleanup` (chỉ người dùng, xác nhận `y/N`): dọn terminal `[HANDED OFF]` cũ sau xoay vòng.
   2. `.agents/bot/cleanup-wt.sh` (`copilot-git` chạy sau merge):
@@ -293,17 +292,19 @@ git worktree prune
 
 ### 3.1. Vận hành Understand-Anything (`.ua/`)
 
-1. **Khởi tạo 1 lần trên mỗi repo chính:** chạy `/understand` (tạo `.ua/knowledge-graph.json`), commit `.ua/` (đã loại trừ `.ua/intermediate/` và `.ua/diff-overlay.json` trong `.gitignore`; dùng `git lfs track ".ua/*.json"` nếu >10 MB).
+1. **Chỉ với repo chọn dùng UA:** CEO chạy `/understand` trên checkout chính và commit `.ua/knowledge-graph.json` (loại `.ua/intermediate/` và `.ua/diff-overlay.json`; dùng Git LFS nếu >10 MB).
 2. **Chia sẻ đọc cho mọi agent:** Claude (`/understand-chat`), Codex (`$understand-chat`), Agy (`install.sh antigravity`), Workers (nhận `files_allowed` trong Brief hoặc query qua Understand-Anything MCP chỉ đọc — không đọc thẳng cả file JSON).
 3. **Cập nhật theo batch (không dùng hook mỗi commit):** Chỉ **Claude CEO** chạy incremental `/understand` trên `main` sau các đợt merge thay đổi cấu trúc/module để tránh xung đột JSON giữa các worktree.
 
 ### 3.2. Guard kiểm tra phân quyền Shared Memory & `.ua/`
 
-Chạy tại bước Audit / trước khi `copilot-git` merge nhánh không phải của Claude CEO:
+Chạy tại bước Audit / trước khi `copilot-git` merge nhánh không phải của Claude CEO (hoặc dùng trực tiếp `python -B scripts/check_guardrails.py --base "${BASE_BRANCH:-main}" --head HEAD`, hỗ trợ đa nền tảng):
 
 ```bash
 # Trả lỗi nếu nhánh thường tự ý sửa .agents/memory/published/ hoặc .ua/
-if git diff --name-only "${BASE_BRANCH:-main}...HEAD" | grep -qE '^(\.agents/memory/published/|\.ua/)'; then
+# git diff lỗi (base sai, repo hỏng) cũng phải chặn, không được coi là "không có thay đổi".
+changed=$(git diff --name-only "${BASE_BRANCH:-main}...HEAD") || { echo "CHẶN: không đọc được diff" >&2; exit 1; }
+if grep -qE '^(\.agents/memory/published/|\.ua/)' <<<"$changed"; then
   echo "CHẶN: chỉ Claude CEO được sửa .agents/memory/published/ hoặc .ua/" >&2
   exit 1
 fi
@@ -311,7 +312,7 @@ fi
 
 ### 3.3. Checklist kiểm tra nhanh trước khi vận hành nền
 
-1. `agm --version` (`0.11.0`), `hc --version`, `agm quota --refresh`, `agm cost --by source`, `agm sys --check` hoạt động bình thường.
+1. `agm --version` (`0.11.1`), `hc --version`, `agm quota --refresh`, `agm cost --by source`, `agm sys --check` hoạt động bình thường.
 2. Đọc được source và mục `published/` liên quan; đối chiếu worktree và SHA với Task Brief. Nếu dùng graph, kiểm tra độ mới; khi thiếu graph, dùng Git/IDE để tìm caller/test.
 3. Cài **Ponytail** đúng mức (Claude CEO `lite`/`off`; Codex & Agy `full`; Workers dùng template rút gọn; không bật `ultra` mặc định).
 4. Kiểm thử 1 vòng đầy đủ với ID viết thường `test-1`: `dispatch.sh test-1` → Audit (gồm guard quyền ghi) → Reviewer → `docs-light` → `copilot-git` merge đúng SHA → `cleanup-wt.sh`.

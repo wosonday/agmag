@@ -1,4 +1,4 @@
-# Windows Agent Runtime — Verified Lessons (2026-11-24, updated 2026-11-25)
+# Windows Agent Runtime — Field Notes and Operating Instructions
 
 Field notes from one full single-lane batch (two parallel DeepSeek workers, one NVIDIA background task, `agy` reviews and docs, `copilot-git` merges) on Windows 11 with OpenCode 2.4, `agm` 0.4.1, `hc`, `agy` and GitHub Copilot CLI 1.0. Every rule below was reproduced at least once; the evidence lives in the project notebook of the batch (`.agents/decisions/`, `.agents/reviews/`). It complements [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md), [HERDR-CORE-BOT.md](../HERDR-CORE-BOT.md) and the per-tool guides in this directory.
 
@@ -7,7 +7,7 @@ Field notes from one full single-lane batch (two parallel DeepSeek workers, one 
 - A `hc` template whose `command:` contains arguments fails with `cannot start "sh": sh: not found on PATH`. This affects every `command: agy --model ...` example. Bare `command: opencode` works but does not pin a model.
 - The OpenCode 2.4 TUI has no `--model` flag. Pin the model with the argv form instead of a template:
   `hc run --bg --name w-<id>-<n> --cwd <worktree> --label agm.task=<id> --label agm.role=worker opencode run --agent worker-strong --model opencode-go/deepseek-v4-pro "<brief pointer>"`.
-- Argv spawning bypasses the `agm spawn` checks: the CEO checks `[policy].max_workers`, sets `agm budget set task:<id>` and refreshes `agm quota --refresh` by hand before each dispatch.
+- Argv spawning bypasses the `agm spawn` checks. Before dispatch, check `[policy].max_workers` and `agm quota --refresh`; set the approved token limits with `agm budget set task:<id> --soft <tokens> --hard <tokens>`.
 - Wait on a worker by **address** (`hc get <t>` until `"state":"finished"`). `hc ls` hides finished terminals, so a wait loop that looks a worker up by name never ends.
 - Keep shared `hc` templates project-neutral. Templates copied from one project carried that project's routing and paths into every other project; a missing `worker-strong` template had to be replaced by the argv form.
 
@@ -15,7 +15,7 @@ Field notes from one full single-lane batch (two parallel DeepSeek workers, one 
 
 - Every permission at `ask` level is auto-rejected, including compound commands such as `cd X && git status` that do not match the allowlist. Briefs must say: one plain command per call, from the worktree root, only allowlisted commands.
 - Consequences seen in practice: workers cannot `git rebase` (route rebases to `copilot-git`), cannot use the `hc send` fallback, and cannot report to a CEO terminal that is busy (`agm send` fails with `status_mismatch: <t> is working, not idle`). The CEO therefore watches worker state and reads `.agents/log/<ID>.md`; briefs tell workers not to retry `agm send`.
-- For a headless run registered in AGM 0.9.0+, the runner passes `AGM_RUN_ID`; `agm send parent` records a message without typing into the busy CEO terminal. Inspect it with `agm run show <id>` ([headless run guide](AGM-0.4.0-GUIDE.md#12-agm-090)). From `0.11.0`, `agm run ls` and `agm run show` emit JSON automatically when piped, and Windows vs WSL `0.10.2+` OS file locks on `BRANCHES.md` do not interlock across `/mnt/*`.
+- For a headless run registered in AGM 0.9.0+, the runner passes `AGM_RUN_ID`; `agm send parent` records a message without typing into the busy CEO terminal. Inspect it with `agm run show <id>` ([headless run guide](../README.md#7-all-commands)). From `0.11.0`, `agm run ls` and `agm run show` emit JSON automatically when piped, and Windows vs WSL `0.10.2+` OS file locks on `BRANCHES.md` do not interlock across `/mnt/*`.
 - Skill names differ per tool: OpenCode exposes `tdd`, not `test-driven-development`. Write the tool's own skill names into `skills:`.
 - **PowerShell stdin hang & `--standalone` (verified 2026-11-26 on `opencode 2.4.2`):** calling `opencode run ...` directly from PowerShell scripts can hang waiting on stdin. Pipe empty stdin and pass `--standalone` (`$null | opencode run --standalone ...`) so it executes immediately with a private server instead of reusing a potentially stale background `opencode service`.
 - **Switching two OpenAI accounts (`opencode auth switch openai "<label>"`):** verified across 3 sequential turns (`"OpenAI 2"` → `"OpenAI"` → `"OpenAI 2"`) on the same session (`-c`), preserving conversation context across switches. Keep these constraints in mind:
@@ -96,3 +96,27 @@ Lessons from a larger single-lane batch (twelve task branches, up to three paral
 
 - `codex exec -s workspace-write` launched from a background shell could not start any process (`CryptUnprotectData failed`); running it with `--dangerously-bypass-approvals-and-sandbox` needs the user's approval.
 - Modern Standby during `cargo test` makes timeout tests fail with huge elapsed times. Check Kernel-Power events 506/507 and keep the machine awake with `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`; in PowerShell pass decimal `[uint32]2147483649` because hex `0x80000001` is a negative Int32 and the call fails.
+
+## 12. Orca worktrees and the Obsidian memory vault
+
+**Find the diff for one task.** From the project repository, run `git worktree list --porcelain`. In Orca, open **Non-Orca worktrees → Show** and select the path and branch assigned by AGM. In that worktree's terminal, use the base commit from the task (PowerShell):
+
+```powershell
+git rev-parse --show-toplevel
+git status --short --branch --untracked-files=all
+git rev-parse HEAD
+git diff --stat "${baseSha}...HEAD"
+```
+
+Set `$baseSha` to the task's recorded base SHA before the last command. Compare it with Orca's diff base and compare `HEAD` with the commit under review. The three-dot diff covers committed changes; `git diff` and `git diff --cached` show unstaged and staged changes respectively. Untracked paths appear in `status`. If Orca shows a different checkout or base, use Git for this review. A clean diff or an idle tab does not mean a worker finished: check its terminal address with `hc get <address>`.
+
+**Open the approved memory.** From the main checkout, confirm the path and branch (`git worktree list --porcelain`), then open its `.agents/memory` directory directly as an Obsidian vault. Under **Files and links**, disable **Use Wikilinks** for new notes shared with other editors. Put only `/.agents/memory/.obsidian/` in the local exclude file reported by `git rev-parse --path-format=absolute --git-path info/exclude` if the vault settings should stay local. This rule applies to untracked settings, not to files already in Git.
+
+Check with `git check-ignore -v -- .agents/memory/.obsidian/workspace.json` and compare `git status --short --untracked-files=all` before and after opening the vault. Merely opening it should not add changes to the checkout. If settings are already tracked, leave them intact and follow the repository's policy. Never exclude `published/` to obtain a clean status. When you need a decision, pass its repo-relative path and section in `refs:`; a proposal still in a task worktree is not yet published on `main`.
+
+## 13. Understand-Anything in a Worktree (2026-12-07)
+
+- **Worktree redirect & secret isolation:** By default, `/understand` redirects output from a git worktree to the main checkout. When building in a worktree, set `UNDERSTAND_NO_WORKTREE_REDIRECT=1` and stop if the project root resolves to the main checkout (the main checkout may hold `.env` and data). A fresh worktree has no ignored files, so secrets and data cannot be sent to the model from there.
+- **Non-interactive brief & Codex dispatch:** In non-interactive runs, the brief must say not to wait for the `.understandignore` confirmation or the `>100` files gate. In this project, the plugin was not registered as a Codex skill; Codex (`opencode run`, `openai/gpt-6.1-sol`, launched with `hc run`) followed `~/.understand-anything-plugin/skills/understand/SKILL.md` read through shell commands, and spawned subagents.
+- **Observed build & quota impact:** Result: 305 files, 25/25 batches, 1100 nodes, 3731 edges, 10 layers, `knowledge-graph.json` 1.4 MB, about 27 minutes, 0 validation errors, 16 orphan-node warnings. The committed `.ua/` files add about 64,700 lines to git. The run used a large share of the Codex 5-hour window (19% used before; 85% used after, which also includes one small formatting task).
+- **GitNexus cleanup:** The project removed its GitNexus MCP config and docs; keep historical lesson logs.

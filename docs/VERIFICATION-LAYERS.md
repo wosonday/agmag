@@ -10,12 +10,12 @@ Operational reference for pushing defects out of Layer 7 agent prose/review into
 
 | Layer | Purpose | Harness & Project Mechanisms |
 |---|---|---|
-| **1. Codebase shape** | Make invalid states unrepresentable and bad patterns hard to copy | Strict TS/Python/Rust types, `domain/` vs `io/`/`adapters/` boundaries, AST codemods, deleting dead code/legacy APIs, `templates/AGENTS.md` (agent-tutorial) |
+| **1. Codebase shape** | Make invalid states unrepresentable and bad patterns hard to copy | Strict TS/Python/Rust types, `domain/` vs `io/`/`adapters/` boundaries, AST codemods, deleting dead code/legacy APIs, [templates/AGENTS.md](../templates/AGENTS.md) |
 | **2. Static analysis** | Catch errors, boundary leaks, and suppressions before code executes | [ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md), `scripts/check_guardrails.py`, typecheckers (`tsc`, `pyright`/`mypy`), unused-export checks (`knip`, `vulture`) |
 | **3. Testing** | Prove behavior against real boundaries rather than mocks | Integration/E2E > mock-heavy unit tests, snapshot/property-based/fuzz/mutation tests (Section 4) |
 | **4. Formal methods** | Exhaustively explore event interleavings & stuck states | Opt-in small TLA+ / TLC statecharts for payment, queue, retry, workflow, and lock flows (Section 6) |
 | **5. Runtime** | Enforce invariants in execution and capture verifiable artifacts | Runtime assertions, boundary schemas, Deterministic Simulation Testing (DST), structured logs/artifacts, feature flags/canary, `agm` guards |
-| **6. Feedback loop** | Give agents fast, reproducible, fail-closed signals to self-fix | `lint_harness.py`, `check_guardrails.py`, `templates/check_brief.py`, `templates/check_review.py`, `agm ratchet report`, `agm >= 0.10` multi-language workflow gate / `audit_receipts`, Fast vs Full CI gates |
+| **6. Feedback loop** | Give agents fast, reproducible, fail-closed signals to self-fix | `lint_harness.py`, `check_guardrails.py`, `templates/check_brief.py`, `templates/check_review.py`, `agm ratchet report`, `agm >= 0.10` multi-language workflow gate / `audit_receipts`, `agm >= 0.11.1` `agm gate run` / `lane_receipts`, Fast vs Full CI gates |
 | **7. Agent judgment** | Keep ONLY what Layers 1–6 cannot deterministically decide | Spec soundness, design trade-offs, naming intent, abstraction value, boundary `try/except` justification ([SKILL-ROUTING.md](SKILL-ROUTING.md)) |
 
 ---
@@ -54,8 +54,8 @@ Deterministic gate integrity rules (checked across all workflows, including [DIR
 
 ## 3. Downward Ratchet (Gardener Loop) & Memory Format
 
-1. **Tag review findings:** Every Blocker in `.agents/reviews/<ID>-<n>.md` carries a `class:` tag from a closed enum (`CODE_HYGIENE` keys plus `spec`, `security`, `scope`, `concurrency`, `other`), validated by `templates/check_review.py` (agent-tutorial).
-2. **Sprint ratchet scan:** At sprint end (alongside `/ponytail-debt`), Claude CEO runs **`agm ratchet report [.agents/reviews] [--threshold 2] [--json]`** as the primary built-in command when `agm >= 0.11.0` is installed (no DB or Python needed), or `templates/ratchet_report.py` (agent-tutorial) as the standalone / Direct Mode fallback (identical JSON output).
+1. **Tag review findings:** Every Blocker in `.agents/reviews/<ID>-<n>.md` carries a `class:` tag from a closed enum (`CODE_HYGIENE` keys plus `spec`, `security`, `scope`, `concurrency`, `other`), validated by [templates/check_review.py](../templates/check_review.py).
+2. **Sprint ratchet scan:** At sprint end (alongside `/ponytail-debt`), Claude CEO runs **`agm ratchet report [.agents/reviews] [--threshold 2] [--json]`** as the primary built-in command when `agm >= 0.11.0` is installed (no DB or Python needed), or [templates/ratchet_report.py](../templates/ratchet_report.py) as the standalone / Direct Mode fallback (identical JSON output).
 3. **Propose push-down:** When a finding class appears **>= 2 times** (or once with `severity: high` / `critical`), `argon-advisor` writes a `type: pushdown` proposal to `.agents/memory/inbox/<ID>-agy.md` specifying target layer (1–6), deterministic mechanism, negative + positive test cases, and stale Layer 7 prose to retire. Do not ratchet on a single minor occurrence.
 4. **Tighten & retire prose:** On an approved `harness/*` task, add the check and tests, update `harness:enforcement-map`, decrement `RESIDUAL_BUDGET`, and remove retired prose from worker prompts and project `AGENTS.md`.
 5. **Opt-in memory format for target projects:**

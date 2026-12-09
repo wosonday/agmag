@@ -1,11 +1,11 @@
 # NVIDIA NIM — Read-Only Background Work, Off the Critical Path
 
 
-Policy A in [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md) uses slower NVIDIA models for nonurgent work; DeepSeek Go handles interactive work per the [routing table](OPENCODE-WORKERS-REVIEWER.md). No additional review stage or pre-merge gate.
+Policy A in [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md) uses NVIDIA for nonurgent background work. For interactive lookup and qualified small edits, use the [OpenCode Free route](OPENCODE-WORKERS-REVIEWER.md#dispatch-with-opencode-free). NVIDIA adds no review stage or pre-merge gate.
 
 ## 1. Models and Trial Roles
 
-These three IDs are present in the workspace catalog. API quality, latency, actual context limits, tool calling, pricing and quota have not been benchmarked. Assignments below are **trial hypotheses**, not capability rankings.
+All three IDs appear in `opencode models`. In the [Windows log trials](WINDOWS-AGENT-RUNTIME.md#8-nvidia-background-qualification), Nemotron found five planted issues in 161 seconds; Mistral later summarized longer logs where Nemotron and Kimi timed out. These results apply to those snapshots only. Check cost, quota and suitability for the specific task before dispatch.
 
 <!-- harness:background:start -->
 | Role | Model | Expected output |
@@ -19,7 +19,7 @@ Do not assign code, default review or Audit; do not let these agents edit docs/h
 
 ## 2. Safety Contract
 
-Lint checks this table across languages. **This is not OpenCode configuration or keys automatically interpreted by `agm`**; the CEO enforces new limits manually until a verified wrapper exists.
+Harness lint checks this table against the routing contract. The CEO enforces its limits; `agm` does not read them as configuration keys.
 
 <!-- harness:safety:start -->
 | Rule | Value | Meaning |

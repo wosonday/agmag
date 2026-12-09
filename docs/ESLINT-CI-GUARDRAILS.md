@@ -1,6 +1,6 @@
 # Mandatory ESLint & CI Guardrails for All Models (Trading Static Checks for Lightweight Models)
 
-Supplement to [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md) (§2, §6), [HERDR-CORE-BOT.md](../HERDR-CORE-BOT.md) (§1.4 `auditor.md`), and [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md).
+Supplement to [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md) (§1.3, §4), [VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md), [HERDR-CORE-BOT.md](../HERDR-CORE-BOT.md) (§1.4 `auditor.md`), and [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md).
 
 ---
 
@@ -16,13 +16,13 @@ Every model, including DeepSeek Flash/Pro Go, needs guardrails; lightweight or a
 
 Enforcing **ESLint (`--max-warnings 0`) + `git diff` bypass checks + hard CI gates** solves this:
 - Lint catches configured static errors and returns locations for workers to fix; no benchmark supports an “80% in 1 second” guarantee. It does not replace business tests or review.
-- `worker-fast/mid` now prefer Flash Go within allocation, with qualified Pro Go for review/strong work; approved free/local sources are fallbacks per [current routing](OPENCODE-WORKERS-REVIEWER.md).
+- Free handles qualified `worker-fast` edits and Go Flash handles `worker-mid`. Both pass the same CI gate and independent review; see [current routing](OPENCODE-WORKERS-REVIEWER.md).
 
 ---
 
-## 2. Seven Mandatory ESLint Rule Groups for Every Model
+## 2. Eight Mandatory Static Guardrail Groups for Every Model
 
-| Group | Mandatory ESLint Rules (`"error"`) | Lightweight-Model Failure Prevented |
+| Group | Mandatory Static Rules / Tools | Failure Prevented |
 |---|---|---|
 | **A. File & Function Size Caps (Context Hygiene)** | `max-lines` (≤ 350 LOC), `max-lines-per-function` (≤ 70 LOC), `complexity` (≤ 10), `max-depth` (≤ 3), `max-params` (≤ 4) | Prevents "God files" / giant functions that bloat context for later agents |
 | **B. No TypeScript Escape Hatches** | `@typescript-eslint/no-explicit-any`, `@typescript-eslint/ban-ts-comment` (forbids `ts-ignore`/`ts-nocheck`), `@typescript-eslint/no-unused-vars`, `@typescript-eslint/consistent-type-imports` | Stops `: any` and `// @ts-ignore` workarounds when a model struggles with types |
@@ -31,6 +31,7 @@ Enforcing **ESLint (`--max-warnings 0`) + `git diff` bypass checks + hard CI gat
 | **E. Architecture & Lane Boundaries** | `no-restricted-imports`, `no-duplicate-imports` | Prevents core/domain layers from importing UI layers or crossing into other lanes |
 | **F. Minimal `try/catch` & Anti-Bloat Hygiene** | `no-useless-catch`, `no-unreachable`, `no-else-return`, `no-useless-return`, `no-lonely-if`, `no-unneeded-ternary`, `no-extra-boolean-cast`, `no-unused-expressions`, `@typescript-eslint/no-unnecessary-condition`, `@typescript-eslint/no-redundant-type-constituents` | Eliminates redundant `try/catch` wrappers, dead branches, trivial `else` after `return`, and defensive bloat |
 | **G. Function Naming & Case Conventions** | `@typescript-eslint/naming-convention`, `id-length`, `id-denylist` | Enforces language case rules, clear verb-first naming, and bans vague placeholders or cryptic abbreviations |
+| **H. Strict Types, Boundaries, Unused Exports & AST Codemods** | `tsconfig` (`strict: true`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`), `pyright`/`mypy --strict`; `eslint-plugin-boundaries`/`dependency-cruiser`/`import-linter`/Cargo crate visibility; `knip`/`vulture`/`cargo-machete`; AST codemods (`ast-grep`/`jscodeshift`/`libcst`) | Keeps module boundaries strict, catches repo-wide dead exports, and performs mechanical migrations via AST rather than error-prone agent edit loops |
 
 ### 2.1. Mandatory Code Hygiene & Minimal `try/except` Contract
 
@@ -191,37 +192,55 @@ export default tseslint.config(
       "id-length": ["error", { min: 2, exceptions: ["i", "j", "k", "x", "y", "z", "_"] }],
       "id-denylist": ["error", "doWork", "handleData", "processData", "process1", "calcPrc", "btnClk"],
     },
+  },
+  {
+    files: ["**/*.test.{ts,tsx,js,jsx,mts,cts}", "**/*.spec.{ts,tsx,js,jsx,mts,cts}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "TryStatement",
+          message: "Do not use try/catch in tests; use expect(...).toThrow().",
+        },
+      ],
+    },
+  },
+  {
+    files: ["src/domain/**/*.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "TryStatement",
+          message: "Keep try/catch out of pure domain logic; handle errors at io/ or orchestrator boundaries.",
+        },
+      ],
+    },
   }
 );
 ```
 
 ---
 
-## 4. Blocking `eslint-disable` / `@ts-ignore` Bypasses on `git diff`
+## 4. Blocking Lint Bypasses & Config Tampering on `git diff`
 
-When lightweight models hit `max-lines-per-function` or `no-explicit-any`, they often try to prepend `/* eslint-disable ... */` to make `eslint` pass. Both **Audit (`auditor.md`)** and **CI** run this diff check:
+When models hit `max-lines-per-function`, `no-explicit-any`, or strict Python/Rust lints, they may try to insert `eslint-disable`, `@ts-ignore`, `# noqa`, `# type: ignore`, or `#[allow(...)]`, or edit lint/type/CI configs to make checks pass. Both **Audit** and **CI** run [scripts/check_guardrails.py](../scripts/check_guardrails.py) (which fails closed on invalid bases, blocks TS/JS/Python/Rust suppressions including multiline Rust attributes, blocks unauthorized config/workflow/verification-script changes, and protects `.agents/memory/published/` and `.ua/`):
 
 ```bash
 #!/usr/bin/env bash
-# scripts/check-no-lint-bypass.sh — Block newly added eslint-disable / @ts-ignore / @ts-nocheck
+# scripts/check-no-lint-bypass.sh — Multi-language lint bypass & config guard
 set -euo pipefail
 BASE="${1:-origin/main}"
-
-# Keep git outside if: an invalid base or git error must fail, not report success.
-DIFF=$(git diff --no-ext-diff --no-color "$BASE"...HEAD -- \
-  '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.mts' '*.cts')
-if printf '%s\n' "$DIFF" | grep -v '^+++' | grep -E '^\+.*(eslint-disable|@ts-ignore|@ts-nocheck)'; then
-  echo "CI GATE ERROR: Model added eslint-disable / @ts-ignore / @ts-nocheck in diff!" >&2
-  echo "Fix the types or split the function instead of disabling rules." >&2
-  exit 1
-fi
+PY=python3
+command -v python3 >/dev/null 2>&1 || PY=python
+"$PY" scripts/check_guardrails.py --base "$BASE" --head HEAD --range-mode three-dot
 ```
 
 ---
 
 ## 5. Blocking GitHub Actions CI Workflow (`.github/workflows/ci-guardrails.yml`)
 
-Any non-compliant model or bypass attempt fails CI, and **`copilot-git` rejects the merge** (`status: failed`):
+The guard runs **before** dependency installation (`npm ci`) so modified configs or install scripts cannot run before tampering is caught, and uses the explicit PR base or push `before` SHA (never `HEAD~1`, which misses earlier commits in a multi-commit push). Protect the workflow file and `scripts/check_guardrails.py` via repository branch protection so no feature branch can weaken its own gate. Any violation fails CI and **`copilot-git` rejects the merge** (`status: failed`):
 
 ```yaml
 name: CI Guardrails (Model Compliance)
@@ -239,28 +258,33 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Guard lint bypasses and config tampering (before install)
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          BASE_REF="${PR_BASE_SHA:-${PUSH_BEFORE_SHA:-}}"
+          set -euo pipefail
+          [ -n "$BASE_REF" ] || { echo "::error::Missing explicit base SHA." >&2; exit 2; }
+          case "$BASE_REF" in
+            0000000000000000000000000000000000000000)
+              echo "::error::All-zero push before SHA requires an explicit base." >&2
+              exit 2
+              ;;
+          esac
+          RANGE_MODE="three-dot"
+          if [ "${EVENT_NAME:-}" = "push" ]; then RANGE_MODE="two-dot"; fi
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" scripts/check_guardrails.py --base "$BASE_REF" --head HEAD --range-mode "$RANGE_MODE"
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
       - run: npm ci
-
-      - name: Block ESLint config edits or eslint-disable/@ts-ignore in diff
-        run: |
-          BASE_REF="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
-          set -euo pipefail
-          CHANGED=$(git diff --no-ext-diff --name-only "$BASE_REF"...HEAD)
-          DIFF=$(git diff --no-ext-diff --no-color "$BASE_REF"...HEAD -- \
-            '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.mts' '*.cts')
-          if printf '%s\n' "$CHANGED" | grep -E '(^|/)(eslint\.config\.[^/]+|\.eslintrc[^/]*)$'; then
-            echo "::error::Models may not modify ESLint configuration on feature branches!"
-            exit 1
-          fi
-          if printf '%s\n' "$DIFF" | grep -v '^+++' | grep -E '^\+.*(eslint-disable|@ts-ignore|@ts-nocheck)'; then
-            echo "::error::Detected newly added eslint-disable / @ts-ignore in diff!"
-            exit 1
-          fi
 
       - name: Strict ESLint (0 warnings, 0 errors)
         run: npx eslint . --max-warnings 0 --report-unused-disable-directives
@@ -278,14 +302,14 @@ jobs:
 
 1. **Gate 1 — Worker worktree (`worker-fast/mid/strong`):**
    - Before every commit, the worker must pass `npx eslint . --max-warnings 0` (or `ruff check .` for Python, `cargo clippy --all-targets -- -D warnings` for Rust). No reporting `done` while lint/tests fail.
-2. **Gate 2 — `auditor` (free model):**
-   - Re-runs lint + `check-no-lint-bypass.sh` + tests. Any violation or new `eslint-disable` triggers immediate **`CHƯA ĐẠT` (`FAIL`)** back to the worker **without spending Reviewer tokens**.
+2. **Gate 2 — `auditor` (`script/CI`; model only interprets failures afterwards):**
+   - Deterministically runs lint + typecheck + `scripts/check_guardrails.py` + tests. Any violation or suppression triggers immediate **`CHƯA ĐẠT` (`FAIL`)** back to the worker **without spending Reviewer tokens**; a free/local model is invoked only to summarize or interpret an already-failed log when needed.
 3. **Gate 3 — CI & `copilot-git`:**
     - If post-merge checks or CI fail on `main`, `copilot-git` aborts/`git revert`s and marks `status: failed` in `BRANCHES.md`.
 
-### 6.1. Python (Ruff) & Rust (Clippy) Anti-Bloat & `try/except` Lint Rules
+### 6.1. Python (Ruff + Typechecker) & Rust (Clippy) Anti-Bloat & Guardrail Rules
 
-For Python repositories, configure Ruff in `pyproject.toml` to catch unused code, blind/broad exception handling, redundant control flow, and test `try/except` anti-patterns:
+For Python repositories, configure Ruff in `pyproject.toml` alongside a strict typechecker (`pyright` or `mypy --strict` — Ruff is not a typechecker) and `scripts/check_guardrails.py --check-test-try` (AST check for test `try/except`):
 
 ```toml
 [tool.ruff.lint]
@@ -302,8 +326,11 @@ select = [
   "C4",     # flake8-comprehensions: unnecessary list()/dict() wrappers
   "BLE",    # flake8-blind-except: BLE001 forbid broad `except Exception` / `except BaseException`
   "TRY",    # tryceratops: TRY002/004/203/300/301 forbid useless/bloated try/except blocks
-  "PT",     # flake8-pytest-style: enforce pytest.raises() instead of try/except in tests
-  "PLC2401", "PLC2403", # non-ASCII identifier checks to enforce standard English naming
+  "PT",     # flake8-pytest-style: pytest conventions (supplement with AST --check-test-try)
+  "ERA",    # eradicate: remove commented-out dead code
+  "PGH",    # pygrep-hooks: PGH003/PGH004 require specific codes on type: ignore / noqa
+  "RUF100", # Ruff: flag unused noqa directives
+  "PLC2401", "PLC2403", # flag non-ASCII identifiers (does not verify English grammar)
   "C901",   # mccabe complexity cap
   "PLR0911", "PLR0912", "PLR0913", "PLR0915", # too many returns/branches/args/statements
 ]
@@ -316,22 +343,25 @@ max-complexity = 10
 ```
 
 - **Never run `ruff check --fix` blindly across an entire repository:** auto-fix can delete intentional module re-exports or test-monkeypatched imports (when `__all__` or explicit comments are missing). Always inspect `ruff check` output first or declare `__all__` explicitly.
-- **Python diff audit:** reject newly added bare `except:`, undocumented `except Exception`, `# noqa`, or `# type: ignore` in feature diffs; allow `BLE001` only in documented orchestrator fault-isolation boundaries.
+- **Python diff & AST audit:** `scripts/check_guardrails.py` blocks newly added `# noqa`, `# type: ignore`, `# pyright: ignore`, `[tool.ruff]`/`[tool.mypy]`/`[tool.pyright]`/`[tool.pytest]` edits, and (with `--check-test-try`) `try/except` blocks in Python tests (allow explicit `# allow-test-try:` only for OS/subprocess cases); combine with `vulture` for repo-wide dead code and `import-linter`/`tach` for module boundaries.
 
-For Rust repositories, enforce Clippy with zero warnings plus anti-bloat lints:
+For Rust repositories, enforce formatting, tests, and Clippy with zero warnings plus suppression/anti-bloat lints:
 
 ```sh
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings \
   -W clippy::redundant_else \
   -W clippy::needless_return \
   -W clippy::unnecessary_wraps \
   -W clippy::module_name_repetitions \
   -W clippy::wrong_self_convention \
-  -W clippy::cognitive_complexity
+  -W clippy::cognitive_complexity \
+  -W clippy::allow_attributes \
+  -W clippy::allow_attributes_without_reason
 ```
 
-- **Semantic naming review (all languages):** beyond static linters (`naming-convention`, Ruff `N`, Clippy `module_name_repetitions`), Audit/Reviewer checks every new or renamed function for verb-first intent (`is_`/`has_`/`can_`/`should_` for booleans), standard English without cryptic abbreviations (`calcPrc`, `btnClk`) or generic placeholders (`handleData`, `doWork`), no class/module prefix repetition, singular/plural alignment, and consistent verb vocabulary across the codebase.
-- Reject newly added `#[allow(...)]` suppressions in feature diffs unless explicitly approved in the Task Brief.
+- **Semantic naming & unused crates:** beyond static linters (`naming-convention`, Ruff `N`, Clippy `module_name_repetitions`), Audit/Reviewer checks naming intent ([Section 2.2](#22-function-naming-conventions-all-languages)); Clippy does not prove absence of unused public exports or dependencies, so pair it with `-D dead_code` / `cargo-machete` where appropriate.
+- `scripts/check_guardrails.py` rejects newly added `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, `cfg_attr(..., allow(...))` (including multiline attributes) and unauthorized edits to `clippy.toml` or `Cargo.toml` `[lints]`.
 
 ## 7. Lint the Harness Documents Themselves
 

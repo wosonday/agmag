@@ -19,12 +19,12 @@ GitHub Copilot CLI (`copilot-git`) is the **only agent** permitted to integrate 
 
 Depending on project mode, `copilot-git` receives work from:
 - **Multi-lane (`BOT-CEO.md`):** read entries with **`status: ready`** via `agm branch get <lane>/<slug> --file <abs>/BRANCHES.md` (or the MCP tool `agm_branch_get`), checking that all `depends_on` branches are `merged`/`deployed`.
-- **Single-lane (`AGENTS-TUTORIAL.md`):** receive a handoff packet from `codex-mgr` / Architect (branch name, full `head` SHA, test commands + real counts, Audit + Review reports, and Hydrogen Medium docs confirmation).
+- **Single-lane (`AGENTS-TUTORIAL.md`):** receive the branch, full `head` SHA, test commands and counts, Audit and Review reports, and confirmation of any required docs updates from `codex-mgr` / Architect.
 
 **Immediately reject and return `needs-rebase` / `failed` if:**
 1. The main checkout is dirty (`git status --short` has uncommitted files). Only exception: the user explicitly approved leaving named files as they are, the merge task file lists them, and `git merge-tree` shows the merge does not touch them; those files are never staged, restored or stashed.
 2. The branch's `head` SHA does not match the approved SHA from Review/Docs (extra commits added after `ready`).
-3. Audit/Review results or required doc updates are missing.
+3. Audit/Review results (`scripts/check_guardrails.py`, `templates/check_review.py --require-pass --expected-sha <sha>`) or required doc updates are missing.
 4. Any branch in `depends_on` has not been merged into `main`.
 5. A non-CEO feature branch modifies `.agents/memory/published/` or `.ua/` without explicit Claude CEO approval.
 
@@ -34,9 +34,9 @@ Depending on project mode, `copilot-git` receives work from:
 
 1. **Mark `merging`** with `agm branch set <lane>/<slug> status=merging --file <abs>/BRANCHES.md` (or `agm_branch_update`; from `agm >= 0.10.2`, `agm` takes an OS file lock `branches.lock` released immediately by the kernel on crash with no 60 s stale reclaim — never `mkdir` locks by hand) so all BOT-CEOs see it is in progress.
 2. **Verify exact SHA and merge sequentially** into `main` at the main checkout.
-   - On merge conflicts, business logic conflicts, or >1 migration head: **stop immediately—never edit feature code to force a pass**; set `status: needs-rebase` in `BRANCHES.md` and notify the lane's BOT-CEO via `agm send <lane> --type LỖI --task <ID> "..."`.
-3. **Re-run post-merge Audit/CI gates** on `main` (ESLint `--max-warnings 0`, typecheck, tests, build). If any check fails: log the failure, set `failed` (or `git revert` if already pushed further), and return to the manager/BOT-CEO.
-4. **Understand-Anything (`.ua/`) batch refresh:** do **not** run full re-indexing on every tiny merge. When a merged branch adds/moves modules or alters public interfaces, notify Claude CEO to run incremental `/understand` on `main` in batch (end of wave/day) and commit `.ua/` (excluding `.ua/intermediate/` and `.ua/diff-overlay.json`).
+   - On merge conflicts, business logic conflicts, or >1 migration head: **stop immediately—never edit feature code to force a pass**; set `status: needs-rebase` in `BRANCHES.md` and notify the lane's BOT-CEO via `agm send <lane> --type ERROR --task <ID> "..."`.
+3. **Re-run post-merge Audit/CI gates** on `main` (`scripts/check_guardrails.py`, ESLint `--max-warnings 0`, typecheck, tests, build). If any check fails: log the failure, set `failed` (or `git revert` if already pushed further), and return to the manager/BOT-CEO.
+4. **Understand-Anything (`.ua/`) batch refresh:** do **not** run full re-indexing on every tiny merge. If the repo maintains a UA graph and a merged branch adds/moves modules or alters public interfaces, notify Claude CEO to run incremental `/understand` on `main` in batch (end of wave/day) and commit `.ua/` (excluding `.ua/intermediate/` and `.ua/diff-overlay.json`).
 5. **Update final status & clean up:**
    - Update `BRANCHES.md` to `merged` (or `deployed` if deployment is enabled and authorized).
    - Remove the worktree and merged branch (`cleanup-wt.sh`) only after verifying the worktree is clean and `agm ps` shows no live session inside that directory.

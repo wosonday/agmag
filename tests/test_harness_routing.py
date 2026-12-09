@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from harness_markdown import parse_document
 from harness_routing import (
-    BACKGROUND, CODE_HYGIENE, CONTRACTS, FLASH, PRO, SAFETY, check_contracts, check_model_ids, contract,
+    BACKGROUND, CODE_HYGIENE, CONTRACTS, FLASH, FREE_FLASH, PRO, SAFETY, check_contracts, check_model_ids, contract,
 )
 from lint_harness import REQUIRED, lint
 
@@ -39,8 +39,11 @@ class ModelTests(unittest.TestCase):
     def test_wrong_variant(self):
         self.assertIn("MODEL003", self.codes(PRO + "#low"))
 
-    def test_retired_free_id(self):
-        self.assertIn("MODEL001", self.codes("opencode/deepseek-v4.1-flash-free"))
+    def test_free_route_requires_the_verified_provider_and_slug(self):
+        self.assertEqual(self.codes("opencode/deepseek-v4.1-flash-free"), set())
+        self.assertIn("MODEL001", self.codes("deepseek-v4.1-flash-free"))
+        self.assertIn("MODEL002", self.codes("opencode-go/deepseek-v4.1-flash-free"))
+        self.assertIn("MODEL002", self.codes("opencode/deepseek-v4.1-flash"))
 
     def test_personal_api_is_not_go(self):
         self.assertIn("MODEL002", self.codes("opencode/deepseek-v4-pro"))
@@ -65,7 +68,7 @@ class ModelTests(unittest.TestCase):
 
     def test_archived_retired_id_allowed(self):
         self.assertEqual(
-            self.codes("Retired: opencode/deepseek-v4.1-flash-free", "docs/superpowers/specs/a.md"),
+            self.codes("Historical: opencode/deepseek-v4-flash-free", "docs/superpowers/specs/a.md"),
             set(),
         )
 
@@ -79,6 +82,42 @@ class ModelTests(unittest.TestCase):
     def test_google_api_key_rejected_and_redacted(self):
         fake = "AIza" + "X" * 35
         doc = parse_document("docs/a.md", f"# T\n{fake}\n")
+        check_model_ids(doc)
+        self.assertIn("SEC001", {issue.code for issue in doc.issues})
+        self.assertNotIn(fake, str(doc.issues))
+
+    def test_extra_catalog_valid_and_invalid_ids(self):
+        for valid in (
+            "gemini-4-hydrogen-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-hydrogen",
+            "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5-high",
+            "claude-fable-5-2",
+            "openai/gpt-6.1-sol",
+        ):
+            with self.subTest(valid=valid):
+                self.assertEqual(self.codes(valid), set())
+        for invalid in (
+            "gemini-4-fake-high",
+            "gemini-pro-orchestrator-unknown",
+            "claude-opus-9-9",
+            "openai/gpt-9.9-bad",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIn("MODEL005", self.codes(invalid))
+                self.assertEqual(self.codes(invalid, "docs/superpowers/specs/old.md"), set())
+
+    def test_historical_review_records_exempt_retired_model_ids_but_operational_docs_fail(self):
+        for archived_path in ("docs/reviews/argon-v1.md", "docs/reviews/sub/argon-v1-recheck.md"):
+            for retired in ("gemini-4-argon-high", "opencode/deepseek-v4-flash-free"):
+                with self.subTest(archived_path=archived_path, retired=retired):
+                    self.assertEqual(self.codes(retired, archived_path), set())
+        for live_path in ("README.md", "docs/a.md", "docs/reviews.md", "docs/review/argon-v1.md"):
+            with self.subTest(live_path=live_path):
+                self.assertIn("MODEL005", self.codes("gemini-4-argon-high", live_path))
+        fake = "nvapi-" + "x" * 30
+        doc = parse_document("docs/reviews/argon-v1.md", f"# T\n{fake}\n")
         check_model_ids(doc)
         self.assertIn("SEC001", {issue.code for issue in doc.issues})
         self.assertNotIn(fake, str(doc.issues))
@@ -140,6 +179,12 @@ class IntegrationTests(unittest.TestCase):
         for filename, blocks in CONTRACTS.items():
             text = "# Policy\n\n" + "\n".join(block(name, rows) for name, rows in blocks.items())
             self.write("docs/" + filename, text)
+        self.write("scripts/check_guardrails.py", "# stub\n")
+        self.write(
+            "templates/AGENTS.md",
+            "# Template\nAGENTS-TUTORIAL.md VERIFICATION-LAYERS.md ESLINT-CI-GUARDRAILS.md "
+            "decisions.md invariants.md gotchas.md\n",
+        )
 
     def write(self, relative: str, text: str):
         path = self.root / relative
@@ -151,6 +196,21 @@ class IntegrationTests(unittest.TestCase):
 
     def test_complete_fixture_passes(self):
         self.assertEqual(lint(self.root).issues, [])
+
+    def test_free_first_routes_are_limited_to_explore_and_worker_fast(self):
+        guide = self.root / "docs/OPENCODE-WORKERS-REVIEWER.md"
+        text = guide.read_text(encoding="utf-8")
+        for role, current, wrong in (
+            ("explore", FREE_FLASH, FLASH),
+            ("worker-fast", FREE_FLASH, FLASH),
+            ("worker-mid", FLASH, FREE_FLASH),
+            ("reviewer", PRO, FREE_FLASH),
+        ):
+            with self.subTest(role=role):
+                row = f"| `{role}` | `{current}`"
+                self.assertIn(row, text)
+                guide.write_text(text.replace(row, f"| `{role}` | `{wrong}`"), encoding="utf-8")
+                self.assertIn("POLICY004", self.codes())
 
     def test_empty_root_does_not_pass(self):
         with TemporaryDirectory(prefix="harness-empty-") as root:
@@ -194,7 +254,7 @@ class IntegrationTests(unittest.TestCase):
     def test_nvidia_cannot_be_routed_as_worker(self):
         path = self.root / "docs/OPENCODE-WORKERS-REVIEWER.md"
         text = path.read_text(encoding="utf-8").replace(
-            f"| `worker-fast` | `{FLASH}`", f"| `worker-fast` | `{BACKGROUND['background-kimi']}`"
+            f"| `worker-fast` | `{FREE_FLASH}`", f"| `worker-fast` | `{BACKGROUND['background-kimi']}`"
         )
         path.write_text(text, encoding="utf-8")
         self.assertIn("POLICY004", self.codes())
@@ -215,6 +275,12 @@ class IntegrationTests(unittest.TestCase):
     def test_ua_graph_directory_is_ignored(self):
         self.write(".ua/notes.md", "No H1 heading; local Understand-Anything data.\n")
         self.assertEqual(self.codes(), set())
+
+    def test_obsidian_settings_are_ignored_but_vault_notes_are_checked(self):
+        self.write(".obsidian/plugins/example/README.md", "[broken](missing.md)\n")
+        self.write("notes/decision.md", "# Decision\n[broken](missing.md)\n")
+        issues = lint(self.root).issues
+        self.assertEqual({issue.path for issue in issues}, {"notes/decision.md"})
 
     def test_venv_windows_and_outputs_are_ignored(self):
         self.write(".venv-windows/Lib/LICENSE.md", "No H1 heading here.\n")

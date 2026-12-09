@@ -1,6 +1,6 @@
-# OpenCode v2 Guide — Workers, Audit & Default Reviewer
+# OpenCode v2 Guide — Workers, Audit & Fallback Reviewer
 
-OpenCode v2 (`@opencode/cli`) is the primary execution engine for worktree-isolated automated roles: **Audit (`auditor`)**, **Repo Search (`explore`)**, **Engineering Workers (`worker-fast/mid/strong`)**, and **Default Reviewer (`reviewer`)**.
+OpenCode v2 runs the `explore` and `worker-fast/mid/strong` roles in task worktrees. The `auditor` uses scripts/CI for deterministic checks. The OpenCode `reviewer` is an independent fallback when `agy` is unavailable or a different model family is required.
 
 ## 1. Installation & Windows 11 Gotchas (verified on v2.3.2)
 
@@ -16,16 +16,16 @@ OpenCode v2 (`@opencode/cli`) is the primary execution engine for worktree-isola
 
 ---
 
-## 2. Current Routing: DeepSeek Go for Interactive Work, Scripts/CI for Deterministic Work
+## 2. Current Routing: Free, Go and Scripts/CI
 
-The workspace catalog confirms the two DeepSeek Go IDs below. Catalog presence is not role qualification. This table is dispatch policy, not an installed agent configuration or a change to the machine-wide default.
+Use scripts for deterministic work. For tasks that need a model, choose the source by role below and pin the full ID per run. This table is dispatch policy, not a change to machine-wide defaults.
 
 <!-- harness:routing:start -->
 | Role | Preferred source | Scope |
 |---|---|---|
 | `auditor` | `script/CI` | Lint/tests/build + diff/log checks; approved free/local LLM only for interpretation if needed; no code edits |
-| `explore` | `opencode-go/deepseek-v4.1-flash` | Interactive repo search/log summaries; read-only with file:line evidence |
-| `worker-fast` | `opencode-go/deepseek-v4.1-flash` | Well-specified ≤ 2–3 file tasks with lint, typecheck and tests |
+| `explore` | `opencode/deepseek-v4.1-flash-free` | Read-only caller lookup, log summaries and report drafts. Cite file:line or the relevant log entry. |
+| `worker-fast` | `opencode/deepseek-v4.1-flash-free` | Pilot small, specified leaf changes with tests. Use on real tasks of the same kind after the editing trial passes. |
 | `worker-mid` | `opencode-go/deepseek-v4.1-flash` | 3–5 file tasks within proven capability; a different tier label does not make the model stronger |
 | `worker-strong` | `opencode-go/deepseek-v4-pro` | Suitable work after qualification; reserve Codex for genuinely difficult engineering/risk escalation |
 | `reviewer` | `opencode-go/deepseek-v4-pro` | Fresh independent session, one stage after Audit; different model family when Pro authored the code |
@@ -33,7 +33,24 @@ The workspace catalog confirms the two DeepSeek Go IDs below. Catalog presence i
 
 **Reviewer order (user decision 2026-11-24):** when `agy` has quota, the default review runs on `agy` `gemini-4-hydrogen-high`, hard or high-risk cases on `gemini-4-neon-high`, and Claude Opus only after Neon fails ([agy guide](AGY-GEMINI-OPUS.md#15-reviewer-routing-hydrogen-high--neon-high--claude)). The OpenCode `reviewer` row above is the fallback when `agy` quota is unavailable, and the choice for a second opinion from a different model family.
 
-NVIDIA stays off the critical path: see [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md). It is neither a worker/reviewer nor a mandatory pre-review stage. Capable preapproved free/local sources are fallbacks when Go quota is unavailable; do not silently use Personal/API `opencode/deepseek-*` outside the plan.
+NVIDIA stays off the critical path: see [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md). It is neither a worker/reviewer nor a mandatory pre-review stage.
+
+### Dispatch with OpenCode Free
+
+Check the exact ID with `opencode models` and the [Console Free model list](https://opencode.ai/docs/zen/#free-models) before a batch: the offer is time-limited. `opencode/deepseek-v4.1-flash-free` is the Free endpoint; the ID without `-free` is pay-as-you-go, and `opencode-go/deepseek-v4.1-flash` consumes Go allowance. Use only inputs approved for the selected provider.
+
+From the task worktree, with scoped primary-capable agents already configured:
+
+```powershell
+$null | opencode run --agent explore --model opencode/deepseek-v4.1-flash-free "Read the scoped files in the brief. Identify callers with file:line and summarize the failed tests. Do not edit."
+$null | opencode run --agent worker-fast --model opencode/deepseek-v4.1-flash-free "Implement only the approved leaf change in the brief; record what you verified."
+```
+
+For `explore`, check citations and counts against the source; the draft goes to the report owner. For `worker-fast`, qualify on a disposable fixture first: verify the diff stays in scope, run the tests independently, and review the resulting change. Passing read-only work does not qualify an editor. Keep the normal Audit and independent Review on project work.
+
+Stop the Free attempt on `429`, unavailable model, or unreliable tool use. Preserve partial edits and check the diff before handing off. Use Go Flash only within an approved task budget; otherwise mark the task blocked. Never drop the suffix or switch aliases to get around a limit. Record the model, elapsed time, verdict and Go tokens spent on retries/rework through review; compare similar tasks before claiming savings.
+
+**Windows pilot (2026-12-07, OpenCode 2.4.5):** On a synthetic fixture, Free `explore` identified the only caller at `labels.py:5` and the failed case at `run.log:2` (`ONE` expected, `MANY` actual). It also tried to read files outside the brief; scoped permissions held and the fixture stayed unchanged. In a fresh `worker-fast` session, the same model edited only one line for the singleton case. An independent diff check and runner verified both the function and its caller for counts −1, 0, 1 and 2. This qualifies that narrow edit, not multi-file work or a percentage of quota saved.
 
 ### Capability, Latency and Qualification
 
@@ -51,20 +68,21 @@ NVIDIA stays off the critical path: see [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND
 4. If Go returns `429`, check Console. If the allowance is exhausted, another paid Go model is not a workaround. Use a capable preapproved source or mark the task blocked; never fall back silently to pay-as-you-go. See the [budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai) and the [official Go guide](https://opencode.ai/docs/go/) for privacy rules.
 5. If Console is unavailable, request recent figures from the user; sign-in does not prove available quota. Reserve review/rework capacity. Flash and Pro share Go allowance and are not free sources.
 
-Examples in a trial worktree **after CEO approval of source and allocation**:
+Go examples in a trial worktree **after CEO approval of source and allocation**:
 
 ```powershell
-opencode run --agent worker-fast --model opencode-go/deepseek-v4.1-flash "Read the approved task in this worktree and stay within scope."
+opencode run --agent worker-mid --model opencode-go/deepseek-v4.1-flash "Read the approved task in this worktree and stay within scope."
 opencode run --agent reviewer --model opencode-go/deepseek-v4-pro "Read the task, diff and test evidence; write only the scoped review."
 ```
 
-The `worker-fast`/`reviewer` agents must already exist with scoped permissions. These examples do not create agents, grant permissions or prove qualification.
+The `worker-mid`/`reviewer` agents must already exist with scoped permissions. These examples do not create agents, grant permissions or prove qualification.
 
 ### Shared Context, Memory & Compact Ponytail for Workers
 
 - **Phase skills:** use [Skill Routing](SKILL-ROUTING.md): feature logic → `test-driven-development`; unresolved bug → `systematic-debugging`; review feedback → `receiving-code-review`; independent reviewer → `code-review`. Add a relevant domain skill and preserve final verification. A mechanical task can select no workflow/domain skill; project checks still run.
 - **Resolve, then dispatch:** record `phase`, `work_type`, comma-separated `skills`, actual runtime `skill_refs` and any addition reason in the brief. One workflow plus one domain is the default; do not reject a justified third/fourth skill or suppress a mandatory client workflow. A skill in a Codex plugin cache is not proof it is exposed to OpenCode. Report unresolved required skills or use an explicitly approved equivalent playbook.
 - **Understand-Anything (`.ua/`):** Workers do **not** read the full `.ua/knowledge-graph.json` directly into context. Receive scoped file paths in `.agents/tasks/<ID>.md` (or use the read-only Understand-Anything MCP server when configured). Never edit `.ua/` from a worker worktree.
+- **Review evidence:** at the reviewed SHA, trace code changes to callers/tests; for docs-only changes check links, examples or lint results instead. Record the evidence and anything the snapshot did not cover. A graph is optional.
 - **Shared Memory permissions (`Write task logs, implementation findings`):** Workers write only to `.agents/log/<ID>.md` using the standardized short report format (never forward chat history; never touch `.agents/memory/published/`).
 - **Compact Ponytail for Free/Lightweight Workers (no `ultra`):** Keep worker prompts short and scope-locked: (1) implement only the Task Brief and `files_allowed`, never expand or narrow CEO-approved scope; (2) read target files and reuse existing helpers instead of adding dead code, duplicate blocks, or speculative one-off wrappers; (3) limit `try/except` / `try/catch` strictly to core boundaries (external I/O/parsing, orchestrator fault isolation, OS/process/cleanup, UI edge)—never wrap pure logic or tests (use `pytest.raises`/`toThrow`) while preserving validation and security checks; (4) name functions in clear standard English following [Function Naming Conventions](ESLINT-CI-GUARDRAILS.md#22-function-naming-conventions-all-languages) (verb-first or `is`/`has`/`can`/`should` for booleans, language case convention, no cryptic abbreviations or generic `handleData`/`doWork`, no class/module repetition, accurate singular/plural, consistent project verbs); (5) report honestly what was run or skipped.
 - **Lock down with ESLint & CI guardrails ([ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md)):** every `worker-fast` must pass `npx eslint . --max-warnings 0 --report-unused-disable-directives` (or `ruff` / `clippy -D warnings`) with `0 errors, 0 warnings` before committing, and is strictly forbidden from inserting `eslint-disable`, `@ts-ignore`, or unapproved `# noqa` / `# type: ignore` / `#[allow(...)]`.

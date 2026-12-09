@@ -1,6 +1,6 @@
 # Skill Routing by Phase, Role and Work Type
 
-Approved on 2026-11-23. This guide restores workflow selection alongside Ponytail in [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md). It is dispatch guidance, not a skill installer or a new scheduler.
+This is the operational guide for selecting skills alongside Ponytail in [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md). Use `agm skills resolve <csv>` to resolve a comma-separated list to local `SKILL.md` paths; check the target client's actual skill IDs separately.
 
 ## 1. Compose Three Layers
 
@@ -32,6 +32,8 @@ Map the total **SNC score (`S + N + C`, 0-6)** and any hotspot flag to the execu
 | **2-3** (with `C <= 1`) | `vừa` (`worker-mid`) | Direct `implementation` with one primary workflow (`test-driven-development` or `systematic-debugging`) plus one domain skill |
 | **4-6**, `C = 2`, or `touches_hotspot: true` | `mạnh` (`worker-strong`, Codex or agy) | Do **not** dispatch to `worker-fast`; run `system-design` / `adr` / `writing-plans` first when `N = 2`, and require independent cross-family review for high-risk paths |
 
+The canonical implementation of this mapping is `get_tier()` in `scripts/harness_routing.py`, and Task Briefs may include `snc: S/N/C` (checked by `templates/check_brief.py`). When `C = 2`—or when a flow involves event ordering, retries, or multi-state transitions even with `C < 2`—**assess** whether opt-in Layer 4 TLA+/TLC modeling applies ([VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md#6-layer-4-opt-in-tla--tlc-statechart-playbook)); do not default to TLA+ for CRUD or UI work, and treat `/statechart` or `/create-formal-verification-skill` as optional repo patterns resolved via `skill_refs` only if installed.
+
 ## 2. Canonical Workflow Matrix
 
 The first column contains logical phase IDs, not CLI commands. The third column identifies the owner and the condition for any additional skill. Lint rejects deleted or weakened rows.
@@ -56,7 +58,7 @@ The first column contains logical phase IDs, not CLI commands. The third column 
 | `mechanical` | `none` | Worker: scoped rename, formatting or simple wording; no discovery/TDD ritual, but retain project checks and final verification |
 <!-- harness:skill-routing:end -->
 
-The matrix chooses a workflow, not a model. Existing model qualification, quota, review independence, permissions and release gates remain in force. Do not promote a worker just because a skill name is available.
+The matrix chooses a workflow, not a model. `audit` (`script/CI`) is deterministic: skills only interpret a reported failure afterward and never certify a passing run. Existing model qualification, quota, review independence, permissions and release gates remain in force. Do not promote a worker just because a skill name is available.
 
 ## 3. Role Boundaries and Ponytail
 
@@ -144,6 +146,7 @@ skills: receiving-code-review, systematic-debugging, rust-best-practices, verifi
 skill_reason: Validate the finding, diagnose its unresolved cause, apply Rust constraints and verify the fix.
 skill_refs: resolve and record all four installed references before dispatch
 files_allowed: src/total.rs, tests/total.rs, .agents/log/fix-total.md
+refs: src/total.rs (overflow handling); .agents/memory/published/invariants.md (approved overflow rule, at the task base)
 goal: Reproduce and fix the confirmed overflow finding.
 out_of_scope: Unrelated refactors.
 verify: cargo test --offline; cargo clippy --all-targets -- -D warnings

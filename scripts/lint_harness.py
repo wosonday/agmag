@@ -15,6 +15,7 @@ IGNORED = {
     ".git",
     ".wt",
     ".agents",
+    ".obsidian",
     ".opencode",
     ".ua",
     ".venv",
@@ -23,15 +24,22 @@ IGNORED = {
     ".ruff_cache",
     "outputs",
     "dist",
-    "target",
     "node_modules",
     "__pycache__",
 }
 REQUIRED = {
     "AGENTS-TUTORIAL.md", "BOT-CEO.md", "HERDR-CORE-BOT.md",
     # docs/ is English-only; the root rule documents stay Vietnamese.
-    "docs/README.md", "docs/HARNESS-LINT.md",
+    "docs/README.md", "docs/HARNESS-LINT.md", "docs/VERIFICATION-LAYERS.md",
 }
+TEMPLATE_REQUIRED_REFS = (
+    "AGENTS-TUTORIAL.md",
+    "VERIFICATION-LAYERS.md",
+    "ESLINT-CI-GUARDRAILS.md",
+    "decisions.md",
+    "invariants.md",
+    "gotchas.md",
+)
 
 
 @dataclass
@@ -73,6 +81,33 @@ def load_documents(root: Path) -> tuple[dict[str, Document], list[Issue]]:
     return documents, issues
 
 
+def check_templates(root: Path) -> list[Issue]:
+    template = root / "templates" / "AGENTS.md"
+    if not template.is_file():
+        return [Issue("templates/AGENTS.md", 1, "TPL001", "Starter template templates/AGENTS.md is missing.")]
+    try:
+        text = template.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return [Issue("templates/AGENTS.md", 1, "TPL001", "Cannot read starter template as UTF-8.")]
+    issues: list[Issue] = []
+    line_count = len(text.splitlines())
+    if line_count > 80:
+        issues.append(
+            Issue("templates/AGENTS.md", 1, "TPL001", f"Starter template has {line_count} lines (max 80).")
+        )
+    missing = [ref for ref in TEMPLATE_REQUIRED_REFS if ref not in text]
+    if missing:
+        issues.append(
+            Issue(
+                "templates/AGENTS.md",
+                1,
+                "TPL001",
+                f"Starter template missing required reference(s): {', '.join(missing)}.",
+            )
+        )
+    return issues
+
+
 def lint(root: Path) -> Report:
     root = root.resolve()
     if not root.is_dir():
@@ -86,7 +121,8 @@ def lint(root: Path) -> Report:
             check_links(root, doc, documents)
         except (OSError, ValueError):
             doc.error(1, "IO006", "Cannot fully validate local links.")
-    issues.extend(check_contracts(documents))
+    issues.extend(check_contracts(documents, root=root))
+    issues.extend(check_templates(root))
     for doc in documents.values():
         issues.extend(doc.issues)
     redacted = [

@@ -6,11 +6,11 @@
 
 | Use Codex (`openai/gpt-6.1-sol`) | Do Not Use Codex (offload elsewhere) |
 |---|---|
-| **Hard engineering:** complex logic, multi-file refactors, DB migrations, performance tuning | **Mechanical 1–2 file tasks with tests:** `worker-fast` prefers `opencode-go/deepseek-v4.1-flash` within allocation |
+| **Hard engineering:** complex logic, multi-file refactors, DB migrations, performance tuning | **Mechanical 1–2 file tasks with tests:** `worker-fast` uses [OpenCode Free first](OPENCODE-WORKERS-REVIEWER.md#dispatch-with-opencode-free) for qualified edits |
 | **Debugging after 2 failed attempts** by `worker-fast` / `worker-mid` | **Audit & lint/CI gating:** scripts/CI; approved free/local LLM only when needed |
-| **Complex logic cross-reviews** (second opinion) when `agm quota` has headroom | **Routine Reviewer:** qualified `opencode-go/deepseek-v4-pro`; different family when Pro authored code, with approved `agy` fallback |
+| **Complex logic cross-reviews** (second opinion) when `agm quota` has headroom | **Routine Reviewer:** `agy` Hydrogen High by default. Use Neon High when Hydrogen wrote the code; qualified OpenCode Pro is the fallback when `agy` is unavailable. |
 | **Orchestration in single-lane projects** (when **not** using `BOT-CEO.md`) | **Middleman orchestration under `BOT-CEO.md`:** BOT-CEO calls `agm spawn` directly; omit `codex-mgr` |
-| — | **Final reports `.agents/reports/<ID>.md`:** use `gemini-3.8-flash-medium` / `hydrogen-low` |
+| — | **Final reports `.agents/reports/<ID>.md`:** use `gemini-4-hydrogen-low` |
 
 ## 2. Two Ways to Run Codex
 
@@ -31,7 +31,7 @@
   agm quota
   ```
 - **Recommended threshold:** if `codex 7d` has under **20–30% left** (`agm quota` shows the remaining share), reserve Codex for genuine blockers. For `worker-strong`, use a capable Go model within allocation or another approved source; never fall back to unapproved pay-as-you-go APIs.
-- Fast/mid may share Flash Go; changing templates is not a capability upgrade. Pro Go needs its own coding trial for suitable strong work; use a different Reviewer family when Pro authored code. [Background NVIDIA](NVIDIA-BACKGROUND.md) supplies synthesis/proposals, not workers or review gates.
+- Free Flash and Go Flash are separate endpoints; switching between them is not a capability upgrade. Pro Go needs its own coding trial for suitable strong work; use a different Reviewer family when Pro authored code. [Background NVIDIA](NVIDIA-BACKGROUND.md) supplies synthesis/proposals, not workers or review gates.
 - Note in `agm`: quota consumed by OpenCode via `openai/gpt-6.1-sol` does not appear in OpenCode's own DB; it surfaces on the next `rate_limits` entry written by Codex CLI for whichever account Codex CLI is signed into. `agm quota` does **not** track or separate the remaining 5h / 7d quota of a second OpenAI account stored only in OpenCode.
 - **Quota exhausted on both OpenAI accounts (verified 2026-11-30):** route core tasks to `opencode-go/deepseek-v4.1-flash` and free OpenCode Zen models. A Codex probe costs ~15k tokens, so check availability once instead of probing per task.
 
@@ -62,7 +62,7 @@ Operational limits to respect:
 
 ## 4. Shared Context, Memory & Ponytail Policy
 
-- **Understand-Anything (`.ua/`):** Query the committed `.ua/knowledge-graph.json` via `$understand-chat` / `$understand-diff` (install with `install.ps1` on Windows or `install.sh codex` on Linux/macOS) before wide file reads. Never overwrite `.ua/` from a worker worktree.
+- **Trace impact:** find the symbol, callers and tests at the reviewed SHA. Use UA as an optional index for unfamiliar flows; a missing edge is not proof of no callers. Never write `.ua/` from a worker worktree.
 - **Shared Memory permissions (`Propose, write task findings`):** Read `.agents/memory/published/` as canonical truth. Write task-level findings to `.agents/log/<ID>.md` and cross-task proposals to `.agents/memory/inbox/<ID>-codex.md`—never edit `.agents/memory/published/` directly. Do not forward raw chat history; use standardized short reports.
 - **Workflow by work type:** feature logic uses `test-driven-development`; unresolved bugs use `systematic-debugging`; fixes from review use `receiving-code-review`. Add an appropriate domain skill, such as `rust-best-practices`, and preserve final `verification-before-completion`. One workflow plus one domain is a default, not a hard count limit.
 - **Review responsibilities:** managers arrange the existing independent review with `requesting-code-review`; reviewers use `code-review` and domain knowledge. Resolve actual installed IDs/paths in `skill_refs`; a plugin available to Codex is not automatically available to OpenCode.

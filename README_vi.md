@@ -311,7 +311,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm policy on\|off\|status` | Bật/tắt mọi hành động tự động (nút dừng khẩn) |
 | `agm approval add <lane> <task> <action> [--expires-ms MS] [--reason TEXT]` · `ls [--all]` · `revoke <lane> <task> <action>` · `check <action> [--lane L] [--task T]` | Ủy quyền duyệt. `add`/`revoke` chỉ dành cho người dùng ở terminal tương tác (xác định bằng caller detection, nên agent trong PTY của hc bị từ chối); add từ chối trường rỗng và hành động hard-prohibited. Action được đối chiếu/lưu không phân biệt hoa/thường (bỏ khoảng trắng rồi chuyển thường), lane/task chỉ bỏ khoảng trắng. `--expires-ms` là mốc thời gian tuyệt đối (epoch ms) và phải ở tương lai. Grant mới thay thế các grant cũ còn hiệu lực cùng lane/task/action. `check` chỉ đọc (không ghi hàng log) và in `{"decision","action","lane","task","source"}` (hoặc một dòng khi ở TTY). Mã thoát: **0** allowed, **5** requires_human, **6** hard_prohibited. Whitelist toàn cục `[policy].delegated_actions` hoặc grant lane/task còn hiệu lực mới cho phép; merge/push/deploy, đổi billing/quota, kill Claude/Codex, đổi harness và tự mở rộng grant luôn cần người |
 | `agm link <t> <session>` | Ghép tay terminal ↔ phiên khi agm không chắc |
-| `agm ask [--model gemini-4-argon-high] [--timeout 300] <câu hỏi>` | Hỏi agy một lần (chỉ đọc, chạy trong thư mục tạm ngoài repo), ghi lại token |
+| `agm ask [--model gemini-pro-orchestrator-argon] [--timeout 300] <câu hỏi>` | Hỏi agy một lần (chỉ đọc, chạy trong thư mục tạm ngoài repo), ghi lại token |
 | `agm hook install` · `agm hook statusline` | Gắn / chạy hook statusline của Claude Code |
 
 Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp `.mypy.ini` và `pyrightconfig.json`.

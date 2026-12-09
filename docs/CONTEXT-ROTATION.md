@@ -14,6 +14,8 @@ Percentages mean **context already used**, not quota consumed or context remaini
 
 Codex High describes the reasoning/work profile, not a hard-coded model slug. A task brief or session startup identifies this profile. Do not infer context usage from the model's name, reasoning token count or subscription quota.
 
+An `agm run start` record for a headless worker is not a managed interactive terminal. To continue a headless task with the previous prompt, use the [retake workflow](../README.md#7-all-commands).
+
 For CEO/Codex High, **50% is the default request point, not 55%**. The extra five percentage points are a handoff reserve, not permission to start more work. If already beyond the band, hand off at the next safe point rather than waiting for another threshold.
 
 ## 2. Choose an Earlier Point Proactively

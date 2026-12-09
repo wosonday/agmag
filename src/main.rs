@@ -10,7 +10,7 @@ use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_COND
 use serde::Serialize;
 
 use agmag::config::Config;
-use agmag::daemon_ctl::{self, DaemonPaths, DaemonState};
+use agmag::daemon_ctl::{self, DaemonPaths, DaemonState, StopOutcome};
 use agmag::gate_cmd::{GatePrecondition, GateRunReq, run_gate};
 use agmag::git::GitCli;
 use agmag::ingest::{Roots, ingest_source};
@@ -1797,8 +1797,40 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
     let paths = DaemonPaths::new(home);
     match &args.cmd {
         Some(DaemonCmd::Status) => return daemon_status(&paths, json),
-        Some(DaemonCmd::Stop { .. }) => anyhow::bail!("agm daemon stop is not available yet"),
-        None if args.bg => anyhow::bail!("agm daemon --bg is not available yet"),
+        Some(DaemonCmd::Stop { timeout }) => {
+            require_daemon_operator(home, "stop")?;
+            let outcome = daemon_ctl::stop(
+                &paths,
+                std::time::Duration::from_secs(*timeout),
+                &|pid, start_time| {
+                    let report = agmag::proc::kill_tree(pid, Some(start_time))?;
+                    anyhow::ensure!(
+                        report.survivors.is_empty(),
+                        "Daemon tree still has running processes: {:?}",
+                        report.survivors
+                    );
+                    Ok(())
+                },
+            )?;
+            match outcome {
+                StopOutcome::Graceful => println!("stopped"),
+                StopOutcome::Forced => println!("stopped (forced after {timeout}s)"),
+                StopOutcome::NotRunning => println!("not running"),
+                StopOutcome::Refused(reason) => anyhow::bail!("{reason}"),
+            }
+            return Ok(());
+        }
+        None if args.bg => {
+            require_daemon_operator(home, "--bg")?;
+            let record =
+                daemon_ctl::spawn_background(&std::env::current_exe()?, args.interval, &paths)?;
+            println!(
+                "agm daemon started (pid {}, log {})",
+                record.pid,
+                paths.log.display()
+            );
+            return Ok(());
+        }
         None => {}
     }
     if let Some(file) = &args.replay {
@@ -1810,11 +1842,13 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         });
     }
 
-    let _guard = daemon_ctl::acquire(&paths)?;
-    let store = Store::open(&home.join("agm.db"))?;
-    let cfg_path = home.join("providers.toml");
-    let cfg =
-        Config::load(&cfg_path).with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
+    let (_guard, (store, cfg)) = daemon_ctl::acquire_initialized(&paths, || {
+        let cfg_path = home.join("providers.toml");
+        let cfg = Config::load(&cfg_path)
+            .with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
+        let store = Store::open(&home.join("agm.db"))?;
+        Ok((store, cfg))
+    })?;
     // Hạn mức agy: gọi `agy --print /usage` thưa và trên luồng riêng; lỗi chỉ cảnh báo.
     let mut agy_quota = agmag::agy_quota::AgyQuotaPoller::new(
         cfg.policy.agy_quota_poll_min,
@@ -1840,6 +1874,19 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         },
         || daemon_ctl::stop_requested(&paths),
     )
+}
+
+fn require_daemon_operator(home: &Path, command: &str) -> Result<()> {
+    if let Some(terminal) = ops::hc_terminal() {
+        let db = home.join("agm.db");
+        if db.try_exists()?
+            && let Some(row) = Store::open(&db)?.terminal(&terminal)?
+            && row.role.as_deref() == Some("worker")
+        {
+            anyhow::bail!("worker terminals may not run agm daemon {command}");
+        }
+    }
+    Ok(())
 }
 
 fn daemon_status(paths: &DaemonPaths, json: bool) -> Result<()> {

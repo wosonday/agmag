@@ -1770,6 +1770,77 @@ fn register_gate_terminal(store: &agmag::store::Store, role: &str) {
 }
 
 #[test]
+fn stop_when_not_running_exits_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = agm_env(tmp.path(), &["daemon", "stop"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "not running");
+    assert!(!tmp.path().join("home").exists());
+}
+
+#[test]
+fn daemon_stop_refused_for_worker_terminal() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "worker");
+
+    let out = agm_env(tmp.path(), &["daemon", "stop"], &[("HC_TERMINAL_ID", "t5")]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("worker terminals may not run agm daemon stop")
+    );
+    assert!(!tmp.path().join("home/daemon.stop").exists());
+}
+
+#[test]
+fn daemon_bg_refused_for_worker_terminal() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "worker");
+
+    let out = agm_env(tmp.path(), &["daemon", "--bg"], &[("HC_TERMINAL_ID", "t5")]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("worker terminals may not run agm daemon --bg")
+    );
+    assert!(!tmp.path().join("home/daemon.log").exists());
+}
+
+#[test]
+fn daemon_status_allowed_for_worker_terminal() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "worker");
+
+    let out = agm_env(
+        tmp.path(),
+        &["daemon", "status"],
+        &[("HC_TERMINAL_ID", "t5")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        json(&out),
+        serde_json::json!({"running": false, "stale_pid": null})
+    );
+}
+
+#[test]
+fn daemon_mutations_refused_for_headless_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    for arg in ["--bg", "stop"] {
+        let out = agm_env(tmp.path(), &["daemon", arg], &[("AGM_RUN_ID", "run:999")]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("headless run"),
+            "{out:?}"
+        );
+    }
+    assert!(!tmp.path().join("home").exists());
+}
+
+#[test]
 fn gate_run_refused_for_worker_terminal() {
     let tmp = sandbox(None);
     let repo = workflow_repo(tmp.path());

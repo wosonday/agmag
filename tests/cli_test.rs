@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.10.2");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.10.3");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.10.2";
+    let version = "0.10.3";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -84,11 +84,39 @@ fn release_version_is_consistent_across_version_files() {
         "Cargo.lock agmag entry must be {version}"
     );
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
-    let heading = format!("## [{version}] - 2026-12-08");
+    let heading = format!("## [{version}] - 2026-12-09");
     assert!(
         changelog.lines().any(|line| line == heading),
         "CHANGELOG.md must have the heading {heading}"
     );
+}
+
+#[test]
+fn release_docs_cover_workflow_and_rotation_fixes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in [
+        "CHANGELOG.md",
+        "README.md",
+        "README_vi.md",
+        "docs/AGM-0.4.0-GUIDE.md",
+    ] {
+        let doc = fs::read_to_string(root.join(name)).unwrap();
+        for token in [
+            "0.10.3",
+            "[policy].spawn_wait_max_min",
+            "agm workflow resume <ID> --extra-round",
+            "gate_sha",
+            "gate_scope: .agents/-only diff",
+            "retire_manual",
+            "waiting_idle",
+            "schema v12",
+            "review_cap_extra",
+            "[workflow].regate_after_docs",
+            "deprecated",
+        ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
 }
 
 #[test]

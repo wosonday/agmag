@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.10.2** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.10.3** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.10.2
+agm --version                   # agm 0.10.3
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -54,7 +54,7 @@ agm --version                   # agm 0.10.2
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> Nâng cấp từ 0.1.x: CSDL tự migrate sang schema v3 ở lần chạy đầu (có rollback nếu lỗi), không cần làm gì.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.10.3 dùng schema v12: `task_runs` thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0`.
 
 ## 2. Dùng ngay trong 1 phút
 
@@ -297,7 +297,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <đối số…>` | Sinh agent (`hc run --bg --outlive-parent`), giữ nguyên từng đối số sau `--`; nếu `<template>` là template của hc, các đối số được gộp thành một chuỗi nhiệm vụ. Trên Windows, khi `hc run <template>` lỗi `cannot start "sh"`, agm dự phòng chạy thẳng `command:` của template và gửi thân template cùng nhiệm vụ vào terminal; nếu không gửi được brief đó (agent chưa sẵn sàng sau 20 giây, terminal đã thoát), brief vào hộp thư (`brief_failed`), địa chỉ vẫn được in và agm thoát mã **3** — terminal vẫn chạy, nên không dọn worktree và không spawn lại. Kiểm `max_workers`, ngân sách và sức khỏe máy: RAM/đĩa quá ngưỡng → từ chối (`machine busy: …`), CPU cao chỉ cảnh báo. `--ignore-health` chỉ có tác dụng với người dùng ở TTY — MCP/workflow/xoay vòng không bao giờ bypass được; xem verdict bằng `agm sys --check` |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Đọc / cập nhật một mục của `BRANCHES.md` dưới khóa, ghi nguyên tử |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Gửi việc cho engine workflow (worktree + branch do daemon tạo); in bản ghi `TaskRun`. `--gate-shell` mặc định lấy `[workflow].gate_shell`, rồi shell nền tảng, và chỉ người dùng tương tác mới chọn được. `--branch-entry` chọn mục `BRANCHES.md` và cần `[workflow].update_branches = true`. Từ 0.10.1, submit còn kiểm task file. `skills:` phải nằm trên một dòng CSV. `work_type: mechanical` cần `skills:` rỗng. `snc: S/N/C` (mỗi số 0–2) cùng `touches_hotspot:` không được cho ra tier cao hơn tier đã gửi (C = 2 hoặc hotspot cần `strong`). `phase:` phải là phase đã biết. `files_allowed:` là danh sách glob tương đối với repo, cách nhau bằng dấu phẩy (`*`, `?`, `**`, `thư-mục/`), được lưu vào CSDL lúc submit; sau đó gate thất bại nếu diff chạm đường dẫn nằm ngoài danh sách, trừ `.agents/`. Các trường này đều tùy chọn; `[workflow].strict_brief = true` bắt buộc đủ 12 trường brief của harness |
-| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | Liệt kê lượt đang chạy (`--all`: kể cả đã xong), xem mọi trường, tiếp tục lượt `paused`/`needs_attention`, hủy lượt chạy |
+| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | Liệt kê lượt đang chạy (`--all`: kể cả đã xong), xem mọi trường, tiếp tục lượt `paused`/`needs_attention`, hủy lượt chạy |
 | `agm skills ls [--json]` | Liệt kê kỹ năng đã cấu hình: `name`, thư mục nguồn, mô tả và URI; kỹ năng built-in hiện `(built-in)`, kỹ năng bị che và cảnh báo cũng được báo lại |
 | `agm skills resolve <CSV> [--json]` | In đường dẫn `SKILL.md` tuyệt đối theo thứ tự đầu vào cho danh sách tên cách nhau bằng dấu phẩy (dùng cho `skill_refs:` trong brief không mount MCP); bản built-in được ghi vào `AGM_HOME/skills/builtin-0.8.0`; tên không tồn tại thì báo lỗi |
 | `agm mcp [--role R]` | MCP server qua stdio: 10 tool cho bên gọi không bị hạn chế, hoặc 3 tool (`agm_send`, `agm_quota`, `agm_branch_get`) cùng toàn bộ `resources/*` cho vai trò bị hạn chế (xem [MCP server](#mcp-server)) |
@@ -313,6 +313,12 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm hook install` · `agm hook statusline` | Gắn / chạy hook statusline của Claude Code |
 
 Cờ chung: `--json` (mặc định khi đầu ra không phải terminal).
+
+**Khôi phục workflow (0.10.3).** `agm workflow resume <ID> --extra-round` cấp thêm đúng một vòng khi lượt chạy dừng vì hết vòng review; thiếu cờ thì từ chối tiếp tục. Lý do `needs_attention` khác vẫn tiếp tục không cần cờ (có truyền thì bỏ qua). `needs_attention` luôn là điểm dừng chờ người dùng, không tự tiếp tục.
+
+`ready` luôn cần gate tại HEAD hoặc diff chỉ trong `.agents/` kể từ lần gate cuối. Biên nhận xuất tại `.agents/.runtime/audit/<ID>.json` ghi `gate_sha` (commit thực sự chạy gate) và `head_sha` (HEAD hiện tại); khi khác nhau, thêm `gate_scope: .agents/-only diff`. Thiếu bằng chứng gate hoặc lỗi Git thì chạy lại gate. `[workflow].regate_after_docs` đã deprecated và không còn tác dụng từ 0.10.3; giữ khóa để cấu hình cũ vẫn nạp được, kể cả giá trị `false`.
+
+Ý định thu hồi terminal của bước được lưu bền vững qua lần khởi động lại daemon. Reviewer Claude Code/Codex còn chạy không bao giờ bị kill/interrupt: workflow mở hộp thư `retire_manual` để người dùng xử lý. Thu hồi OpenCode tự động thất bại cũng mở mục này; tắt `retire_workers` thì chủ động giữ các terminal.
 
 ## 8. Thống kê token theo thời gian
 
@@ -368,6 +374,10 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block    # vư�
 
 `agm policy off` tắt toàn bộ hành động tự động (vẫn chạy được cả khi `providers.toml` hỏng).
 
+Từ 0.10.3, khởi tạo xoay vòng là nguyên tử: mỗi terminal nguồn chỉ có một lượt đang hoạt động. Nguồn bận khiến lượt còn `pending` quá `handoff_timeout_min` sẽ nhận một cảnh báo hộp thư `waiting_idle` cho mỗi lượt, không đổi trạng thái, gửi, dừng hay sinh phiên. `cancelled` là kết quả kết thúc hợp lệ.
+
+`[policy].spawn_wait_max_min` mặc định `30` phút (tối thiểu `1`). Spawn kế nhiệm bị chặn do tải máy quá hạn chuyển `needs_attention`, giữ nguyên phiên nguồn, không kill/interrupt. OpenCode tính hạn `handoff_timeout_min + spawn_wait_max_min` từ lúc yêu cầu; Claude/Codex tính `spawn_wait_max_min` từ mốc bàn giao. Chặn provider là trường hợp riêng: lượt tương tác rảnh còn `pending` hoặc bị chặn provider ở `handoff_ready` vẫn có thể chờ không có hạn này. Tiến triển giả định agent cuối cùng sẽ rảnh và chặn provider sẽ được gỡ.
+
 ## 10. Cấu hình
 
 `~/.agmag/providers.toml` (không có tệp → dùng mặc định trong [assets/providers.default.toml](assets/providers.default.toml)):
@@ -401,6 +411,7 @@ ctx_rotate = 70                 # % ngữ cảnh: xoay vòng phiên (thợ OpenC
 interactive_ctx_warn = 40       # % ngữ cảnh: cảnh báo, phiên Claude Code/Codex
 interactive_ctx_rotate = 50     # % ngữ cảnh: xoay vòng, phiên Claude Code/Codex
 handoff_timeout_min = 10
+spawn_wait_max_min = 30          # phút chờ spawn kế nhiệm bị chặn do tải máy (>= 1)
 link_timeout_min = 5
 stats_months = 4                # số tháng dương lịch gần nhất cho thống kê & backfill
 agy_quota_poll_min = 15         # phút giữa hai lần đọc hạn mức agy (`agy --print /usage`); 0 = tắt
@@ -432,7 +443,7 @@ stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # một lần chạy gate (>= 1)
 worktree_root = ""                 # "" = <thư mục cha của repo>/<tên repo>.wt
 gate_shell = ""                    # "" = shell nền tảng; cmd, pwsh, powershell, sh hoặc bash
-regate_after_docs = true           # chạy lại gate khi bước docs làm đổi HEAD
+regate_after_docs = true           # deprecated từ 0.10.3; không tác dụng, giữ cho cấu hình cũ
 update_branches = false            # cập nhật mục BRANCHES.md khi lượt chạy ready
 auto_resume = "off"                # "off" hoặc "answered": tự tiếp tục lượt paused sau khi có trả lời
 
@@ -508,7 +519,7 @@ python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # làm sạch 
 | Thư mục / tệp | Nội dung |
 |---|---|
 | `src/parse/`, `src/ingest.rs`, `src/opencode.rs`, `src/agy.rs` | Đọc log Codex/Claude/agy (jsonl) và OpenCode (SQLite) |
-| `src/store/` | CSDL SQLite (WAL, schema v3) dùng chung giữa daemon và CLI |
+| `src/store/` | CSDL SQLite (WAL, schema v12) dùng chung giữa daemon và CLI |
 | `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | Sự kiện herdr-core, client `hc`, ghép terminal ↔ phiên |
 | `src/actions.rs`, `src/policy.rs`, `src/rotation.rs`, `src/launch.rs`, `src/git.rs` | Gửi/trả lời/sinh/dừng có bảo vệ, ngân sách, xoay vòng & bàn giao, `launch_spec`, kiểm git |
 | `src/hook.rs`, `src/ask.rs` | Hook statusline Claude, agy một lần |

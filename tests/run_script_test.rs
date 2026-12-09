@@ -92,6 +92,17 @@ fn git(dir: &Path, args: &[&str]) -> Output {
         .expect("git must be on PATH")
 }
 
+/// Config written after `new_repo_with_markers` must be committed, or the lane's
+/// commit would carry a protected-config change that the lint-bypass guard rejects.
+#[cfg(unix)]
+fn commit_all(repo: &Path, message: &str) {
+    assert!(git(repo, &["add", "-A"]).status.success(), "git add -A");
+    assert!(
+        git(repo, &["commit", "-q", "-m", message]).status.success(),
+        "git commit {message}"
+    );
+}
+
 #[cfg(unix)]
 fn agm_env(c: &mut Command, cwd: &Path) {
     c.env("AGM_HOME", cwd.join("home"))
@@ -237,7 +248,7 @@ fn new_repo_with_markers(tmp: &Path, markers: &[&str]) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn tasks(tmp: &Path, repo: &Path, models: &str) -> Output {
+fn tasks_with_gates(tmp: &Path, repo: &Path, gates: &str, models: &str) -> Output {
     run_script(
         &[
             "tasks",
@@ -248,11 +259,16 @@ fn tasks(tmp: &Path, repo: &Path, models: &str) -> Output {
             "--batch",
             "b1",
             "--gates",
-            "true",
+            gates,
             models,
         ],
         tmp,
     )
+}
+
+#[cfg(unix)]
+fn tasks(tmp: &Path, repo: &Path, models: &str) -> Output {
+    tasks_with_gates(tmp, repo, "true", models)
 }
 
 #[cfg(unix)]
@@ -403,11 +419,12 @@ fn node_repo_runs_lint_typecheck_and_test() {
         package_json(&["lint", "typecheck", "test"]),
     )
     .unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint typecheck test")]);
     assert_detected_ok(&out, tmp);
-    assert_eq!(commits(&repo), "2");
+    assert_eq!(commits(&repo), "3");
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
         "npm run lint\nnpm run typecheck\nnpm test\n"
@@ -439,6 +456,7 @@ fn pnpm_lockfile_uses_pnpm() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["package.json", "pnpm-lock.yaml"]);
     fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
@@ -456,6 +474,7 @@ fn yarn_lockfile_uses_yarn() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["package.json", "yarn.lock"]);
     fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
@@ -473,6 +492,7 @@ fn no_lockfile_uses_npm() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["package.json"]);
     fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint test")]);
@@ -494,6 +514,7 @@ fn verify_script_runs_only_verify() {
         package_json(&["verify", "lint", "typecheck", "test"]),
     )
     .unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(
@@ -578,6 +599,7 @@ fn typecheck_runs_only_when_present() {
         package_json(&["lint", "typecheck", "test"]),
     )
     .unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint typecheck test")]);
@@ -595,6 +617,7 @@ fn mypy_runs_when_configured() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
     fs::write(repo.join("pyproject.toml"), "[tool.mypy]\n").unwrap();
+    commit_all(&repo, "pyproject.toml");
     gate_stubs(tmp);
     write_stub(
         tmp,
@@ -699,6 +722,7 @@ fn pyright_in_pyproject_runs_pyright() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
     fs::write(repo.join("pyproject.toml"), "[tool.pyright]\n").unwrap();
+    commit_all(&repo, "pyproject.toml");
     gate_stubs(tmp);
     write_stub(
         tmp,
@@ -995,6 +1019,7 @@ fn failing_language_gate_blocks_commit() {
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["pyproject.toml", "package.json"]);
     fs::write(repo.join("package.json"), package_json(&["lint", "test"])).unwrap();
+    commit_all(&repo, "package.json");
     gate_stubs(tmp);
     write_stub(
         tmp,
@@ -1006,7 +1031,7 @@ fn failing_language_gate_blocks_commit() {
         &[("STUB_RUFF_EXIT", "1"), ("NODE_STUB_SCRIPTS", "lint test")],
     );
     assert!(!out.status.success());
-    assert_eq!(commits(&repo), "1");
+    assert_eq!(commits(&repo), "2");
     let runs = runs(tmp);
     assert_eq!(runs[0]["status"], "failed");
     assert_eq!(runs[0]["reason"], "gates");
@@ -1242,6 +1267,142 @@ fn rejected_commit_is_not_recorded_as_done() {
     assert!(runs[0]["commit_sha"].is_null());
     let v = agm_json(tmp, &["run", "show", "1", "--json"]);
     assert!(v["detail"].as_str().unwrap().contains("git commit failed"));
+}
+
+#[cfg(unix)]
+fn head_sha(repo: &Path) -> String {
+    String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_failure_after_commit_restores_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    let before = head_sha(&repo);
+    write_stub(tmp, ADD_TEST);
+    // The gate must observe the runner's commit (count 2), then fail so the script undoes it.
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "git rev-list --count HEAD | grep -qx 2 && echo gate-saw-commit && false",
+        "1:stub/a,stub/b",
+    );
+    assert!(!out.status.success());
+    let log = fs::read_to_string(tmp.join("logs/task1-stub_a-gates.log")).unwrap();
+    assert!(
+        log.contains("gate-saw-commit"),
+        "the gate must run after the commit: {log}"
+    );
+    assert_eq!(commits(&repo), "1", "the runner commit is undone");
+    assert_eq!(head_sha(&repo), before);
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 2, "the next model is tried");
+    for run in &runs {
+        assert_eq!(run["status"], "failed");
+        assert_eq!(run["reason"], "gates");
+    }
+    let status =
+        String::from_utf8_lossy(&git(&repo, &["status", "--porcelain"]).stdout).into_owned();
+    assert!(
+        status.contains("src/a.rs"),
+        "the worker diff is kept: {status:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_bypass_commit_is_rejected_by_agm_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py\n\
+         printf 'value = 1  # noqa\\n' > app.py",
+    );
+    let out = tasks(tmp, &repo, "1:stub/a");
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1", "the rejected runner commit is reset");
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["status"], "failed");
+    assert_eq!(runs[0]["reason"], "gates");
+    let detail = runs[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("lint bypass"), "detail: {detail}");
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_option_writes_lane_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::create_dir_all(tmp.join("home")).unwrap();
+    fs::write(
+        tmp.join("home/providers.toml"),
+        "[branches]\nrequire_lane_receipt = true\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/BRANCHES.md"),
+        "### agmag/x\n- status: wip\n",
+    )
+    .unwrap();
+    commit_all(&repo, "branches");
+    write_stub(tmp, ADD_TEST);
+    let out = run_script(
+        &[
+            "tasks",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--plan",
+            tmp.join("plan.md").to_str().unwrap(),
+            "--batch",
+            "b1",
+            "--gates",
+            "true",
+            "--entry",
+            "agmag/x",
+            "1:stub/model",
+        ],
+        tmp,
+    );
+    assert_detected_ok(&out, tmp);
+    assert_eq!(commits(&repo), "3");
+    let reviewed = head_sha(&repo);
+    fs::create_dir_all(repo.join(".agents/reviews")).unwrap();
+    fs::write(
+        repo.join(".agents/reviews/lane-1.md"),
+        format!("reviewed {}\n\nverdict: PASS\n", &reviewed[..7]),
+    )
+    .unwrap();
+    commit_all(&repo, "review");
+    let head = head_sha(&repo);
+    let out = run_agm(
+        tmp,
+        &[
+            "branch",
+            "set",
+            "agmag/x",
+            "status=ready",
+            &format!("head={}", &head[..12]),
+            &format!("review=.agents/reviews/lane-1.md@{}", &reviewed[..12]),
+            "--file",
+            repo.join(".agents/BRANCHES.md").to_str().unwrap(),
+            "--worktree",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "status=ready must accept the lane receipt: stdout {} stderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
 }
 
 #[cfg(unix)]

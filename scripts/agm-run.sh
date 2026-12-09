@@ -10,6 +10,7 @@ CODEX_MODEL="${AGM_RUN_CODEX_MODEL:-gpt-6.2-sol}"
 STUB="${AGM_RUN_TOOL_OVERRIDE:-}"
 SKIP_HEALTH="${AGM_RUN_SKIP_HEALTH:-0}"
 GATE_CMD="${GATE_CMD:-}"
+ENTRY="${AGM_RUN_ENTRY:-}"
 AGM_RUN_TRAILER="${AGM_RUN_TRAILER:-}"
 LOG_DIR="${AGM_RUN_LOG_DIR:-${TMPDIR:-/tmp}/agm-run}"
 WT=""
@@ -83,25 +84,6 @@ wait_health() {
     note "health busy ($out), waiting 30s"; sleep 30
   done
   note "health still busy after 15 min, continuing"
-}
-
-gates() { # $1 = log file
-  if [ -n "$GATE_CMD" ]; then ( cd "$WT" && bash -c "$GATE_CMD" ) >"$1" 2>&1; return; fi
-  local summary
-  summary=$(gate_summary) || { printf '%s\n' "$summary" >"$1"; return 1; }
-  if [ "$summary" = "the command passed with --gates" ]; then
-    printf '%s\n' 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"' >"$1"
-    return 1
-  fi
-  (
-    cd "$WT" || exit 1
-    local IFS=';' part
-    for part in $summary; do
-      part="${part# }"
-      echo "== gates: $part"
-      bash -c "$part" || exit 1
-    done
-  ) >"$1" 2>&1
 }
 
 node_pm() { # package manager from the lockfile
@@ -307,6 +289,7 @@ task_loop() { # $1 = task number, $2 = models comma list
   local ML
   IFS=, read -ra ML <<<"$MODELS"
   local m rid safe prompt rc now head_before head_after last idx=0 commit_out sha reason
+  local summary gate_args=()
   for m in "${ML[@]}"; do
     idx=$((idx + 1))
     last=0; [ "$idx" -eq "${#ML[@]}" ] && last=1
@@ -350,7 +333,15 @@ task_loop() { # $1 = task number, $2 = models comma list
       continue
     fi
     note "run ${rid} gates..."
-    if ! gates "$LOG_DIR/task${N}-${safe}-gates.log"; then
+    summary=$(gate_summary) || {
+      printf '%s\n' "$summary" >"$LOG_DIR/task${N}-${safe}-gates.log"
+      note "run ${rid} gates FAIL"
+      fail_run "$rid" "$last" --reason gates --detail "$summary"
+      continue
+    }
+    if [ "$summary" = "the command passed with --gates" ]; then
+      printf '%s\n' 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"' \
+        >"$LOG_DIR/task${N}-${safe}-gates.log"
       note "run ${rid} gates FAIL"
       fail_run "$rid" "$last" --reason gates --detail "$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")"
       continue
@@ -368,6 +359,15 @@ task_loop() { # $1 = task number, $2 = models comma list
     fi
     sha=$(git -C "$WT" rev-parse --short HEAD)
     note "run ${rid} COMMIT ${sha} tests $base -> $now"
+    gate_args=(gate run --worktree "$WT" --base "$head_before" --gates "$summary" --shell bash --task "$N")
+    [ -n "$ENTRY" ] && gate_args+=(--entry "$ENTRY")
+    if ! { printf '== gates: %s\n' "$summary"; agm "${gate_args[@]}"; } \
+      >"$LOG_DIR/task${N}-${safe}-gates.log" 2>&1; then
+      git -C "$WT" reset -q --soft "$head_before"
+      note "run ${rid} gates FAIL"
+      fail_run "$rid" "$last" --reason gates --detail "$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")"
+      continue
+    fi
     agm run finish "$rid" --status done --commit "$sha" --tests "${base}:${now}"
     CURRENT_RUN=""
     DONE_OK=1
@@ -391,7 +391,7 @@ trap 'exit 143' TERM
 usage() {
   cat <<'EOF'
 Usage: scripts/agm-run.sh one   --tool opencode|codex|copilot --model M --worktree DIR --title TEXT [--task ID] [--plan PATH] [--batch B] (--prompt TEXT | --prompt-file F) [-- TOOL-ARGS...]
-       scripts/agm-run.sh tasks --worktree DIR --plan PATH [--batch B] [--prefix "feat(x)"] [--no-test-growth "0 14"] [--gates "CMD"] "N:MODEL[,MODEL…]" …
+       scripts/agm-run.sh tasks --worktree DIR --plan PATH [--batch B] [--prefix "feat(x)"] [--no-test-growth "0 14"] [--gates "CMD"] [--entry REPO/SLUG] "N:MODEL[,MODEL…]" …
        scripts/agm-run.sh retake RUN_ID [--models "MODEL[,MODEL…]"] [--note TEXT] [--gates "CMD"]
 
 MODEL is `codex` (model gpt-6.2-sol, or AGM_RUN_CODEX_MODEL), `codex:<model>`, `copilot[:<model>]`,
@@ -408,8 +408,11 @@ Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH; none found: f
 --gates "CMD" / GATE_CMD overrides detection; no markers fails closed and requires --gates.
 Other setups (another package manager layout, another test runner) pass --gates / GATE_CMD;
 a pnpm/yarn repo, mypy/pyright config and unittest are detected, not guessed.
-agm-run.sh does not run the lint-bypass guard, so scripts/check_guardrails.py,
-agm workflow or an independent review is still required before merge.
+agm-run.sh commits, then runs `agm gate run` (the lint-bypass guard plus the gates)
+on that commit; a gate failure resets --soft to the pre-commit state. Pass
+--entry REPO/SLUG (or set AGM_RUN_ENTRY) to save a lane receipt that
+`agm branch set … status=ready` can require. scripts/check_guardrails.py and an
+independent review are still required before merge.
 
 Examples:
   scripts/agm-run.sh one --tool codex --model gpt-6.2-sol --worktree . --title "Task 1: x" --task 1 --batch b1 --prompt-file p.txt
@@ -484,6 +487,7 @@ cmd_tasks() {
       --prefix) PREFIX="$2"; shift 2 ;;
       --no-test-growth) NOTEST="$2"; shift 2 ;;
       --gates) GATE_CMD="$2"; shift 2 ;;
+      --entry) ENTRY="$2"; shift 2 ;;
       *) specs+=("$1"); shift ;;
     esac
   done

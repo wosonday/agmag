@@ -351,8 +351,8 @@ enum Cmd {
 #[derive(Args)]
 struct DaemonArgs {
     /// Seconds between scans, linking, policy checks, and rotation
-    #[arg(long, default_value_t = 10)]
-    interval: u64,
+    #[arg(long, value_parser = parse_daemon_interval)]
+    interval: Option<u64>,
     /// Replay hc events from a JSONL file and exit (for debugging)
     #[arg(long)]
     replay: Option<PathBuf>,
@@ -373,6 +373,23 @@ enum DaemonCmd {
         #[arg(long, default_value_t = 30)]
         timeout: u64,
     },
+    /// Stop and start the daemon in the background with remembered settings
+    Restart {
+        /// Seconds to wait before forcing a stop
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// Seconds between scans, linking, policy checks, and rotation
+        #[arg(long, value_parser = parse_daemon_interval)]
+        interval: Option<u64>,
+    },
+}
+
+fn parse_daemon_interval(value: &str) -> std::result::Result<u64, String> {
+    let interval = value.parse::<u64>().map_err(|err| err.to_string())?;
+    if interval == 0 {
+        return Err("--interval must be >= 1".into());
+    }
+    Ok(interval)
 }
 
 #[derive(Subcommand)]
@@ -1807,32 +1824,50 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
     let paths = DaemonPaths::new(home);
     match &args.cmd {
         Some(DaemonCmd::Status) => return daemon_status(&paths, json),
-        Some(DaemonCmd::Stop { timeout }) => {
-            require_daemon_operator(home, "stop")?;
-            let outcome = daemon_ctl::stop(
-                &paths,
-                std::time::Duration::from_secs(*timeout),
-                &|pid, start_time| {
-                    // TerminateProcess is asynchronous; stop() decides success by the released lock.
-                    agmag::proc::kill_tree(pid, Some(start_time))?;
-                    Ok(())
-                },
-            )?;
+        Some(DaemonCmd::Stop { timeout } | DaemonCmd::Restart { timeout, .. }) => {
+            let restarting = matches!(args.cmd, Some(DaemonCmd::Restart { .. }));
+            require_daemon_operator(home, if restarting { "restart" } else { "stop" })?;
+            let kill = |pid, start_time| {
+                // TerminateProcess is asynchronous; stop() decides success by the released lock.
+                agmag::proc::kill_tree(pid, Some(start_time))?;
+                Ok(())
+            };
+            let timeout_duration = std::time::Duration::from_secs(*timeout);
+            let (outcome, started) = if let Some(DaemonCmd::Restart { interval, .. }) = &args.cmd {
+                let interval = daemon_ctl::resolve_interval(interval.or(args.interval), &paths)?;
+                let exe = std::env::current_exe()?;
+                let (outcome, record) =
+                    daemon_ctl::restart(&paths, timeout_duration, &kill, &|| {
+                        daemon_ctl::spawn_background(&exe, interval, &paths)
+                    })?;
+                (outcome, record.map(|record| (record, interval)))
+            } else {
+                (daemon_ctl::stop(&paths, timeout_duration, &kill)?, None)
+            };
             match outcome {
                 StopOutcome::Graceful => println!("stopped"),
                 StopOutcome::Forced => println!("stopped (forced after {timeout}s)"),
                 StopOutcome::NotRunning => println!("not running"),
                 StopOutcome::Refused(reason) => anyhow::bail!("{reason}"),
             }
+            if let Some((record, interval)) = started {
+                println!(
+                    "agm daemon started (pid {}, interval {}s, log {})",
+                    record.pid,
+                    interval,
+                    paths.log.display()
+                );
+            }
             return Ok(());
         }
         None if args.bg => {
             require_daemon_operator(home, "--bg")?;
-            let record =
-                daemon_ctl::spawn_background(&std::env::current_exe()?, args.interval, &paths)?;
+            let interval = daemon_ctl::resolve_interval(args.interval, &paths)?;
+            let record = daemon_ctl::spawn_background(&std::env::current_exe()?, interval, &paths)?;
             println!(
-                "agm daemon started (pid {}, log {})",
+                "agm daemon started (pid {}, interval {}s, log {})",
                 record.pid,
+                interval,
                 paths.log.display()
             );
             return Ok(());
@@ -1848,7 +1883,8 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         });
     }
 
-    let (_guard, (store, cfg)) = daemon_ctl::acquire_initialized(&paths, || {
+    let interval = daemon_ctl::resolve_interval(args.interval, &paths)?;
+    let (_guard, (store, cfg)) = daemon_ctl::acquire_initialized(&paths, interval, || {
         let cfg_path = home.join("providers.toml");
         let cfg = Config::load(&cfg_path)
             .with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
@@ -1871,7 +1907,7 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
     ops::daemon_loop(
         &store,
         &cfg,
-        args.interval,
+        interval,
         |s| {
             scan(s, now_ms() - SCAN_DAYS * DAY_MS)?;
             agy_quota.tick(s, now_ms())?;
@@ -1902,8 +1938,15 @@ fn daemon_status(paths: &DaemonPaths, json: bool) -> Result<()> {
             &serde_json::json!({
                 "running": true, "pid": record.pid, "start_time": record.start_time,
                 "started_ms": record.started_ms, "version": record.version,
+                "interval": record.interval,
             }),
-            || println!("agm daemon is running (pid {})", record.pid),
+            || match record.interval {
+                Some(interval) => println!(
+                    "agm daemon is running (pid {}, interval {}s)",
+                    record.pid, interval
+                ),
+                None => println!("agm daemon is running (pid {})", record.pid),
+            },
         ),
         DaemonState::NotRunning { stale_pid } => emit(
             json,

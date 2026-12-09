@@ -17,6 +17,7 @@ pub struct DaemonPaths {
     pub pid: PathBuf,
     pub stop: PathBuf,
     pub log: PathBuf,
+    pub settings: PathBuf,
 }
 
 impl DaemonPaths {
@@ -26,6 +27,7 @@ impl DaemonPaths {
             pid: home.join("daemon.pid"),
             stop: home.join("daemon.stop"),
             log: home.join("daemon.log"),
+            settings: home.join("daemon.json"),
         }
     }
 }
@@ -36,6 +38,48 @@ pub struct PidRecord {
     pub start_time: u64,
     pub started_ms: i64,
     pub version: String,
+    // Old daemons compare the serialized stop request with their interval-less PID file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DaemonSettings {
+    pub interval: u64,
+}
+
+pub fn remembered_settings(paths: &DaemonPaths) -> Result<Option<DaemonSettings>> {
+    let bytes = match fs::read(&paths.settings) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("Read {}", paths.settings.display())),
+    };
+    let settings: DaemonSettings = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Parse {}", paths.settings.display()))?;
+    if settings.interval == 0 {
+        bail!(
+            "Invalid {}: interval must be >= 1",
+            paths.settings.display()
+        );
+    }
+    Ok(Some(settings))
+}
+
+pub fn resolve_interval(explicit: Option<u64>, paths: &DaemonPaths) -> Result<u64> {
+    if let Some(interval) = explicit {
+        if interval == 0 {
+            bail!("--interval must be >= 1");
+        }
+        return Ok(interval);
+    }
+    match remembered_settings(paths) {
+        Ok(Some(settings)) => Ok(settings.interval),
+        Ok(None) => Ok(10),
+        Err(err) => {
+            eprintln!("Warning: {err:#}; using daemon interval 10s");
+            Ok(10)
+        }
+    }
 }
 
 pub struct DaemonGuard {
@@ -65,15 +109,19 @@ pub enum StopOutcome {
     Refused(String),
 }
 
-pub fn acquire(paths: &DaemonPaths) -> Result<DaemonGuard> {
-    let (guard, ()) = acquire_initialized(paths, || Ok(()))?;
+pub fn acquire(paths: &DaemonPaths, interval: u64) -> Result<DaemonGuard> {
+    let (guard, ()) = acquire_initialized(paths, interval, || Ok(()))?;
     Ok(guard)
 }
 
 pub fn acquire_initialized<T>(
     paths: &DaemonPaths,
+    interval: u64,
     initialize: impl FnOnce() -> Result<T>,
 ) -> Result<(DaemonGuard, T)> {
+    if interval == 0 {
+        bail!("--interval must be >= 1");
+    }
     if let Some(home) = paths.lock.parent() {
         fs::create_dir_all(home).with_context(|| format!("Create {}", home.display()))?;
     }
@@ -100,6 +148,13 @@ pub fn acquire_initialized<T>(
         pid: paths.pid.clone(),
         stop: paths.stop.clone(),
     };
+    let tmp = paths.settings.with_extension("json.tmp");
+    remove_if_present(&tmp)?;
+    publish(
+        &paths.settings,
+        &tmp,
+        &serde_json::to_vec(&DaemonSettings { interval })?,
+    )?;
     remove_if_present(&paths.pid)?;
     remove_if_present(&paths.stop)?;
     let initialized = initialize()?;
@@ -119,6 +174,7 @@ pub fn acquire_initialized<T>(
         start_time: process.start_time(),
         started_ms: i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?,
         version: env!("CARGO_PKG_VERSION").into(),
+        interval: Some(interval),
     };
     let bytes = serde_json::to_vec(&record)?;
     let tmp = paths.pid.with_extension("pid.tmp");
@@ -346,6 +402,21 @@ pub fn stop(
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+pub fn restart(
+    paths: &DaemonPaths,
+    timeout: Duration,
+    kill: &dyn Fn(u32, u64) -> Result<()>,
+    start: &dyn Fn() -> Result<PidRecord>,
+) -> Result<(StopOutcome, Option<PidRecord>)> {
+    let outcome = stop(paths, timeout, kill)?;
+    let record = if matches!(outcome, StopOutcome::Refused(_)) {
+        None
+    } else {
+        Some(start()?)
+    };
+    Ok((outcome, record))
 }
 
 fn is_agm_exe(name: &str) -> bool {

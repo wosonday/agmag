@@ -1600,7 +1600,13 @@ pub fn submit_with_hc(
     let tier = Tier::parse(tier).with_context(|| format!("unknown tier: {tier}"))?;
     let files_allowed = if let Some(text) = &text {
         let brief = parse_brief(text);
-        let errors = validate_brief(&brief, tier, &req.task_id, cfg.workflow.strict_brief);
+        let errors = validate_brief(
+            &brief,
+            tier,
+            &req.task_id,
+            cfg.workflow.strict_brief,
+            cfg.workflow.max_brief_skills,
+        );
         ensure!(
             errors.is_empty(),
             "brief check failed:\n{}",

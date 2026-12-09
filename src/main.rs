@@ -1616,6 +1616,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 },
         } => {
             let req = GateRunReq {
+                caller_terminal: ops::hc_terminal(),
                 worktree,
                 base,
                 gates,

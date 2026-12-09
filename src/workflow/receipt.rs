@@ -107,6 +107,8 @@ fn is_config(path: &str) -> bool {
                 | "Cargo.toml"
                 | "package.json"
                 | "mypy.ini"
+                | ".mypy.ini"
+                | "pyrightconfig.json"
                 | "pytest.ini"
                 | ".flake8"
                 | "setup.cfg"

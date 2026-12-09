@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.0** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.1** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.11.0
+agm --version                   # agm 0.11.1
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -56,7 +56,7 @@ agm --version                   # agm 0.11.0
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> The database migrates automatically on first run (rolled back on error). Version 0.11.0 keeps schema v12 (introduced in 0.10.3): `task_runs` adds nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0`.
+> The database migrates automatically on first run (rolled back on error). Version 0.11.1 moves to schema v13: the new `lane_receipts` table stores `agm gate run` receipts for manual lanes. The previous schema v12 (introduced in 0.10.3) had added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
 
 ## 2. Up and running in 1 minute
 
@@ -282,7 +282,7 @@ The sender is the caller's `HC_TERMINAL_ID`, or `agent` — never `user`. Unknow
 
 Writes take an OS file lock at `<dir of BRANCHES.md>/.agents/.runtime/locks/branches.lock` (wait up to 30 s, no TTL or stale reclaim) and write via temp file + rename. The kernel releases the lock on exit or crash; a paused process keeps it. **Never delete the lock file**, even after release. The legacy `branches/` lock directory is ignored and left untouched. WSL and native Windows agm do not share the lock on `/mnt/*`: never update the same `BRANCHES.md` from both concurrently.
 
-Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` disables the verdict, Blocker, class tag and workflow review matching checks. If the entry is associated with a non-cancelled workflow run, agm requires a passing gate receipt in its database for the current HEAD. It accepts a receipt for an ancestor when only files in `.agents/` changed since the gate passed. If the receipt is missing or stale, re-run the gate. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
+Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`. Valid keys: `status lane tier head base depends_on migration touches_hotspot summary verify review docs registered git`. `status: ready` requires a 12–40 hex `head`, `--worktree`, a clean worktree, a matching HEAD and review evidence `review=.agents/reviews/<file>.md@<sha>` (first token; free text may follow): the review file must be committed at HEAD, mention the first 7 characters of `<sha>`, and nothing outside `.agents/` may change between `<sha>` and HEAD. The first verdict line must be `verdict: PASS` or `verdict: ĐẠT` (`kết luận: ĐẠT` also works; case-insensitive, Markdown bold/list prefixes accepted). PASS with Blocker items/headings or unknown `class:` tags is rejected. If a workflow run stores a PASS review reference for the entry, its path and SHA must match `review=`. `[branches].require_verdict = false` disables the verdict, Blocker, class tag and workflow review matching checks. If the entry is associated with a non-cancelled workflow run, agm requires a passing gate receipt in its database for the current HEAD. It accepts a receipt for an ancestor when only files in `.agents/` changed since the gate passed. If the receipt is missing or stale, re-run the gate. When `[branches].require_lane_receipt = true`, an entry with **no** non-cancelled workflow run also needs a lane receipt from `agm gate run --entry <ENTRY>` that covers HEAD (the same `.agents/`-only ancestor rule); a failing receipt is stale evidence. Entries with a workflow run keep the workflow rule and ignore the lane receipt. Changing `head` or `review` of a `ready` entry re-runs the guard. Terminals with role `worker` are refused.
 
 TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](docs/tla/WorkflowLifecycle.tla), [managed rotation](docs/tla/ManagedRotation.tla). See [findings and limits](docs/tla/FINDINGS.md): workflow/rotation counterexamples are characterized by tests, not fixed in this release.
 
@@ -306,6 +306,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
+| `agm gate run --worktree WT --base REV --gates "CMD" [--shell S] [--entry REPO/SLUG] [--task ID]` | Manual-lane gate. Requires a clean worktree and a `--base` that is an ancestor of HEAD (HEAD itself is allowed). Checks the diff for lint bypasses and checks commit prefixes when enabled with `--task`. Then runs the `;`-separated gate commands. Exit 0 on pass, 1 on a guard/gate failure, 2 on a bad precondition. With `--entry` it upserts a lane receipt for HEAD (pass or fail) that `ready` can require; without it the guard and gate still run and nothing is stored. CLI only. Refuses headless runs (`AGM_RUN_ID` set) and terminals with role `worker` |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true`. Since 0.10.1 submit also checks the task file. `skills:` must be one CSV line. `work_type: mechanical` needs an empty `skills:`. `snc: S/N/C` (each 0–2) plus `touches_hotspot:` must not resolve to a tier above the submitted one (C = 2 or a hotspot needs `strong`). `phase:` must be a known phase. `files_allowed:` is a comma-separated list of repo-relative globs (`*`, `?`, `**`, `dir/`), stored in the database at submit; the gate then fails if the diff touches any path outside it except `.agents/`. All of these fields are optional; `[workflow].strict_brief = true` makes the 12 harness brief fields mandatory |
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
 | `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; built-in skills show `(built-in)`, and shadowed skills and warnings are reported |
@@ -321,6 +322,8 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm link <t> <session>` | Manually pair terminal ↔ session when agm isn't sure |
 | `agm ask [--model gemini-4-argon-high] [--timeout 300] <question>` | One-shot agy question (read-only, runs in a temp dir outside the repo), tokens recorded |
 | `agm hook install` · `agm hook statusline` | Install / run the Claude Code statusline hook |
+
+The workflow guard and `agm gate run` protect the entire `.mypy.ini` and `pyrightconfig.json` files.
 
 Global flag: `--json` (default when output is not a terminal).
 
@@ -440,6 +443,7 @@ spawn_cpu_interval_ms = 1000    # ms between CPU samples (clamped to sysinfo's m
 
 [branches]
 require_verdict = true            # check the verdict and match any stored workflow review reference
+require_lane_receipt = false     # entries without a workflow run also need a passing agm gate run receipt
 
 [workflow]
 fast_template = "worker-fast"      # tier → hc template
@@ -524,16 +528,16 @@ CI runs on GitHub Actions for every push and pull request. Linux and Windows run
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --no-fail-fast`; a Linux
 harness job runs `python scripts/lint_harness.py` and the markdown/routing pytest suites.
 
-Since 0.11.0, `scripts/agm-run.sh` picks its gates from marker files at the worktree root when `--gates` / `GATE_CMD` is not set:
+Since 0.11.1, `scripts/agm-run.sh` picks its gates from marker files at the worktree root when `--gates` / `GATE_CMD` is not set:
 
 | Marker | Language | Gates |
 |---|---|---|
 | `Cargo.toml` | rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --offline --no-fail-fast` |
-| `pyproject.toml`, `setup.py`, `setup.cfg` | python | `ruff check .`, `ruff format --check .`, `python3 -m pytest -q` (`AGM_RUN_PYTHON` overrides the interpreter) |
-| `package.json` | node | `npm run --if-present lint`, `npm run --if-present typecheck`, `npm test` |
-| `go.mod` | go | `gofmt -l .` (must print nothing), `go vet ./...`, `go test ./...` |
+| `pyproject.toml`, `setup.py`, `setup.cfg` | python | always `ruff check .` and `ruff format --check .`; `<PY> -m mypy .` when `mypy.ini`, `.mypy.ini` or `[tool.mypy]` exists; `pyright` when `pyrightconfig.json` or `[tool.pyright]` exists; tests with pytest when `pytest.ini`, `conftest.py`, `tests/conftest.py` or `[tool.pytest.ini_options]` exists, else `<PY> -m unittest discover -s tests` (or without `-s tests` when there is no `tests/`) |
+| `package.json` | node | `<pm> run verify` when `scripts.verify` exists; otherwise `<pm> run lint`, `<pm> run typecheck` (only when present) and `<pm> test`. `<pm>` is `pnpm` with `pnpm-lock.yaml`, `yarn` with `yarn.lock`, else `npm` |
+| `go.mod` | go | `test -z "$(gofmt -l .)"` (must print nothing), `go vet ./...`, `go test ./...` |
 
-Every detected language runs in that order and the first failure stops the run, so no commit is made. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate. Node counts only `it(` / `test(` lines, never `it.only(` / `test.only(`, and the worker prompt lists the detected gates instead of assuming Rust. These auto gates are a minimal baseline: repos that use pnpm/yarn, mypy/pyright, `unittest` or a `verify` script must pass `--gates` / `GATE_CMD`. `agm-run.sh` does not run the lint-bypass guard, so `scripts/check_guardrails.py`, `agm workflow` or an independent review is still required before merge.
+`<PY>` is `AGM_RUN_PYTHON`, else `python3`, else `python`. Every detected language runs in that order and the first failure stops the run, so no commit is kept. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate. Node counts only `it(` / `test(` lines, never `it.only(` / `test.only(`, and the worker prompt lists the detected gates instead of assuming Rust. A missing required Node `lint`/`test` script also fails closed with a message naming it; no gate uses `--if-present`. `agm-run.sh` commits, then runs `agm gate run` on that commit (lint-bypass guard plus gates); a gate failure resets `--soft` to the pre-commit state. Pass `--entry REPO/SLUG` (or set `AGM_RUN_ENTRY`) to save a lane receipt that `agm branch set <ENTRY> status=ready` can require. `scripts/check_guardrails.py` and an independent review are still required before merge.
 
 ```powershell
 cargo test                                    # ~190 tests
@@ -545,7 +549,7 @@ python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # sanitize a r
 | Path | Contents |
 |---|---|
 | `src/parse/`, `src/ingest.rs`, `src/opencode.rs`, `src/agy.rs` | Read Codex/Claude/agy logs (jsonl) and OpenCode (SQLite) |
-| `src/store/` | SQLite database (WAL, schema v12) shared by daemon and CLI |
+| `src/store/` | SQLite database (WAL, schema v13) shared by daemon and CLI |
 | `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | herdr-core events, `hc` client, terminal ↔ session matching |
 | `src/actions.rs`, `src/policy.rs`, `src/rotation.rs`, `src/launch.rs`, `src/git.rs` | Guarded send/reply/spawn/kill, budgets, rotation & hand-off, `launch_spec`, git checks |
 | `src/hook.rs`, `src/ask.rs` | Claude statusline hook, one-shot agy |

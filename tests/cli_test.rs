@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.1");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.11.0";
+    let version = "0.11.1";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -125,6 +125,17 @@ fn release_docs_cover_wave3() {
     for name in ["README.md", "README_vi.md"] {
         let doc = fs::read_to_string(root.join(name)).unwrap();
         for token in ["block_on_stale_quota", "agm ratchet report", "--gates"] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+}
+
+#[test]
+fn release_docs_cover_lane_receipts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["README.md", "README_vi.md"] {
+        let doc = fs::read_to_string(root.join(name)).unwrap();
+        for token in ["agm gate run", "require_lane_receipt"] {
             assert!(doc.contains(token), "{name} must document {token}");
         }
     }
@@ -1725,6 +1736,124 @@ fn gate_run_refused_in_headless_run() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("may not use 'gate run'"));
     let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
     assert!(store.lane_receipt(entry).unwrap().is_none());
+}
+
+fn lane_gate_cli(tmp: &Path, repo: &str, base: &str, env: &[(&str, &str)]) -> Output {
+    agm_env(
+        tmp,
+        &[
+            "gate",
+            "run",
+            "--worktree",
+            repo,
+            "--base",
+            base,
+            "--gates",
+            "git config --local agm.test-gate ran",
+            "--entry",
+            "repo/lane",
+        ],
+        env,
+    )
+}
+
+fn register_gate_terminal(store: &agmag::store::Store, role: &str) {
+    store
+        .upsert_terminal(&agmag::store::TerminalRow {
+            address: "t5".into(),
+            role: Some(role.into()),
+            state: "live".into(),
+            created_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn gate_run_refused_for_worker_terminal() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "worker");
+
+    let out = lane_gate_cli(tmp.path(), &repo, "HEAD", &[("HC_TERMINAL_ID", "t5")]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("worker terminals may not run agm gate run; report to BOT-CEO with agm send")
+    );
+    assert_eq!(gate_call_marker(&repo).status.code(), Some(1));
+    assert!(store.lane_receipt("repo/lane").unwrap().is_none());
+}
+
+#[test]
+fn gate_run_allowed_for_non_worker_terminal() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "reviewer");
+
+    let out = lane_gate_cli(tmp.path(), &repo, "HEAD", &[("HC_TERMINAL_ID", "t5")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(gate_call_marker(&repo).status.success());
+    assert_eq!(
+        store.lane_receipt("repo/lane").unwrap().unwrap().gate_exit,
+        0
+    );
+    let actor: String = store
+        .conn()
+        .query_row(
+            "SELECT actor FROM actions WHERE kind = 'lane_gate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(actor, "t5");
+}
+
+fn gate_call_marker(repo: &str) -> Output {
+    Command::new("git")
+        .args(["-C", repo, "config", "--local", "--get", "agm.test-gate"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn base_not_ancestor_is_refused() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let descendant = Command::new("git")
+        .args([
+            "-C",
+            &repo,
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "descendant",
+        ])
+        .output()
+        .unwrap();
+    assert!(descendant.status.success(), "{descendant:?}");
+    let base = String::from_utf8(descendant.stdout).unwrap();
+
+    let out = lane_gate_cli(tmp.path(), &repo, base.trim(), &[]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--base must be an ancestor of HEAD"));
+    assert_eq!(gate_call_marker(&repo).status.code(), Some(1));
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    assert!(store.lane_receipt("repo/lane").unwrap().is_none());
+}
+
+#[test]
+fn base_equal_head_is_allowed() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let out = lane_gate_cli(tmp.path(), &repo, "HEAD", &[]);
+    let report = json(&out);
+    assert_eq!(report["base_sha"], report["head_sha"]);
+    assert_eq!(report["receipt_saved"], true);
 }
 
 #[test]

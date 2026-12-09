@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.0**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0) ở [§12](#12-agm-0110-đợt-3).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.1**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.1) ở [§12](#12-agm-011x-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -20,7 +20,7 @@
 9. [Giới hạn đã biết và bước tiếp theo](#9-giới-hạn-đã-biết-và-bước-tiếp-theo)
 10. [Từ 0.5.0 đến 0.7.0](#10-từ-050-đến-070)
 11. [agm 0.8.0 (Phase 4)](#11-agm-080-phase-4)
-12. [agm 0.11.0 (Đợt 3)](#12-agm-0110-đợt-3)
+12. [agm 0.11.x (Đợt 3)](#12-agm-011x-đợt-3)
 
 ---
 
@@ -111,7 +111,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.11.0 (bản hiện tại)
+agm --version                                    # agm 0.11.1 (bản hiện tại)
 
 # 3. Chạy lại daemon
 hc run --bg --no-parent --name agm-daemon agm daemon
@@ -591,7 +591,7 @@ Khi đọc hạn mức Codex, `fetch_usage` có thể dừng tiến trình `code
 
 ---
 
-## 12. agm 0.11.0 (Đợt 3)
+## 12. agm 0.11.x (Đợt 3)
 
 ### 12.1. Chặn spawn khi quota stale (`block_on_stale_quota`)
 
@@ -607,4 +607,35 @@ Theo quy tắc chung của agm, `agm run ls` và `agm run show` in JSON khi đ�
 
 ### 12.4. Gate đa ngôn ngữ trong `scripts/agm-run.sh`
 
-Khi chưa đặt `--gates` / `GATE_CMD`, runner nhận diện ngôn ngữ từ tệp đánh dấu ở gốc worktree: `Cargo.toml` → Rust; `pyproject.toml`/`setup.py`/`setup.cfg` → Python; `package.json` → Node; `go.mod` → Go. Mỗi ngôn ngữ có bộ gate riêng (Rust: fmt/clippy/test; Python: ruff/pytest; Node: lint/typecheck/test; Go: gofmt/vet/test), chạy theo thứ tự trên và dừng ở lỗi đầu tiên. Số test tăng được cộng dồn qua các ngôn ngữ, kể cả tệp test mới chưa track. Không có marker nào mà cũng không có `--gates` thì gate **fail-closed**: ghi `no gates detected (...); pass --gates "CMD"` và lượt chạy thất bại với lý do `gates`. Node chỉ đếm dòng `it(` / `test(`, không đếm `it.only(` / `test.only(`; prompt gửi thợ liệt kê đúng gate đã nhận diện (`gate_summary`) thay vì mặc định Rust. Gate tự nhận diện chỉ là mức tối thiểu: repo dùng pnpm/yarn, mypy/pyright, `unittest` hay script `verify` phải truyền `--gates` / `GATE_CMD`. Runner không chạy guard chặn lint-bypass, nên trước khi merge vẫn cần `scripts/check_guardrails.py`, `agm workflow` hoặc reviewer độc lập.
+Khi chưa đặt `--gates` / `GATE_CMD`, runner nhận diện ngôn ngữ từ tệp đánh dấu ở gốc worktree: `Cargo.toml` → Rust; `pyproject.toml`/`setup.py`/`setup.cfg` → Python; `package.json` → Node; `go.mod` → Go. Mỗi ngôn ngữ có bộ gate riêng, chạy theo thứ tự và dừng ở lỗi đầu tiên:
+
+| Tệp đánh dấu | Ngôn ngữ | Gate |
+|---|---|---|
+| `Cargo.toml` | rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --offline --no-fail-fast` |
+| `pyproject.toml`, `setup.py`, `setup.cfg` | python | luôn `ruff check .` và `ruff format --check .`; `<PY> -m mypy .` khi có `mypy.ini`, `.mypy.ini` hoặc `[tool.mypy]`; `pyright` khi có `pyrightconfig.json` hoặc `[tool.pyright]`; test bằng pytest khi có `pytest.ini`, `conftest.py`, `tests/conftest.py` hoặc `[tool.pytest.ini_options]`, nếu không `<PY> -m unittest discover -s tests` (hoặc không `-s tests` khi không có thư mục `tests/`) |
+| `package.json` | node | `<pm> run verify` khi có `scripts.verify`; nếu không `<pm> run lint`, `<pm> run typecheck` (chỉ khi có) và `<pm> test`. `<pm>` là `pnpm` khi có `pnpm-lock.yaml`, `yarn` khi có `yarn.lock`, còn lại `npm` |
+| `go.mod` | go | `test -z "$(gofmt -l .)"` (phải không in gì), `go vet ./...`, `go test ./...` |
+
+Node chọn package manager theo lockfile như bảng trên; có `scripts.verify` thì chỉ chạy `verify`, nếu không `lint` và `test` bắt buộc — thiếu một cái thì fail-closed và nêu tên — còn `typecheck` chạy khi có. Không gate nào dùng `--if-present`.
+
+Python luôn chạy `ruff check .` và `ruff format --check .`; thêm `"$PY" -m mypy .` khi có `mypy.ini`, `.mypy.ini` hoặc bảng `[tool.mypy]`, thêm `pyright` khi có `pyrightconfig.json` hoặc `[tool.pyright]`. Test dùng pytest khi có `pytest.ini`, `conftest.py`, `tests/conftest.py` hoặc `[tool.pytest.ini_options]`; nếu không dùng `"$PY" -m unittest discover -s tests` khi có thư mục `tests/`, còn lại `"$PY" -m unittest discover`. `"$PY"` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`.
+
+Số test tăng được cộng dồn qua các ngôn ngữ, kể cả tệp test mới chưa track. Không có marker nào mà cũng không có `--gates` thì gate **fail-closed**: ghi `no gates detected (...); pass --gates "CMD"` và lượt chạy thất bại với lý do `gates`. Node chỉ đếm dòng `it(` / `test(`, không đếm `it.only(` / `test.only(`; prompt gửi thợ liệt kê đúng gate đã nhận diện (`gate_summary`) thay vì mặc định Rust. Repo có setup khác vẫn truyền `--gates` / `GATE_CMD`.
+
+### 12.5. Schema v13 và `agm gate run`
+
+CSDL lên **schema v13** với bảng `lane_receipts` (khóa chính `entry`), lưu biên nhận của lane thủ công: `task_id`, `worktree`, `head_sha`, `base_sha`, `gate_cmd`, dấu vân tay cấu hình, `guard_ok`, mã thoát gate và thời điểm. Bảng chỉ được ghi bởi `agm gate run --entry`.
+
+`agm gate run --worktree WT --base REV --gates "CMD" [--shell sh|bash|pwsh|powershell|cmd] [--entry REPO/SLUG] [--task ID]` từ chối worktree bẩn, chạy guard chặn lint-bypass (và tiền tố commit khi `require_commit_prefix` bật cùng `--task`) trên diff từ `--base`, rồi chạy các lệnh gate cách nhau bằng `;`. Mã thoát: **0** khi đạt, **1** khi guard hoặc gate lỗi, **2** khi điều kiện đầu vào sai (worktree bẩn, `--gates` rỗng, entry sai, `--base` không phân giải được hoặc không phải tổ tiên của HEAD). Có thể dùng chính HEAD làm `--base`. Đạt hay lỗi, `--entry` đều ghi đè biên nhận cũ; không có `--entry` thì vẫn chạy guard và gate nhưng không lưu. Nếu gate tự tạo commit hoặc để worktree bẩn, kết quả là lỗi chứ không phải đạt.
+
+Lệnh chỉ dành cho CLI. Lượt chạy headless (có `AGM_RUN_ID`) và terminal có vai trò `worker` đều bị từ chối. `scripts/agm-run.sh` không export `AGM_RUN_ID` cho chính nó.
+
+Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp `.mypy.ini` và `pyrightconfig.json`.
+
+### 12.6. `[branches].require_lane_receipt`
+
+`[branches].require_lane_receipt` mặc định `false`. Khi bật, một mục `ready` **không** có lượt workflow chưa huỷ cần biên nhận lane phủ HEAD; thiếu hoặc biên nhận lỗi/cũ thì `ready` từ chối với `không thể đặt ready: thiếu lane receipt hoặc receipt đã cũ cho {entry} — chạy agm gate run --entry {entry}`. Biên nhận của tổ tiên được chấp nhận khi từ lúc gate đạt chỉ đổi tệp trong `.agents/`, giống quy tắc biên nhận workflow. Mục đã có lượt workflow giữ quy tắc biên nhận workflow; biên nhận lane bị bỏ qua cho mục đó.
+
+### 12.7. `agm-run.sh --entry` và gate qua `agm gate run`
+
+`scripts/agm-run.sh tasks` nhận `--entry REPO/SLUG` (hoặc biến `AGM_RUN_ENTRY`). Sau khi thợ xong và kiểm test tăng, runner commit rồi chạy `agm gate run --worktree "$WT" --base "$head_before" --gates "$(gate_summary)" --shell bash` (thêm `--entry` khi có), ghi đầu ra vào tệp log gate. Gate lỗi thì runner `git reset --soft` về `head_before`, đánh dấu lượt `failed` với lý do `gates` và chuyển model kế tiếp: không còn commit dở, thợ sau thấy lại đúng diff. Vì gate đi qua `agm gate run`, mọi commit của runner đều qua guard lint-bypass; `--entry` lưu biên nhận cho `ready` (xem 12.6). Không nhận diện được gate nào thì vẫn fail-closed và không gọi `agm gate run`.

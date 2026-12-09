@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/agm-run.sh — maintained headless runner (agm 0.11.0): one / tasks / retake.
+# scripts/agm-run.sh — maintained headless runner (agm 0.11.1): one / tasks / retake.
 # agm records runs; this script launches workers and posts outcomes. The worker gets
 # AGM_RUN_ID as a per-command prefix; the script itself never exports it.
 set -u
@@ -146,7 +146,7 @@ python_gate_cmds() {
     printf '%s\n' "$qpy -m mypy ."
   fi
   if [ -f "$WT/pyrightconfig.json" ] || pyproject_has pyright; then
-    printf '%s\n' 'pyright .'
+    printf '%s\n' 'pyright'
   fi
   if [ -f "$WT/pytest.ini" ] || [ -f "$WT/conftest.py" ] || [ -f "$WT/tests/conftest.py" ] \
     || pyproject_has pytest.ini_options; then
@@ -358,8 +358,7 @@ task_loop() { # $1 = task number, $2 = models comma list
       return 1
     fi
     sha=$(git -C "$WT" rev-parse --short HEAD)
-    note "run ${rid} COMMIT ${sha} tests $base -> $now"
-    gate_args=(gate run --worktree "$WT" --base "$head_before" --gates "$summary" --shell bash --task "$N")
+    gate_args=(gate run --worktree "$WT" --base "$head_before" --gates "$summary" --shell bash)
     [ -n "$ENTRY" ] && gate_args+=(--entry "$ENTRY")
     if ! { printf '== gates: %s\n' "$summary"; agm "${gate_args[@]}"; } \
       >"$LOG_DIR/task${N}-${safe}-gates.log" 2>&1; then
@@ -368,6 +367,7 @@ task_loop() { # $1 = task number, $2 = models comma list
       fail_run "$rid" "$last" --reason gates --detail "$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")"
       continue
     fi
+    note "run ${rid} COMMIT ${sha} tests $base -> $now"
     agm run finish "$rid" --status done --commit "$sha" --tests "${base}:${now}"
     CURRENT_RUN=""
     DONE_OK=1

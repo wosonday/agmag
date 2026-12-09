@@ -97,8 +97,7 @@ node_script_present() { # $1 = scripts.<name>
   ( cd "$WT" && node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$1" ) >/dev/null 2>&1
 }
 
-# One Node gate command per line; prints the fail-closed message and returns 1 when a
-# required script is missing.
+# One Node gate command per line. A missing required script is reported on stderr.
 node_gate_cmds() {
   local pm script
   pm=$(node_pm)
@@ -108,7 +107,7 @@ node_gate_cmds() {
   fi
   for script in lint test; do
     if ! node_script_present "$script"; then
-      printf 'package.json has no "%s" script; add it or pass --gates "CMD"\n' "$script"
+      printf 'package.json has no "%s" script; add it or pass --gates "CMD"\n' "$script" >&2
       return 1
     fi
   done
@@ -132,12 +131,11 @@ pyproject_has() { # $1 = table name, e.g. mypy; true only for a real header line
     && grep -qE "^[[:space:]]*\[tool[.]${name}\][[:space:]]*(#.*)?$" "$WT/pyproject.toml"
 }
 
-# One Python gate command per line. Prints the fail-closed message and returns 1 when
-# no interpreter is available.
+# One Python gate command per line. A missing interpreter is reported on stderr.
 python_gate_cmds() {
   local py qpy
   py=$(python_bin) || {
-    printf '%s\n' 'no python interpreter found; set AGM_RUN_PYTHON or pass --gates "CMD"'
+    printf '%s\n' 'no python interpreter found; set AGM_RUN_PYTHON or pass --gates "CMD"' >&2
     return 1
   }
   qpy=$(printf '%q' "$py")
@@ -158,24 +156,24 @@ python_gate_cmds() {
   fi
 }
 
-# The commands gates() runs, joined by "; " for the worker prompt. Every segment must
+# The gate commands, joined by "; " for the worker prompt. Every segment must
 # fail by exit code and contain no ";", because agm gate run splits the summary on ";".
 gate_summary() {
   if [ -n "$GATE_CMD" ]; then printf '%s\n' "$GATE_CMD"; return 0; fi
   local langs lang c out="" cmds=() node_out py_out
   langs=$(detect_langs)
   if [ -z "$langs" ]; then
-    printf '%s\n' 'the command passed with --gates'
-    return 0
+    printf '%s\n' 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"' >&2
+    return 1
   fi
   for lang in $langs; do
     case "$lang" in
       rust) cmds+=('cargo fmt --check' 'cargo clippy --all-targets -- -D warnings' 'cargo test --offline --no-fail-fast') ;;
       python)
-        if ! py_out=$(python_gate_cmds); then printf '%s\n' "$py_out"; return 1; fi
+        py_out=$(python_gate_cmds) || return 1
         while IFS= read -r c; do cmds+=("$c"); done <<<"$py_out" ;;
       node)
-        if ! node_out=$(node_gate_cmds); then printf '%s\n' "$node_out"; return 1; fi
+        node_out=$(node_gate_cmds) || return 1
         while IFS= read -r c; do cmds+=("$c"); done <<<"$node_out" ;;
       go) cmds+=('test -z "$(gofmt -l .)"' 'go vet ./...' 'go test ./...') ;;
     esac
@@ -229,9 +227,9 @@ and stop. Use no other agm command.
 EOF
 }
 
-task_prompt() { # $1 = task number, $2 = title
+task_prompt() { # $1 = title, $2 = gates
   cat <<EOF
-You are implementing ONE task of the plan $PLAN in the repository at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: $(gate_summary). Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
+You are implementing ONE task of the plan $PLAN in the repository at $WT (current directory). Read the spec it references and the '$1' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: $2. Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
 EOF
   prompt_tail
 }
@@ -276,8 +274,43 @@ fail_run() { # $1 = run id, $2 = is last (0/1), rest = finish args
   CURRENT_RUN=""
 }
 
-task_loop() { # $1 = task number, $2 = models comma list
-  local N="$1" MODELS="$2"
+# A hard reset can remove untracked paths in the way of the worker's tree.
+check_untracked_paths() (
+  set -o pipefail
+  local path parent
+  git -C "$WT" ls-files --others -z | while IFS= read -r -d '' path; do
+    parent="${path%/}"
+    if git -C "$WT" cat-file -e "$1:$parent" 2>/dev/null; then
+      printf 'untracked path blocks restore: %s\n' "$path" >&2
+      exit 1
+    fi
+    while [[ "$parent" == */* ]]; do
+      parent="${parent%/*}"
+      case "$(git -C "$WT" cat-file -t "$1:$parent" 2>/dev/null)" in
+        tree) break ;;
+        blob|commit) printf 'untracked path blocks restore: %s\n' "$path" >&2; exit 1 ;;
+      esac
+    done
+  done
+)
+
+restore_worker_diff() { # $1 = runner commit, $2 = pre-commit HEAD
+  local head status
+  head=$(git -C "$WT" rev-parse HEAD) || return 1
+  status=$(git -C "$WT" status --porcelain --untracked-files=normal) || return 1
+  if [ "$head" != "$1" ] || [ -n "$status" ]; then
+    if ! check_untracked_paths "$1"; then
+      # Restore the staged diff even when the worktree needs manual resolution.
+      git -C "$WT" reset -q --mixed "$1" && git -C "$WT" reset -q --soft "$2"
+      return 1
+    fi
+    git -C "$WT" reset -q --hard "$1" || return 1
+  fi
+  git -C "$WT" reset -q --soft "$2"
+}
+
+task_loop() { # $1 = task number, $2 = models comma list, $3 = gates
+  local N="$1" MODELS="$2" summary="$3"
   local base title
   base=$(count_tests HEAD)
   local plan_file="$WT/$PLAN"
@@ -288,8 +321,8 @@ task_loop() { # $1 = task number, $2 = models comma list
   DONE_OK=0
   local ML
   IFS=, read -ra ML <<<"$MODELS"
-  local m rid safe prompt rc now head_before head_after last idx=0 commit_out sha reason
-  local summary gate_args=()
+  local m rid safe prompt rc now head_before head_after last idx=0 commit_out runner_sha sha reason restore_error
+  local gate_args=()
   for m in "${ML[@]}"; do
     idx=$((idx + 1))
     last=0; [ "$idx" -eq "${#ML[@]}" ] && last=1
@@ -299,7 +332,7 @@ task_loop() { # $1 = task number, $2 = models comma list
     esac
     split_model "$m"
     safe=$(echo "$m" | tr '/:' '__')
-    prompt="$(task_prompt "$N" "$title")"
+    prompt="$(task_prompt "$title" "$summary")"
     rid=$(start_run "$M_TOOL" "$M_MODEL" "$N" "$title" "$prompt")
     if [ -z "$rid" ]; then note "agm run start failed for ${m}"; return 1; fi
     CURRENT_RUN="$rid"
@@ -333,19 +366,6 @@ task_loop() { # $1 = task number, $2 = models comma list
       continue
     fi
     note "run ${rid} gates..."
-    summary=$(gate_summary) || {
-      printf '%s\n' "$summary" >"$LOG_DIR/task${N}-${safe}-gates.log"
-      note "run ${rid} gates FAIL"
-      fail_run "$rid" "$last" --reason gates --detail "$summary"
-      continue
-    }
-    if [ "$summary" = "the command passed with --gates" ]; then
-      printf '%s\n' 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"' \
-        >"$LOG_DIR/task${N}-${safe}-gates.log"
-      note "run ${rid} gates FAIL"
-      fail_run "$rid" "$last" --reason gates --detail "$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")"
-      continue
-    fi
     now=$(count_tests_wt)
     if ! [[ " ${NOTEST:-} " == *" $N "* ]] && [ "$now" -le "$base" ]; then
       note "run ${rid}: gates green but tests $base -> $now (no new tests)"
@@ -357,16 +377,24 @@ task_loop() { # $1 = task number, $2 = models comma list
       fail_run "$rid" 1 --reason gates --detail "git commit failed: ${commit_out}"
       return 1
     fi
-    sha=$(git -C "$WT" rev-parse --short HEAD)
+    runner_sha=$(git -C "$WT" rev-parse HEAD) || {
+      fail_run "$rid" 1 --reason gates --detail "could not resolve the runner commit"
+      return 1
+    }
     gate_args=(gate run --worktree "$WT" --base "$head_before" --gates "$summary" --shell bash)
     [ -n "$ENTRY" ] && gate_args+=(--entry "$ENTRY")
     if ! { printf '== gates: %s\n' "$summary"; agm "${gate_args[@]}"; } \
       >"$LOG_DIR/task${N}-${safe}-gates.log" 2>&1; then
-      git -C "$WT" reset -q --soft "$head_before"
+      if ! restore_error=$(restore_worker_diff "$runner_sha" "$head_before" 2>&1); then
+        note "run ${rid} gates FAIL; stopping: ${restore_error}"
+        fail_run "$rid" 1 --reason gates --detail "could not restore worker worktree: ${restore_error}"
+        return 1
+      fi
       note "run ${rid} gates FAIL"
       fail_run "$rid" "$last" --reason gates --detail "$(tail -60 "$LOG_DIR/task${N}-${safe}-gates.log")"
       continue
     fi
+    sha=$(git -C "$WT" rev-parse --short "$runner_sha")
     note "run ${rid} COMMIT ${sha} tests $base -> $now"
     agm run finish "$rid" --status done --commit "$sha" --tests "${base}:${now}"
     CURRENT_RUN=""
@@ -408,8 +436,9 @@ Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH; none found: f
 --gates "CMD" / GATE_CMD overrides detection; no markers fails closed and requires --gates.
 Other setups (another package manager layout, another test runner) pass --gates / GATE_CMD;
 a pnpm/yarn repo, mypy/pyright config and unittest are detected, not guessed.
-agm-run.sh commits, then runs `agm gate run` (the lint-bypass guard plus the gates)
-on that commit; a gate failure resets --soft to the pre-commit state. Pass
+The runner checks gate configuration before starting tasks or retakes. It commits
+task changes, then runs `agm gate run` (the lint-bypass guard plus the gates).
+A gate failure restores the staged worker diff and preserves untracked files. Pass
 --entry REPO/SLUG (or set AGM_RUN_ENTRY) to save a lane receipt that
 `agm branch set … status=ready` can require. scripts/check_guardrails.py and an
 independent review are still required before merge.
@@ -478,7 +507,7 @@ cmd_one() {
 }
 
 cmd_tasks() {
-  local specs=() spec
+  local specs=() spec summary
   while [ $# -gt 0 ]; do
     case "$1" in
       --worktree) WT="$2"; shift 2 ;;
@@ -491,10 +520,11 @@ cmd_tasks() {
       *) specs+=("$1"); shift ;;
     esac
   done
+  summary=$(gate_summary) || exit 1
   BATCH="${BATCH:-$(date +%Y%m%d-%H%M%S)-$(basename "$PLAN" .md)}"
   PREFIX="${PREFIX:-feat($(basename "$PLAN" .md))}"
   for spec in ${specs[@]+"${specs[@]}"}; do
-    task_loop "${spec%%:*}" "${spec#*:}" || exit 1
+    task_loop "${spec%%:*}" "${spec#*:}" "$summary" || exit 1
   done
   if [ "$DONE_OK" -eq 1 ]; then note "ALL DONE"; fi
 }
@@ -518,7 +548,7 @@ cmd_retake() {
       *) echo "scripts/agm-run.sh retake: unknown argument $1" >&2; exit 2 ;;
     esac
   done
-  local old_json tool model task title
+  local old_json tool model task title summary
   old_json=$(agm run show "$old" --json) || exit 1
   tool=$(json_field "$old_json" tool)
   model=$(json_field "$old_json" model)
@@ -539,9 +569,10 @@ cmd_retake() {
     echo "scripts/agm-run.sh retake: run:${old} has no model; pass --models" >&2
     exit 2
   fi
+  summary=$(gate_summary) || exit 1
   if [ -n "$PLAN" ] && [ -n "$task" ]; then
     PREFIX="feat($(basename "$PLAN" .md))"
-    task_loop "$task" "$models" || exit 1
+    task_loop "$task" "$models" "$summary" || exit 1
     return 0
   fi
   local ML m

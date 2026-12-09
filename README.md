@@ -533,7 +533,7 @@ Since 0.11.0, `scripts/agm-run.sh` picks its gates from marker files at the work
 | `package.json` | node | `npm run --if-present lint`, `npm run --if-present typecheck`, `npm test` |
 | `go.mod` | go | `gofmt -l .` (must print nothing), `go vet ./...`, `go test ./...` |
 
-Every detected language runs in that order and the first failure stops the run, so no commit is made. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate.
+Every detected language runs in that order and the first failure stops the run, so no commit is made. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate. Node counts only `it(` / `test(` lines, never `it.only(` / `test.only(`, and the worker prompt lists the detected gates instead of assuming Rust. These auto gates are a minimal baseline: repos that use pnpm/yarn, mypy/pyright, `unittest` or a `verify` script must pass `--gates` / `GATE_CMD`. `agm-run.sh` does not run the lint-bypass guard, so `scripts/check_guardrails.py`, `agm workflow` or an independent review is still required before merge.
 
 ```powershell
 cargo test                                    # ~190 tests

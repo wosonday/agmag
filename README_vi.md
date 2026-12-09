@@ -524,7 +524,7 @@ Từ 0.11.0, `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở g
 | `package.json` | node | `npm run --if-present lint`, `npm run --if-present typecheck`, `npm test` |
 | `go.mod` | go | `gofmt -l .` (phải không in gì), `go vet ./...`, `go test ./...` |
 
-Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate.
+Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Gate tự nhận diện chỉ là mức tối thiểu: repo dùng pnpm/yarn, mypy/pyright, `unittest` hay script `verify` phải truyền `--gates` / `GATE_CMD`. `agm-run.sh` không chạy guard chặn lint-bypass, nên trước khi merge vẫn cần `scripts/check_guardrails.py`, `agm workflow` hoặc một reviewer độc lập.
 
 ```powershell
 cargo test                                    # ~190 test

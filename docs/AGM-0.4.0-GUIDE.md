@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.1**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.1) ở [§12](#12-agm-0110-đợt-3).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.1**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.1) ở [§12](#12-agm-011x-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 

@@ -1893,3 +1893,57 @@ fn cli_sys_check_json_shape() {
     assert!(v["cpu_avg_pct"].is_null() || v["cpu_avg_pct"].is_f64());
     assert_eq!(v["cpu_samples"], 1);
 }
+
+#[test]
+fn ratchet_report_cli_json_and_exit_codes() {
+    let tmp = sandbox(None);
+    let reviews = tmp.path().join("reviews");
+    fs::create_dir_all(&reviews).unwrap();
+    fs::write(reviews.join("a-1.md"), "class: spec\n").unwrap();
+    let dir = reviews.to_str().unwrap();
+
+    // Piped stdout means JSON by default.
+    let out = agm(tmp.path(), &["ratchet", "report", dir]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["reviews_scanned"], 1);
+    assert_eq!(v["threshold"], 2);
+    assert_eq!(v["classes"][0]["class"], "spec");
+
+    let missing = tmp.path().join("no-such-reviews");
+    let out = agm(
+        tmp.path(),
+        &["ratchet", "report", missing.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("no-such-reviews"));
+
+    let out = agm(tmp.path(), &["ratchet", "report", dir, "--threshold", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn ratchet_report_runs_without_agm_home() {
+    let tmp = sandbox(None);
+    let reviews = tmp.path().join("reviews");
+    fs::create_dir_all(&reviews).unwrap();
+    fs::write(reviews.join("a-1.md"), "class: spec\n").unwrap();
+    let missing_home = tmp.path().join("home-that-does-not-exist");
+    let out = agm_env(
+        tmp.path(),
+        &["ratchet", "report", reviews.to_str().unwrap()],
+        &[("AGM_HOME", missing_home.to_str().unwrap())],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["reviews_scanned"], 1);
+}

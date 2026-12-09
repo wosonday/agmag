@@ -319,8 +319,8 @@ enum Cmd {
     },
     /// Record and inspect headless runs
     ///
-    /// Run output defaults to text even when piped. Use --json with start, finish, ls,
-    /// show, or cancel for structured output.
+    /// `ls` and `show` print JSON when piped; start, finish, cancel, prompt and check
+    /// print text unless `--json` is given.
     Run {
         #[command(subcommand)]
         cmd: RunCmd,
@@ -334,6 +334,27 @@ enum Cmd {
     Workflow {
         #[command(subcommand)]
         cmd: WorkflowCmd,
+    },
+    /// Aggregate review class tags for the downward ratchet loop (no database needed)
+    Ratchet {
+        #[command(subcommand)]
+        cmd: RatchetCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RatchetCmd {
+    /// Scan review files and report pushdown candidates
+    Report {
+        /// Reviews directory (default `.agents/reviews`)
+        dir: Option<PathBuf>,
+        /// Occurrences before proposing pushdown (at least 1)
+        #[arg(
+            long,
+            default_value_t = 2,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        threshold: u32,
     },
 }
 
@@ -699,6 +720,37 @@ fn main() -> ExitCode {
         println!("{}", ops::hook_statusline(&agm_home(), now_ms()));
         return ExitCode::SUCCESS;
     }
+    // No database needed: `agm ratchet report` only reads review files.
+    if let Cmd::Ratchet {
+        cmd: RatchetCmd::Report { dir, threshold },
+    } = &cli.cmd
+    {
+        let dir = dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".agents/reviews"));
+        let json = cli.json || !std::io::stdout().is_terminal();
+        return match agmag::ratchet::scan_reviews(&dir, *threshold) {
+            Ok(report) => match emit(json, &report, || {
+                print!("{}", agmag::ratchet::report_text(&report))
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("agm: error: {e:#}");
+                    ExitCode::from(1)
+                }
+            },
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if json {
+                    let line = serde_json::json!({ "error": msg }).to_string();
+                    let _ = writeln!(std::io::stdout().lock(), "{line}");
+                } else {
+                    eprintln!("Error scanning reviews: {msg}");
+                }
+                ExitCode::from(2)
+            }
+        };
+    }
     // No database needed: `agm sys` still works when ~/.agmag is missing or locked.
     if let Cmd::Sys { check, samples } = cli.cmd {
         let json = cli.json || (!check && !std::io::stdout().is_terminal());
@@ -873,7 +925,8 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
         Cmd::Hook {
             cmd: HookCmd::Statusline,
         }
-        | Cmd::Sys { .. } => unreachable!("xử lý trong main"),
+        | Cmd::Sys { .. }
+        | Cmd::Ratchet { .. } => unreachable!("xử lý trong main"),
         Cmd::Hook {
             cmd: HookCmd::Install,
         } => ops::hook_install(&std::env::current_exe()?),
@@ -1361,7 +1414,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             let rows = report::quota_with_config(&store, &cfg_loaded, now / 1000)?;
             emit(json, &rows, || print_quota(&rows, now / 1000))
         }
-        // Run commands default to text even when piped for use by runner scripts.
+        // Only ls and show use implicit JSON so runner scripts can keep parsing text.
         Cmd::Run { cmd } => match cmd {
             RunCmd::Start(RunStartArgs {
                 tool,
@@ -1435,9 +1488,9 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                     limit,
                     now_ms: now,
                 },
-                explicit_json,
+                json,
             ),
-            RunCmd::Show { id } => ops::run_show(&store, id, explicit_json, now),
+            RunCmd::Show { id } => ops::run_show(&store, id, json, now),
             RunCmd::Prompt { id, note } => ops::run_prompt(&store, id, note.as_deref()),
             RunCmd::Cancel { batch } => ops::run_cancel(&store, &batch, explicit_json, now),
             RunCmd::Check { batch } => ops::run_check(&store, &batch),

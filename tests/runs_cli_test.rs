@@ -96,9 +96,9 @@ fn start_prints_id_and_show_prints_prompt() {
     ));
     assert_eq!(started, json!({"id": 1, "run": "run:1"}));
 
-    let shown = stdout(agm(path, &["run", "show", "1"]));
-    assert!(shown.contains(prompt), "{shown}");
-    assert!(shown.contains("Parent: t1q"), "{shown}");
+    let shown = json_out(agm(path, &["run", "show", "1"]));
+    assert_eq!(shown["prompt"], prompt);
+    assert_eq!(shown["parent"], "t1q");
 
     let run = json_out(agm(path, &["run", "show", "1", "--json"]));
     assert_eq!(run["asked"], false);
@@ -184,9 +184,8 @@ fn finish_and_ls() {
     assert_eq!(row["commit_sha"], "abc1234");
     assert_eq!(row["tests_before"], 10);
     assert_eq!(row["tests_after"], 12);
-    let listing = stdout(agm(path, &["run", "ls"]));
-    assert!(listing.contains("run:1"), "{listing}");
-    assert!(listing.contains("done abc1234"), "{listing}");
+    let listing = json_out(agm(path, &["run", "ls"]));
+    assert_eq!(listing.as_array().unwrap()[0]["id"], 1);
     for (flag, value) in [("--batch", "other"), ("--task", "99")] {
         assert_eq!(
             json_out(agm(path, &["run", "ls", flag, value, "--json"])),
@@ -222,6 +221,20 @@ fn finish_detail_file_and_stop() {
     let inbox = json_out(agm(path, &["inbox", "--json"]));
     assert_eq!(inbox.as_array().unwrap().len(), 1);
     assert_eq!(inbox[0]["kind"], "BLOCKED");
+}
+
+#[test]
+fn run_start_finish_cancel_stay_text_when_piped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    start_run(path);
+
+    let check = stdout(agm(path, &["run", "check", "--batch", "b1"]));
+    assert_eq!(check.trim(), "active");
+    let finish = stdout(agm(path, &["run", "finish", "1", "--status", "done"]));
+    assert_eq!(finish.trim(), "Finished run:1 (done)");
+    let cancel = stdout(agm(path, &["run", "cancel", "--batch", "b1"]));
+    assert_eq!(cancel.trim(), "Cancelled batch b1");
 }
 
 #[test]

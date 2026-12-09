@@ -1,6 +1,6 @@
 # Điều phối nền với herdr-core và `agm` (`agmag`), quy tắc tin nhắn và Understand-Anything (`.ua/`)
 
-Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [BOT-CEO.md](BOT-CEO.md). Phạm vi: (1) dùng **`agm` (`agmag` v0.9.0)** đứng trên `hc` (`herdr-core`) để chạy nền, giao việc, đo token/quota, xoay vòng, ghi `BRANCHES.md` có khóa (`agm branch`), MCP server cho quản lý/duyệt kèm `resources` `skill://` và lọc theo vai (`agm mcp`; chi tiết [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)), engine workflow `agm workflow`, và kiểm sức khoẻ trước spawn (`agm sys --check`); (2) tin nhắn ngắn & hộp thư; (3) thiết lập **Understand-Anything (`.ua/`)**, kiểm soát quyền ghi Shared Memory và **Ponytail** trên từng template.
+Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [BOT-CEO.md](BOT-CEO.md). Phạm vi: (1) dùng **`agm` (`agmag` v0.11.0)** đứng trên `hc` (`herdr-core`) để chạy nền, giao việc, đo token/quota, xoay vòng, ghi `BRANCHES.md` có khóa (`agm branch`), MCP server cho quản lý/duyệt kèm `resources` `skill://` và lọc theo vai (`agm mcp`; chi tiết [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)), engine workflow `agm workflow`, báo cáo ratchet (`agm ratchet report`), và kiểm sức khoẻ trước spawn (`agm sys --check`); (2) tin nhắn ngắn & hộp thư; (3) thiết lập **Understand-Anything (`.ua/`)**, kiểm soát quyền ghi Shared Memory và **Ponytail** trên từng template.
 
 ---
 
@@ -11,7 +11,7 @@ Tài liệu hạ tầng bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (
 | Thành phần | Đảm nhận | Lệnh chính |
 |---|---|---|
 | **`hc` (`herdr-core`)** | Chạy nền terminal, đọc màn hình, gõ phím, phát `hc events --json`, đặt `HC_TERMINAL_ID` | `hc run`, `hc read`, `hc attach`, `hc ls`, `hc server start\|status` |
-| **`agm` (`agmag` v0.9.0)** | Theo dõi `hc events`, đo token & hạn mức (Claude, Codex, `agy`, **OpenCode Go** `5h`/`7d`/`mo`), hộp thư, `agm send`, `max_workers`, ngân sách (kể cả chặn provider), xoay vòng phiên, khóa ghi `BRANCHES.md`, engine workflow bền vững, MCP stdio 10 tool + `resources` `skill://` + lọc theo vai, kiểm sức khoẻ trước spawn & bảo vệ không tự kill Claude/Codex | `agm daemon`, `agm tui`, `agm spawn [--ignore-health]`, `agm send`, `agm inbox`, `agm reply`, `agm quota --refresh`, `agm manage`, `agm rotate`, `agm cleanup`, `agm budget`, `agm policy`, `agm approval`, `agm hook`, `agm branch get\|set`, `agm workflow submit\|ls\|show\|resume\|cancel`, `agm skills ls\|resolve`, `agm sys --check`, `agm log --grep`, `agm mcp [--role]`, `agm run start`, `agm run finish`, `agm run ls`, `agm run show`, `agm run prompt`, `agm run cancel --batch`, `agm run check --batch`, `agm messages prune --older-than` |
+| **`agm` (`agmag` v0.11.0)** | Theo dõi `hc events`, đo token & hạn mức (Claude, Codex, `agy`, **OpenCode Go** `5h`/`7d`/`mo`), hộp thư, `agm send`, `max_workers`, ngân sách (kể cả chặn provider & `block_on_stale_quota`), xoay vòng phiên, khóa tệp `BRANCHES.md`, engine workflow bền vững + cổng đa ngôn ngữ/`audit_receipts`, tổng hợp `ratchet report`, MCP stdio 10 tool + `resources` `skill://` + lọc theo vai, kiểm sức khoẻ trước spawn & bảo vệ không tự kill Claude/Codex | `agm daemon`, `agm tui`, `agm spawn [--ignore-health]`, `agm send`, `agm inbox`, `agm reply`, `agm quota --refresh`, `agm manage`, `agm rotate`, `agm cleanup`, `agm budget`, `agm policy`, `agm approval`, `agm hook`, `agm branch get\|set`, `agm workflow submit\|ls\|show\|resume\|cancel`, `agm ratchet report`, `agm skills ls\|resolve`, `agm sys --check`, `agm log --grep`, `agm mcp [--role]` |
 | **Wrapper worktree (tùy chọn)** | Tạo `git worktree`, đọc `tier:` / `skills:` dạng CSV trong `.agents/tasks/<ID>.md`, gọi `agm spawn`; chọn skill theo giai đoạn, không chặn cứng ở 2 | `dispatch.sh`, `cleanup-wt.sh` |
 
 **Lưu ý đo lường:** `agm cost --by model` tách tự động OpenCode theo `provider/id` (`opencode-go/deepseek-v4-pro`, `openai/gpt-6.1-sol`, `nvidia-kimi/moonshotai/kimi-k3.1-pro`). Cột **USD** là giá trị quy đổi theo giá API niêm yết (`assets/prices.toml`); chi phí API thực trả nằm ở `billed (API)` của `agm cost --summary`. Cài `agm` bằng `cargo install --path .` (dữ liệu mặc định tại `~/.agmag/`, đổi qua `AGM_HOME`).
@@ -53,6 +53,8 @@ ctx_warn = 50                   # cảnh báo cho thợ OpenCode/app khác; khô
 ctx_rotate = 70                 # xoay vòng thợ OpenCode/app khác
 interactive_ctx_warn = 40       # cảnh báo cho phiên Claude Code/Codex
 interactive_ctx_rotate = 50     # daemon xoay vòng phiên Claude Code/Codex đã `agm manage`
+spawn_wait_max_min = 30         # (0.10.3+) chờ quá ngưỡng chuyển workflow sang needs_attention
+block_on_stale_quota = false    # (0.11.0+) bật true để chặn template spawn khi quota stale/thiếu
 handoff_timeout_min = 10
 link_timeout_min = 5
 stats_months = 4
@@ -189,7 +191,7 @@ Chọn `documentation` theo skill_refs đã kiểm; chỉ thêm skill artifact k
 description: Cố vấn kỹ thuật & tối ưu harnessing (Gemini Argon, Ponytail full khi sửa).
 command: agy --model gemini-4-argon-high
 ---
-Bạn là Cố vấn Harnessing (Gemini Argon). Đọc `.agents/reports/`, `.agents/reviews/` và `.agents/memory/inbox/` để đề xuất hoặc cập nhật tệp harness trên nhánh riêng (áp dụng Ponytail full; không sửa code nghiệp vụ, không tự nới quy tắc cứng khi chưa có người dùng duyệt).
+Bạn là Cố vấn Harnessing (Gemini Argon). Đọc `agm ratchet report` (hoặc `templates/ratchet_report.py`), `.agents/reports/`, `.agents/reviews/` và `.agents/memory/inbox/` để đề xuất `type: pushdown` (Lớp 7 → Lớp 1–6) hoặc cập nhật tệp harness trên nhánh riêng (áp dụng Ponytail full; không sửa code nghiệp vụ, không tự nới quy tắc cứng khi chưa có người dùng duyệt).
 Ponytail off/lite lúc phân tích, full lúc sửa đã rõ phạm vi. Dùng `writing-skills` khi chỉnh skill tái sử dụng hoặc `skill-creator` khi tạo skill mới; sửa câu chữ harness thông thường không cần nạp cả bộ công cụ tạo skill.
 ```
 
@@ -309,8 +311,8 @@ fi
 
 ### 3.3. Checklist kiểm tra nhanh trước khi vận hành nền
 
-1. `agm --version` (`0.7.0`), `hc --version`, `agm quota --refresh`, `agm cost --by source`, `agm sys --check` hoạt động bình thường.
-2. Cài xong **Understand-Anything** và đã có `.ua/knowledge-graph.json` cho repo chính.
+1. `agm --version` (`0.11.0`), `hc --version`, `agm quota --refresh`, `agm cost --by source`, `agm sys --check` hoạt động bình thường.
+2. Đọc được source và mục `published/` liên quan; đối chiếu worktree và SHA với Task Brief. Nếu dùng graph, kiểm tra độ mới; khi thiếu graph, dùng Git/IDE để tìm caller/test.
 3. Cài **Ponytail** đúng mức (Claude CEO `lite`/`off`; Codex & Agy `full`; Workers dùng template rút gọn; không bật `ultra` mặc định).
 4. Kiểm thử 1 vòng đầy đủ với ID viết thường `test-1`: `dispatch.sh test-1` → Audit (gồm guard quyền ghi) → Reviewer → `docs-light` → `copilot-git` merge đúng SHA → `cleanup-wt.sh`.
 5. Chạy kiểm tự động bộ tài liệu harness (phải exit 0):

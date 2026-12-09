@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
+### Thêm mới
+
+- `[policy].block_on_stale_quota` (mặc định `false`): khi bật, budget provider có action `block` cũng chặn spawn template (`agm spawn`, bước workflow và kế nhiệm xoay vòng OpenCode) nếu số liệu hạn mức stale hoặc thiếu; không áp dụng cho phiên kế nhiệm Claude Code/Codex đã `manage`. Lý do chặn là chuỗi cố định, không có tuổi hay mốc thời gian, nên lượt workflow đang chờ không ghi lại `workflow_wait` mỗi tick. Muốn mở lại thì làm tươi hạn mức hoặc tắt khóa.
+- `agm run ls` và `agm run show` in JSON khi đầu ra không phải terminal, đúng quy tắc chung của agm, kể cả không đưa `--json`. `run start|finish|cancel|prompt|check` vẫn in text trừ khi có `--json` để `scripts/agm-run.sh` đọc được.
+- `agm ratchet report [DIR] [--threshold N] [--json]` gom tag `class:` trong `.agents/reviews/*.md`, đánh dấu class đạt ngưỡng hoặc có `severity: high|critical` là `[PUSHDOWN]`, phục vụ vòng lặp ratchet ở [VERIFICATION-LAYERS.md §3](docs/VERIFICATION-LAYERS.md#3-downward-ratchet-gardener-loop--memory-format). Lệnh chỉ đọc tệp, không mở CSDL và không cần Python; JSON khớp từng trường với `ratchet_report.py` của agent-tutorial.
+- `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở gốc worktree (`Cargo.toml` → Rust, `pyproject.toml`/`setup.py`/`setup.cfg` → Python, `package.json` → Node, `go.mod` → Go), chạy gate của từng ngôn ngữ theo thứ tự và cộng số test của từng ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate fail-closed, báo `pass --gates "CMD"`.
+
 ## [0.10.3] - 2026-12-09
 
 ### Sửa lỗi

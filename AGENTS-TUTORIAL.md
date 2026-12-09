@@ -2,7 +2,9 @@
 
 > **Thứ tự ưu tiên (cao xuống thấp):** `AGENTS.md` / `CLAUDE.md` của dự án **>** `AGENTS-TUTORIAL.md` (quy tắc cứng, quyền & cổng) **>** [BOT-CEO.md](BOT-CEO.md) (đa lane & `BRANCHES.md`) **>** [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md) (hạ tầng `agm`/`hc`). Chi tiết theo từng model nằm ở [docs/README.md](docs/README.md).
 >
-> **Cập nhật 4.0:** (1) **Bỏ GitNexus**, chuyển sang **[Understand-Anything](https://github.com/Egonex-AI/Understand-Anything)** lưu Knowledge Graph tại `.ua/` dùng chung cho mọi agent; (2) **Chuẩn hóa bộ nhớ dùng chung có phân quyền** (`.agents/memory/published/` & `inbox/`), **hạn chế truyền lịch sử hội thoại** giữa các agent bằng báo cáo ngắn chuẩn hóa; (3) Áp dụng **[Ponytail](https://github.com/DietrichGebert/ponytail)** phân tầng theo vai (cấm `ultra` mặc định); (4) Giữ routing DeepSeek Go (`opencode-go/deepseek-v4.1-flash` cho fast/mid/explore; `opencode-go/deepseek-v4-pro` cho reviewer/strong sau qualification) và `agm 0.7.0` (đọc hạn mức Go qua `agm quota --refresh`; ghi `BRANCHES.md` có khóa qua `agm branch`; MCP server `agm mcp` 10 tool + `resources` `skill://`, lọc theo vai qua `--role`; engine `agm workflow`, tìm log `agm log --grep`, kiểm sức khoẻ `agm sys --check` — xem [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)).
+> **Chế độ trực tiếp (tùy chọn):** dự án nhỏ hoặc dự án học chỉ gồm người dùng + `agy` + `gemini-api` có thể khai báo trong `AGENTS.md` để dùng [bản rút gọn](docs/DIRECT-MODE.md) thay cho các vai đa agent bên dưới.
+>
+> **Cập nhật 4.0:** Dùng [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything) để tra mã nếu repo duy trì `.ua/`; quyết định đã duyệt nằm ở `.agents/memory/published/`, đề xuất ở `inbox/`. Chọn [Ponytail](https://github.com/DietrichGebert/ponytail) theo vai. Ưu tiên [OpenCode Free cho explore và sửa nhỏ có test](docs/OPENCODE-WORKERS-REVIEWER.md#dispatch-with-opencode-free); Go Flash cho `worker-mid`, Go Pro cho việc mạnh hoặc review dự phòng sau khi kiểm năng lực. Reviewer mặc định là `agy`. Xem [hướng dẫn AGM 0.11.0](docs/AGM-0.4.0-GUIDE.md) cho quota, `agm branch`, MCP, workflow, `agm ratchet report` và lượt chạy headless.
 
 ---
 
@@ -163,8 +165,8 @@ Lưu giữ các thông tin có giá trị qua nhiều task trong `.agents/memory
 
 ### 3.2. Giao tiếp qua `agm` và Kiểm git tại mọi bàn giao
 
-- **Kênh chuẩn trong `herdr-core`:** `agm send <đích> --type ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL --task <ID> "<1–2 câu; xem tệp>"` (cần người dùng quyết → đích `user` vào `agm inbox` / `agm tui`). Mã tiếng Việt của agm < 0.9 vẫn được nhận. Tên terminal & `<ID>`: chữ thường `a-z 0-9 - _`, ≤ 32 ký tự.
-- **Mã tin & MCP (`agm 0.9.0`):** `agm send` / `agm_send` nhận mã tiếng Anh `ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL`; mã tiếng Việt của agm < 0.9 vẫn được nhận. MCP server `agm` có 10 tool (`agm_send`, `agm_inbox`, `agm_ps`, `agm_quota`, `agm_spawn`, `agm_branch_get`, `agm_branch_update`, `agm_approval_check`, `agm_workflow_submit`, `agm_workflow_status`); profile quản lý/duyệt dùng `agm mcp` đầy đủ, còn thợ có thể mount `agm mcp --role worker` (chỉ `agm_send`, `agm_quota`, `agm_branch_get` cùng `resources/*`, không spawn/ghi `BRANCHES.md`). Engine `agm workflow` thay chuỗi spawn → gate → review → docs thủ công; `agm skills resolve` điền `skill_refs` cho phiên headless.
+- **Kênh chuẩn trong `herdr-core`:** `agm send <đích> --type <KIND> --task <ID> "<1–2 câu; xem tệp>"` (cần người dùng quyết → đích `user` vào `agm inbox` / `agm tui`). Tên terminal & `<ID>`: chữ thường `a-z 0-9 - _`, ≤ 32 ký tự.
+- **Mã tin & MCP (`agm 0.11.0`):** `agm send` / `agm_send` nhận cả mã tiếng Anh `ASSIGN|REPORT|ERROR|QUESTION|BLOCKED|PASS|FAIL` (CSDL lưu mã tiếng Anh; mã tiếng Việt cũ vẫn được nhận khi nhập). MCP server `agm` có 10 tool (`agm_send`, `agm_inbox`, `agm_ps`, `agm_quota`, `agm_spawn`, `agm_branch_get`, `agm_branch_update`, `agm_approval_check`, `agm_workflow_submit`, `agm_workflow_status`); profile quản lý/duyệt dùng `agm mcp` đầy đủ, còn thợ có thể mount `agm mcp --role worker` (chỉ `agm_send`, `agm_quota`, `agm_branch_get` cùng `resources/*`, không spawn/ghi `BRANCHES.md`). Engine `agm workflow` thay chuỗi spawn → gate → review → docs thủ công; `agm skills resolve` điền `skill_refs` cho phiên headless; `agm ratchet report` tổng hợp Blocker `class:` cho vòng lặp Ratchet.
 - **Ghi `BRANCHES.md`:** chỉ qua `agm branch set` / `agm_branch_update` (agm tự khóa; cấm `mkdir` khóa tay; terminal vai `worker` bị từ chối). Chi tiết: [BOT-CEO.md](BOT-CEO.md#3-giao-thức-branchesmd-và-khóa-ghi-song-song).
 - **`agm spawn` thoát mã 3:** terminal đã mở nhưng chưa nhận brief (brief nằm trong `agm inbox`, mục `brief_failed`). Không dọn worktree, không spawn lại; gửi brief cho đúng terminal đó.
 - **Xoay vòng ngữ cảnh:** [CEO và Codex High chủ động yêu cầu rotate ở 50%](docs/CONTEXT-ROTATION.md), chỉ dùng khoảng 50–55% để đến điểm bàn giao an toàn; task dài/tốn ngữ cảnh chọn sớm, thường 40% (khoảng 35–45%) hoặc thấp hơn khi dự báo phần tiếp theo cần nhiều chỗ. Phiên tự gọi `agm rotate <terminal-của-mình>` sau khi người dùng đã bật `agm manage`; ghi handoff theo daemon rồi mở phiên kế nhiệm. Daemon tự xoay vòng phiên Claude Code/Codex đã managed ở `interactive_ctx_rotate` (mặc định 50%, cảnh báo ở `interactive_ctx_warn` 40%); `ctx_rotate = 70` chỉ còn áp cho thợ OpenCode. **Không bao giờ tự kill Claude/Codex**; chỉ người dùng dừng bằng `agm kill` + xác nhận `y`.
@@ -190,7 +192,7 @@ Lưu giữ các thông tin có giá trị qua nhiều task trong `.agents/memory
 6. **Chốt tri thức & Đồ thị (Claude CEO):** duyệt `.agents/memory/inbox/` → publish vào `.agents/memory/published/` (xóa inbox), cập nhật `HANDOFF.md`, và chạy batch incremental `/understand` khi có thay đổi cấu trúc.
 7. **Phát hành:** chỉ người dùng phê duyệt push/tag/deploy.
 
-> **Guard `status: ready` (agm ≥ 0.4.1):** `agm branch set ... status=ready --worktree <wt>` kiểm `head` là SHA hợp lệ, worktree sạch (bỏ qua `.agents/tasks/`, `.agents/.runtime/`), HEAD khớp `head` và có bằng chứng review `review=.agents/reviews/<ID>-<n>.md@<sha>` (token đầu; phía sau được ghi chú tự do): tệp review phải đã commit ở HEAD, nhắc 7 ký tự đầu của `<sha>`, và từ `<sha>` tới HEAD không đổi tệp nào ngoài `.agents/`. Guard chứng minh Reviewer **đã chạy trên đúng mã đó**, nhưng **không** đọc verdict và không kiểm Audit (`verify=` vẫn là văn bản tự do). CEO chỉ đặt `ready` khi review ĐẠT và Audit xanh.
+> **Guard `status: ready` (`agm` ≥ 0.10.x):** `agm branch set ... status=ready --worktree <wt>` kiểm `head` là SHA hợp lệ, worktree sạch, HEAD khớp `head`, `review=.agents/reviews/<ID>-<n>.md@<sha>` đã commit nhắc 7 ký tự đầu `<sha>`, và từ `<sha>` tới HEAD không đổi tệp ngoài `.agents/`. Khi bật `[branches].require_verdict`, guard đọc và bắt buộc verdict `ĐẠT`/`PASS` + Blocker `class:` hợp lệ; nhánh `agm workflow` đối chiếu thêm `audit_receipts` + `gate_sha`. Nhánh mở tay ngoài `agm workflow` (hoặc khi tắt `require_verdict`) vẫn kiểm verdict/Audit qua `templates/check_review.py` và `scripts/check_guardrails.py`.
 
 ---
 
@@ -204,7 +206,7 @@ Lưu giữ các thông tin có giá trị qua nhiều task trong `.agents/memory
 
 ## Nguồn tham khảo
 
-- `agmag` (`agm` v0.7.0): https://github.com/wosonday/agmag/ · [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md) · [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md) · [BOT-CEO.md](BOT-CEO.md) · [docs/README.md](docs/README.md)
+- `agmag` (`agm` v0.11.0): https://github.com/wosonday/agmag/ · [docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md) · [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md) · [BOT-CEO.md](BOT-CEO.md) · [docs/README.md](docs/README.md)
 - Understand-Anything: https://github.com/Egonex-AI/Understand-Anything
 - Ponytail: https://github.com/DietrichGebert/ponytail
 - herdr-core (`hc`): https://github.com/herdrdev/herdr-core

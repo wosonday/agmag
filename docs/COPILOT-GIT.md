@@ -32,7 +32,7 @@ Depending on project mode, `copilot-git` receives work from:
 
 ## 3. Six-Step Integration Workflow
 
-1. **Mark `merging`** with `agm branch set <lane>/<slug> status=merging --file <abs>/BRANCHES.md` (or `agm_branch_update`; `agm` takes the lock itself, never `mkdir` it by hand: it reclaims locks older than 60 s) so all BOT-CEOs see it is in progress.
+1. **Mark `merging`** with `agm branch set <lane>/<slug> status=merging --file <abs>/BRANCHES.md` (or `agm_branch_update`; from `agm >= 0.10.2`, `agm` takes an OS file lock `branches.lock` released immediately by the kernel on crash with no 60 s stale reclaim — never `mkdir` locks by hand) so all BOT-CEOs see it is in progress.
 2. **Verify exact SHA and merge sequentially** into `main` at the main checkout.
    - On merge conflicts, business logic conflicts, or >1 migration head: **stop immediately—never edit feature code to force a pass**; set `status: needs-rebase` in `BRANCHES.md` and notify the lane's BOT-CEO via `agm send <lane> --type LỖI --task <ID> "..."`.
 3. **Re-run post-merge Audit/CI gates** on `main` (ESLint `--max-warnings 0`, typecheck, tests, build). If any check fails: log the failure, set `failed` (or `git revert` if already pushed further), and return to the manager/BOT-CEO.

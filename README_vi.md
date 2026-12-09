@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.10.3** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.0** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.10.3
+agm --version                   # agm 0.11.0
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -54,7 +54,7 @@ agm --version                   # agm 0.10.3
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.10.3 dùng schema v12: `task_runs` thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0`.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.0 giữ schema v12 (có từ 0.10.3): `task_runs` thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0`.
 
 ## 2. Dùng ngay trong 1 phút
 
@@ -290,7 +290,8 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm sys` | Tải máy hiện tại: CPU % kèm lưới **từng nhân logic** (`#0 ██████▏░ 76%`, dòng CPU ghi nhân bận nhất và số nhân rảnh), RAM (và swap), từng ổ đĩa (đã dùng/còn trống, đọc/ghi mỗi giây) và **cây tiến trình** của từng agent (`claude-code`, `codex`, `opencode`, `agy`; app desktop là `claude-app`, `codex-app`, `agy-app`): số tiến trình, RAM, % CPU toàn máy, kèm hàng **Σ SUM**. Báo cáo có màu gồm ba phần (MACHINE · DISKS · AGENTS), mở đầu bằng dòng đánh giá tải: xanh `● OK` (còn chỗ mở thêm thợ), vàng `● BUSY` (CPU hoặc RAM ≥ 60%), đỏ `● HIGH LOAD` (≥ 85%, tạm dừng mở thợ) và `⚠ <ổ> nearly full` khi ổ đầy từ 90%. Mỗi agent giữ màu như bảng TERMINALS và có thanh tỉ lệ RAM. Mất khoảng 1–1,5 giây (CPU % cần hai lần đo, cộng thời gian quét bảng tiến trình); không lưu gì. `--json` cho agent, `NO_COLOR=1` để in không màu. `--check` in `ok` / `ok (warn: …)` / `busy: …`: mã thoát **0** (kể cả có cảnh báo) hoặc **7** khi busy; `--samples N` đổi số lần đo CPU cho một lần kiểm tra (CPU chỉ để cảnh báo) |
 | `agm tui [--refresh 2]` | Bảng điều khiển. Thanh tiêu đề luôn hiện `cpu · ram · ổ đầy nhất` (xanh < 60%, vàng < 85%, đỏ); `view system` thêm bảng SYSTEM đầy đủ, mỗi nhân một cột màu (`┊ cores ▆▃▆▅▅▅`) |
 | `agm ps [--all]` | Terminal của herdr-core mà agm biết |
-| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Bản ghi lượt chạy headless: `start` in id và gửi ASSIGN cho terminal cha, `finish` ghi kết quả có thẩm quyền, `show` in prompt và tin nhắn, `retake` giao lại kèm ghi chú, `cancel --batch` dừng loạt trước thợ kế tiếp. `scripts/agm-run.sh one\|tasks\|retake` chạy thợ theo từng bước và báo qua agm |
+| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Bản ghi lượt chạy headless: `start` in id và gửi ASSIGN cho terminal cha, `finish` ghi kết quả có thẩm quyền, `show` in prompt và tin nhắn, `retake` giao lại kèm ghi chú, `cancel --batch` dừng loạt trước thợ kế tiếp. `ls` và `show` in JSON khi đầu ra không phải terminal; các lệnh khác in text trừ khi có `--json`. `scripts/agm-run.sh one\|tasks\|retake` chạy thợ theo từng bước và báo qua agm |
+| `agm ratchet report [DIR] [--threshold N] [--json]` | Gom tag `class:` trong `.agents/reviews/*.md` thành ứng viên pushdown (không dùng CSDL hay Python); `DIR` mặc định `.agents/reviews`, ngưỡng mặc định `2` |
 | `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Xóa tin cũ và mục hộp thư đã xử lý (chỉ người dùng, xác nhận `y`; giữ mục hộp thư còn mở và tin của lượt chạy/workflow đang hoạt động) |
 | `agm inbox [--all]` • `agm reply <#> <text>` • `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Hộp thư; trả lời câu hỏi của agent; đóng một hoặc nhiều mục |
 | `agm send <đích> --type <LOẠI> [--task ID] <tin>` | Gửi tin có ghi lại; đích `user` → hộp thư |
@@ -313,6 +314,10 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm hook install` · `agm hook statusline` | Gắn / chạy hook statusline của Claude Code |
 
 Cờ chung: `--json` (mặc định khi đầu ra không phải terminal).
+
+Từ 0.11.0, `agm run ls` và `agm run show` theo quy tắc đó: in JSON khi đầu ra không phải terminal, dù có hay không có `--json`. `run start`, `finish`, `cancel`, `prompt` và `check` vẫn in text trừ khi đưa `--json` để `scripts/agm-run.sh` đọc được.
+
+**Báo cáo ratchet (0.11.0).** `agm ratchet report [DIR] [--threshold N] [--json]` quét các tệp `*.md` ngay trong `DIR` (mặc định `.agents/reviews`) và báo mỗi tag `class:` kèm số lần, số lần `severity: high|critical` và danh sách tệp review. Một class thành ứng viên pushdown khi `count >= threshold` (mặc định 2) hoặc có `severity: high`/`critical`. Lệnh chỉ đọc tệp — không dùng CSDL, không cần Python — và JSON khớp từng trường với `ratchet_report.py`. Dùng cho vòng lặp ratchet ở [VERIFICATION-LAYERS.md §3](docs/VERIFICATION-LAYERS.md#3-downward-ratchet-gardener-loop--memory-format).
 
 **Khôi phục workflow (0.10.3).** `agm workflow resume <ID> --extra-round` cấp thêm đúng một vòng khi lượt chạy dừng vì hết vòng review; thiếu cờ thì từ chối tiếp tục. Lý do `needs_attention` khác vẫn tiếp tục không cần cờ (có truyền thì bỏ qua). `needs_attention` luôn là điểm dừng chờ người dùng, không tự tiếp tục.
 
@@ -356,7 +361,7 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block    # vư�
 
 - Vượt **mềm** → một mục trong hộp thư (và tin cho terminal quản lý nếu cấu hình `manager`).
 - Vượt **cứng** → hộp thư + hành động (`notify` mặc định); `agm spawn` cho đầu việc đó bị từ chối.
-- `--action block` **chỉ cho phạm vi provider**: khi vượt ngưỡng cứng, mọi spawn của template ánh xạ tới provider đó bị từ chối từ CLI, MCP, xoay vòng và engine workflow (workflow đứng yên chờ thay vì báo lỗi). Xoay vòng phiên Claude/Codex đã `manage` cũng đứng yên chờ (`rotation_wait`) thay vì gửi yêu cầu bàn giao, vì phiên kế nhiệm chưa thể khởi động. Ánh xạ bằng `[templates."worker-mid"].provider = "codex"`; hạn mức cũ/thiếu dữ liệu thì không chặn. Hộp thư ghi rõ spawn đang bị chặn. Không phiên Codex/Claude nào bị dừng.
+- `--action block` **chỉ cho phạm vi provider**: khi vượt ngưỡng cứng, mọi spawn của template ánh xạ tới provider đó bị từ chối từ CLI, MCP, xoay vòng và engine workflow (workflow đứng yên chờ thay vì báo lỗi). Xoay vòng phiên Claude/Codex đã `manage` cũng đứng yên chờ (`rotation_wait`) thay vì gửi yêu cầu bàn giao, vì phiên kế nhiệm chưa thể khởi động. Ánh xạ bằng `[templates."worker-mid"].provider = "codex"`. Mặc định hạn mức cũ/thiếu dữ liệu thì không chặn; từ 0.11.0, bật `[policy].block_on_stale_quota = true` để chặn cả spawn template (`agm spawn`, bước workflow và kế nhiệm xoay vòng OpenCode) khi số liệu của budget `block` stale hoặc thiếu. Lý do chặn là chuỗi cố định, không có tuổi hay mốc thời gian, nên lượt workflow đang chờ không ghi lại `workflow_wait` mỗi tick. Phiên kế nhiệm Claude Code/Codex đã `manage` vẫn được miễn: các lượt chờ này không có hạn, nên chặn vì quota stale có thể kẹt vĩnh viễn. Muốn mở lại thì làm tươi hạn mức hoặc tắt khóa. Hộp thư ghi rõ spawn đang bị chặn. Không phiên Codex/Claude nào bị dừng.
 - Mỗi mức chỉ kích hoạt **một lần**; đóng mục hộp thư không làm nó báo lại. Codex/Claude không bao giờ bị dừng tự động — chỉ có đề nghị trong hộp thư.
 
 **Xoay vòng thợ OpenCode** (thợ = sinh bằng `agm spawn` với `--role worker`):
@@ -417,6 +422,7 @@ stats_months = 4                # số tháng dương lịch gần nhất cho th
 agy_quota_poll_min = 15         # phút giữa hai lần đọc hạn mức agy (`agy --print /usage`); 0 = tắt
 codex_quota_poll_min = 15       # phút giữa hai lần đọc hạn mức Codex (`codex app-server`); 0 = tắt
 quota_stale_min = 60            # phút coi dữ liệu hạn mức là cũ/stale (cũng stale nếu có usage mới cùng gói sau đó)
+block_on_stale_quota = false    # 0.11.0+: cũng chặn spawn template khi quota stale/thiếu với budget provider `block`
 spawn_max_ram_pct = 95          # % RAM đã dùng thì chặn spawn; bỏ dòng này (None) = tắt (1..=100)
 spawn_warn_cpu_pct = 95         # % CPU trung bình thì chỉ cảnh báo, không chặn; bỏ dòng này (None) = tắt
 spawn_cpu_samples = 5           # số lần đo CPU lấy trung bình cho cảnh báo (1..=30)
@@ -508,6 +514,17 @@ Model chưa khai giá hoặc cửa sổ → agm hiện `?`, không bịa số 0.
 CI chạy trên GitHub Actions cho mỗi lần push và pull request. Linux và Windows chạy `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` và `cargo test --locked --no-fail-fast`; một job
 harness trên Linux chạy `python scripts/lint_harness.py` và các bộ pytest markdown/routing.
+
+Từ 0.11.0, `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở gốc worktree khi chưa đặt `--gates` / `GATE_CMD`:
+
+| Tệp đánh dấu | Ngôn ngữ | Gate |
+|---|---|---|
+| `Cargo.toml` | rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --offline --no-fail-fast` |
+| `pyproject.toml`, `setup.py`, `setup.cfg` | python | `ruff check .`, `ruff format --check .`, `python3 -m pytest -q` (`AGM_RUN_PYTHON` đổi thông dịch viên) |
+| `package.json` | node | `npm run --if-present lint`, `npm run --if-present typecheck`, `npm test` |
+| `go.mod` | go | `gofmt -l .` (phải không in gì), `go vet ./...`, `go test ./...` |
+
+Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Gate tự nhận diện chỉ là mức tối thiểu: repo dùng pnpm/yarn, mypy/pyright, `unittest` hay script `verify` phải truyền `--gates` / `GATE_CMD`. `agm-run.sh` không chạy guard chặn lint-bypass, nên trước khi merge vẫn cần `scripts/check_guardrails.py`, `agm workflow` hoặc một reviewer độc lập.
 
 ```powershell
 cargo test                                    # ~190 test

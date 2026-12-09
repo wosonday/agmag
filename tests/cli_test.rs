@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.10.3");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.0");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.10.3";
+    let version = "0.11.0";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -114,6 +114,17 @@ fn release_docs_cover_workflow_and_rotation_fixes() {
             "[workflow].regate_after_docs",
             "deprecated",
         ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+}
+
+#[test]
+fn release_docs_cover_wave3() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["README.md", "README_vi.md"] {
+        let doc = fs::read_to_string(root.join(name)).unwrap();
+        for token in ["block_on_stale_quota", "agm ratchet report", "--gates"] {
             assert!(doc.contains(token), "{name} must document {token}");
         }
     }

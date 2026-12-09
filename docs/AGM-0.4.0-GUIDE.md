@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.10.3**; khóa thư mục của 0.9/0.10.1 không còn áp dụng.
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.0**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0) ở [§12](#12-agm-0110-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -20,6 +20,7 @@
 9. [Giới hạn đã biết và bước tiếp theo](#9-giới-hạn-đã-biết-và-bước-tiếp-theo)
 10. [Từ 0.5.0 đến 0.7.0](#10-từ-050-đến-070)
 11. [agm 0.8.0 (Phase 4)](#11-agm-080-phase-4)
+12. [agm 0.11.0 (Đợt 3)](#12-agm-0110-đợt-3)
 
 ---
 
@@ -110,7 +111,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.10.3 (bản hiện tại)
+agm --version                                    # agm 0.11.0 (bản hiện tại)
 
 # 3. Chạy lại daemon
 hc run --bg --no-parent --name agm-daemon agm daemon
@@ -576,7 +577,7 @@ URI `skill://` giải mã percent-encoding (`%XX`, hex hoa/thường) cho tên v
 
 ### 11.8. Chặn provider cho phiên kế nhiệm Claude/Codex
 
-Khi provider của phiên kế nhiệm (`codex` cho Codex, `claude` cho Claude Code) bị budget `block` vượt ngưỡng cứng, xoay vòng phiên đã `manage` **đứng yên chờ** thay vì gửi yêu cầu bàn giao: ở trạng thái `pending` agm không tạo tệp handoff và không `hc.send`; ở `handoff_ready` precheck trả `ProviderBlocked` thì giữ nguyên trạng thái. Mỗi lý do được ghi một lần bằng action `rotation_wait` (không mở thêm hộp thư vì budget đã mở). Dữ liệu quota stale/thiếu không chặn. Không có lời gọi kill/interrupt nào; phiên cũ tiếp tục chạy.
+Khi provider của phiên kế nhiệm (`codex` cho Codex, `claude` cho Claude Code) bị budget `block` vượt ngưỡng cứng, xoay vòng phiên đã `manage` **đứng yên chờ** thay vì gửi yêu cầu bàn giao: ở trạng thái `pending` agm không tạo tệp handoff và không `hc.send`; ở `handoff_ready` precheck trả `ProviderBlocked` thì giữ nguyên trạng thái. Mỗi lý do được ghi một lần bằng action `rotation_wait` (không mở thêm hộp thư vì budget đã mở). Dữ liệu quota stale/thiếu không chặn xoay vòng đã `manage`; từ 0.11.0, `[policy].block_on_stale_quota` chỉ chặn template spawn (xem §12). Không có lời gọi kill/interrupt nào; phiên cũ tiếp tục chạy.
 
 Từ **0.8.1**, `agm workflow submit` kiểm `skills:` và `skill_refs:` trong task file trước khi tạo gì: tên phải có trong `agm skills ls`; mục kết thúc bằng `SKILL.md` phải là tệp tồn tại (tuyệt đối hoặc tương đối với repo); `skill://<tên>/…` phải trỏ tới kỹ năng trong danh mục; giá trị bắt đầu bằng `none` bỏ qua cả trường; ID nền tảng khác (ví dụ `superpowers:tdd`) không bị kiểm. Lỗi có dạng `unknown skills: …` hoặc `skill_refs not found: …`.
 
@@ -587,3 +588,23 @@ Từ **0.10.1**, submit kiểm thêm brief theo harness: `skills:` phải là m�
 Trên Linux, `terminate_plan` mở **pidfd trước** rồi mới so danh tính (start time, tên, cmd, exe) và gửi `SIGKILL` qua pidfd. Nhờ vậy PID bị tái sử dụng giữa lúc kiểm và lúc gửi không bao giờ bị dừng nhầm: `pidfd_open` trả `ESRCH` nghĩa là tiến trình đã chết (bỏ qua); mọi lỗi khác là **không gửi tín hiệu** (fail-closed). `pidfd_send_signal` trả `ESRCH` nghĩa là tiến trình vừa thoát. Windows giữ đường handle-based; Unix khác giữ `process.kill()`. Việc từ chối Claude Code/Codex trong cây tiến trình không đổi.
 
 Khi đọc hạn mức Codex, `fetch_usage` có thể dừng tiến trình `codex app-server --stdio` **do chính lệnh đó mở**, nếu nó treo quá hạn: chỉ sau khi kiểm danh tính chính xác và chỉ qua handle `Child` của mình. Mọi phiên Codex/Claude khác vẫn bị từ chối bởi mọi đường kill.
+
+---
+
+## 12. agm 0.11.0 (Đợt 3)
+
+### 12.1. Chặn spawn khi quota stale (`block_on_stale_quota`)
+
+`[policy].block_on_stale_quota` mặc định `false`. Khi bật, budget provider có `--action block` còn chặn spawn template (`agm spawn`, bước workflow và kế nhiệm xoay vòng OpenCode) nếu số liệu hạn mức stale hoặc thiếu. Phạm vi **không** gồm phiên kế nhiệm Claude Code/Codex đã `manage` (`successor_blocked`): lượt chờ này không có hạn, nên chặn vì quota stale có thể kẹt vĩnh viễn. Lý do chặn là chuỗi cố định, không có tuổi hay mốc thời gian, nên một bước workflow đang chờ không ghi `workflow_wait` hay đổi `last_error` mỗi tick. Muốn mở lại: làm tươi hạn mức (`agm quota --refresh`) hoặc tắt khóa.
+
+### 12.2. `agm run ls/show` in JSON khi đi ống
+
+Theo quy tắc chung của agm, `agm run ls` và `agm run show` in JSON khi đầu ra không phải terminal, dù có hay không có `--json`. Các lệnh `run start|finish|cancel|prompt|check` vẫn in text trừ khi đưa `--json`, để `scripts/agm-run.sh` tiếp tục đọc được.
+
+### 12.3. `agm ratchet report`
+
+`agm ratchet report [DIR] [--threshold N] [--json]` đọc các tệp `*.md` ngay trong `DIR` (mặc định `.agents/reviews`, không đệ quy) và gom tag `class:` theo số lần, số `severity: high|critical` và danh sách tệp. Class đạt `count >= threshold` (mặc định `2`, tối thiểu `1`) hoặc có severity cao thì thành ứng viên `[PUSHDOWN]`. Lệnh chỉ đọc tệp, không mở CSDL và không cần Python; JSON khớp từng trường với `templates/ratchet_report.py` của agent-tutorial. Đây là lệnh chính cho vòng lặp ratchet ở [VERIFICATION-LAYERS.md §3](VERIFICATION-LAYERS.md#3-downward-ratchet-gardener-loop--memory-format).
+
+### 12.4. Gate đa ngôn ngữ trong `scripts/agm-run.sh`
+
+Khi chưa đặt `--gates` / `GATE_CMD`, runner nhận diện ngôn ngữ từ tệp đánh dấu ở gốc worktree: `Cargo.toml` → Rust; `pyproject.toml`/`setup.py`/`setup.cfg` → Python; `package.json` → Node; `go.mod` → Go. Mỗi ngôn ngữ có bộ gate riêng (Rust: fmt/clippy/test; Python: ruff/pytest; Node: lint/typecheck/test; Go: gofmt/vet/test), chạy theo thứ tự trên và dừng ở lỗi đầu tiên. Số test tăng được cộng dồn qua các ngôn ngữ, kể cả tệp test mới chưa track. Không có marker nào mà cũng không có `--gates` thì gate **fail-closed**: ghi `no gates detected (...); pass --gates "CMD"` và lượt chạy thất bại với lý do `gates`. Node chỉ đếm dòng `it(` / `test(`, không đếm `it.only(` / `test.only(`; prompt gửi thợ liệt kê đúng gate đã nhận diện (`gate_summary`) thay vì mặc định Rust. Gate tự nhận diện chỉ là mức tối thiểu: repo dùng pnpm/yarn, mypy/pyright, `unittest` hay script `verify` phải truyền `--gates` / `GATE_CMD`. Runner không chạy guard chặn lint-bypass, nên trước khi merge vẫn cần `scripts/check_guardrails.py`, `agm workflow` hoặc reviewer độc lập.

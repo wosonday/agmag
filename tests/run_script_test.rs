@@ -1501,6 +1501,149 @@ fn ignored_file_colliding_with_deleted_tracked_path_blocks_restore() {
 }
 
 #[cfg(unix)]
+/// Tracks `d/a.txt` inside the ignored directory `d`; `/out/` is ignored too.
+fn repo_with_tracked_file_in_ignored_dir(tmp: &Path) -> PathBuf {
+    let repo = new_repo(tmp);
+    fs::write(repo.join(".gitignore"), "/d\n/out/\n").unwrap();
+    fs::create_dir_all(repo.join("d")).unwrap();
+    fs::write(repo.join("d/a.txt"), "tracked\n").unwrap();
+    assert!(
+        git(&repo, &["add", "-f", "d/a.txt"]).status.success(),
+        "git add -f d/a.txt"
+    );
+    commit_all(&repo, "track d/a.txt under an ignored directory");
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_of_deleted_path_blocks_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = repo_with_tracked_file_in_ignored_dir(tmp);
+    let before = head_sha(&repo);
+    write_stub(tmp, ADD_TEST);
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "rm -r d; mkdir out; ln -s out d; exit 1",
+        "1:stub/a,stub/b",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        fs::read_dir(repo.join("out")).unwrap().count(),
+        0,
+        "the restore must not write through the symlink"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1, "a symlinked parent stops the fallback");
+    assert!(
+        runs[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("tracked path under a symlink at d"),
+        "{}",
+        runs[0]["detail"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_directory_parent_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = repo_with_tracked_file_in_ignored_dir(tmp);
+    let before = head_sha(&repo);
+    write_stub(
+        tmp,
+        &format!("{ADD_TEST}\ngit add -A && git diff --cached > ../worker.diff"),
+    );
+    let out = tasks_with_gates(tmp, &repo, "rm d/a.txt; exit 1", "1:stub/model");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(runs(tmp)[0]["reason"], "gates");
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        git(&repo, &["diff", "--cached"]).stdout,
+        fs::read(tmp.join("worker.diff")).unwrap()
+    );
+    assert!(git(&repo, &["diff", "--exit-code"]).status.success());
+    assert_eq!(
+        fs::read_to_string(repo.join("d/a.txt")).unwrap(),
+        "tracked\n"
+    );
+}
+
+#[cfg(unix)]
+/// Tracks `thư mục/é x.txt`: a space and non-ASCII bytes in the parent and the name.
+fn track_non_ascii_file(repo: &Path) {
+    fs::create_dir_all(repo.join("thư mục")).unwrap();
+    fs::write(repo.join("thư mục/é x.txt"), "tracked\n").unwrap();
+    commit_all(repo, "track a non-ASCII path");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_ascii_deleted_path_collision_blocks_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    track_non_ascii_file(&repo);
+    let before = head_sha(&repo);
+    write_stub(tmp, ADD_TEST);
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "git rm -q -f 'thư mục/é x.txt'; mkdir -p 'thư mục/é x.txt'; \
+         echo keep > 'thư mục/é x.txt/ignored.log'; exit 1",
+        "1:stub/a,stub/b",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(head_sha(&repo), before);
+    let kept = fs::read_to_string(repo.join("thư mục/é x.txt/ignored.log"))
+        .unwrap_or_else(|e| panic!("ignored file lost: {e}"));
+    assert_eq!(kept, "keep\n");
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1, "a restore would replace the ignored file");
+    assert!(
+        runs[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("would be replaced"),
+        "{}",
+        runs[0]["detail"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_ascii_deleted_path_without_collision_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    track_non_ascii_file(&repo);
+    let before = head_sha(&repo);
+    write_stub(
+        tmp,
+        &format!("{ADD_TEST}\ngit add -A && git diff --cached > ../worker.diff"),
+    );
+    let out = tasks_with_gates(tmp, &repo, "rm 'thư mục/é x.txt'; exit 1", "1:stub/model");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(runs(tmp)[0]["reason"], "gates");
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        git(&repo, &["diff", "--cached"]).stdout,
+        fs::read(tmp.join("worker.diff")).unwrap()
+    );
+    assert!(git(&repo, &["diff", "--exit-code"]).status.success());
+    assert_eq!(
+        fs::read_to_string(repo.join("thư mục/é x.txt")).unwrap(),
+        "tracked\n"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn commit_prefix_config_does_not_break_runner() {
     let tmp = tempfile::tempdir().unwrap();

@@ -143,28 +143,36 @@ python_bin() {
   fi
 }
 
-pyproject_has() { # $1 = table header, e.g. [tool.mypy]
-  [ -f "$WT/pyproject.toml" ] && grep -q -F "$1" "$WT/pyproject.toml"
+pyproject_has() { # $1 = table name, e.g. mypy; true only for a real header line, not a comment
+  local name
+  name=$(printf '%s' "$1" | sed 's/\./[.]/g')
+  [ -f "$WT/pyproject.toml" ] \
+    && grep -qE "^[[:space:]]*\[tool[.]${name}\][[:space:]]*(#.*)?$" "$WT/pyproject.toml"
 }
 
-# One Python gate command per line.
+# One Python gate command per line. Prints the fail-closed message and returns 1 when
+# no interpreter is available.
 python_gate_cmds() {
-  local py
-  py=$(python_bin) || py=python3
+  local py qpy
+  py=$(python_bin) || {
+    printf '%s\n' 'no python interpreter found; set AGM_RUN_PYTHON or pass --gates "CMD"'
+    return 1
+  }
+  qpy=$(printf '%q' "$py")
   printf '%s\n' 'ruff check .' 'ruff format --check .'
-  if [ -f "$WT/mypy.ini" ] || [ -f "$WT/.mypy.ini" ] || pyproject_has '[tool.mypy]'; then
-    printf '%s\n' "$py -m mypy ."
+  if [ -f "$WT/mypy.ini" ] || [ -f "$WT/.mypy.ini" ] || pyproject_has mypy; then
+    printf '%s\n' "$qpy -m mypy ."
   fi
-  if [ -f "$WT/pyrightconfig.json" ] || pyproject_has '[tool.pyright]'; then
+  if [ -f "$WT/pyrightconfig.json" ] || pyproject_has pyright; then
     printf '%s\n' 'pyright .'
   fi
   if [ -f "$WT/pytest.ini" ] || [ -f "$WT/conftest.py" ] || [ -f "$WT/tests/conftest.py" ] \
-    || pyproject_has '[tool.pytest.ini_options]'; then
-    printf '%s\n' "$py -m pytest -q"
+    || pyproject_has pytest.ini_options; then
+    printf '%s\n' "$qpy -m pytest -q"
   elif [ -d "$WT/tests" ]; then
-    printf '%s\n' "$py -m unittest discover -s tests"
+    printf '%s\n' "$qpy -m unittest discover -s tests"
   else
-    printf '%s\n' "$py -m unittest discover"
+    printf '%s\n' "$qpy -m unittest discover"
   fi
 }
 
@@ -172,7 +180,7 @@ python_gate_cmds() {
 # fail by exit code and contain no ";", because agm gate run splits the summary on ";".
 gate_summary() {
   if [ -n "$GATE_CMD" ]; then printf '%s\n' "$GATE_CMD"; return 0; fi
-  local langs lang c out="" cmds=() node_out
+  local langs lang c out="" cmds=() node_out py_out
   langs=$(detect_langs)
   if [ -z "$langs" ]; then
     printf '%s\n' 'the command passed with --gates'
@@ -182,7 +190,8 @@ gate_summary() {
     case "$lang" in
       rust) cmds+=('cargo fmt --check' 'cargo clippy --all-targets -- -D warnings' 'cargo test --offline --no-fail-fast') ;;
       python)
-        while IFS= read -r c; do cmds+=("$c"); done < <(python_gate_cmds) ;;
+        if ! py_out=$(python_gate_cmds); then printf '%s\n' "$py_out"; return 1; fi
+        while IFS= read -r c; do cmds+=("$c"); done <<<"$py_out" ;;
       node)
         if ! node_out=$(node_gate_cmds); then printf '%s\n' "$node_out"; return 1; fi
         while IFS= read -r c; do cmds+=("$c"); done <<<"$node_out" ;;
@@ -395,7 +404,7 @@ Default gates run all languages detected at the worktree root, in order:
   package.json: Node (pnpm/yarn/npm by lockfile; verify when present, else
     lint and test, plus typecheck when present; a missing lint or test: fail closed)
   go.mod: Go (gofmt, go vet, go test)
-Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH.
+Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH; none found: fail closed.
 --gates "CMD" / GATE_CMD overrides detection; no markers fails closed and requires --gates.
 Other setups (another package manager layout, another test runner) pass --gates / GATE_CMD;
 a pnpm/yarn repo, mypy/pyright config and unittest are detected, not guessed.

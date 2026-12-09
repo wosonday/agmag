@@ -344,12 +344,14 @@ impl Policy {
 #[serde(default, deny_unknown_fields)]
 pub struct BranchesCfg {
     pub require_verdict: bool,
+    pub require_lane_receipt: bool,
 }
 
 impl Default for BranchesCfg {
     fn default() -> Self {
         Self {
             require_verdict: true,
+            require_lane_receipt: false,
         }
     }
 }

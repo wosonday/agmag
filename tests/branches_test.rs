@@ -162,6 +162,7 @@ fn crlf_file_keeps_crlf_on_insert_and_create() {
 use agmag::config::Config;
 use agmag::git::Git;
 use agmag::store::{Store, TerminalRow};
+use agmag::workflow::receipt::LaneReceipt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -360,6 +361,184 @@ fn ready_requires_successful_gate_and_requires_guard_only_when_enabled() {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Branches\n");
         }
     }
+}
+
+fn require_lane_receipt() -> Config {
+    let mut cfg = Config::builtin();
+    cfg.branches.require_lane_receipt = true;
+    cfg
+}
+
+fn lane_receipt(head: &str) -> LaneReceipt {
+    LaneReceipt {
+        entry: "a/x".into(),
+        task_id: None,
+        worktree: "/wt".into(),
+        head_sha: head.into(),
+        base_sha: "base".into(),
+        gate_cmd: "cargo test".into(),
+        config_hash: "cbf29ce484222325".into(),
+        guard_ok: true,
+        gate_exit: 0,
+        finished_ms: 1,
+    }
+}
+
+fn try_lane_ready(cfg: &Config, store: &Store, git: &FakeGit) -> anyhow::Result<UpdateOutcome> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("BRANCHES.md");
+    let before = "### a/x\n- status: wip\n";
+    std::fs::write(&file, before).unwrap();
+    let result = agmag::branches::update(
+        cfg,
+        store,
+        git,
+        None,
+        &req(&file, "a/x", &ready_with(Some(REVIEW)), Some("/wt")),
+        T,
+        1,
+    );
+    if result.is_err() {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+    result
+}
+
+fn assert_lane_receipt_refused(result: anyhow::Result<UpdateOutcome>) {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("lane receipt"), "{error}");
+    assert!(error.contains("agm gate run --entry a/x"), "{error}");
+}
+
+#[test]
+fn lane_receipt_required_blocks_ready_without_receipt() {
+    let store = Store::open_in_memory().unwrap();
+    let cfg = require_lane_receipt();
+    assert_lane_receipt_refused(try_lane_ready(&cfg, &store, &fake(true)));
+
+    let mut other = lane_receipt("deadbeef0000ffff");
+    other.entry = "a/other".into();
+    store.save_lane_receipt(&other).unwrap();
+    assert_lane_receipt_refused(try_lane_ready(&cfg, &store, &fake(true)));
+}
+
+#[test]
+fn lane_receipt_at_head_allows_ready() {
+    let store = Store::open_in_memory().unwrap();
+    let git = FakeGit {
+        receipt_ancestor: false,
+        ..fake(true)
+    };
+    store
+        .save_lane_receipt(&lane_receipt("deadbeef0000ffff"))
+        .unwrap();
+    try_lane_ready(&require_lane_receipt(), &store, &git).unwrap();
+}
+
+#[test]
+fn lane_receipt_covers_agents_only_commits() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_lane_receipt(&lane_receipt("bbbb11112222"))
+        .unwrap();
+    try_lane_ready(&require_lane_receipt(), &store, &fake(true)).unwrap();
+}
+
+#[test]
+fn stale_lane_receipt_blocks_ready() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_lane_receipt(&lane_receipt("bbbb11112222"))
+        .unwrap();
+    for git in [
+        FakeGit {
+            changed: vec!["src/lib.rs".into()],
+            ..fake(true)
+        },
+        FakeGit {
+            receipt_ancestor: false,
+            ..fake(true)
+        },
+    ] {
+        assert_lane_receipt_refused(try_lane_ready(&require_lane_receipt(), &store, &git));
+    }
+}
+
+#[test]
+fn failing_lane_receipt_blocks_ready() {
+    let store = Store::open_in_memory().unwrap();
+    let receipt = LaneReceipt {
+        gate_exit: 1,
+        ..lane_receipt("deadbeef0000ffff")
+    };
+    store.save_lane_receipt(&receipt).unwrap();
+    assert_lane_receipt_refused(try_lane_ready(&require_lane_receipt(), &store, &fake(true)));
+}
+
+#[test]
+fn lane_receipt_requires_guard_only_when_enabled() {
+    let store = Store::open_in_memory().unwrap();
+    let receipt = LaneReceipt {
+        guard_ok: false,
+        ..lane_receipt("deadbeef0000ffff")
+    };
+    store.save_lane_receipt(&receipt).unwrap();
+    let mut cfg = require_lane_receipt();
+    assert_lane_receipt_refused(try_lane_ready(&cfg, &store, &fake(true)));
+    cfg.workflow.block_lint_bypass = false;
+    try_lane_ready(&cfg, &store, &fake(true)).unwrap();
+}
+
+#[test]
+fn workflow_rule_wins_over_lane_receipt() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x".into(),
+            branch_entry: Some("a/x".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let cfg = require_lane_receipt();
+    let git = FakeGit {
+        receipt_ancestor: false,
+        ..fake(true)
+    };
+    save_receipt(&store, "x", "deadbeef0000ffff");
+    try_lane_ready(&cfg, &store, &git).unwrap();
+
+    save_receipt(&store, "x", "bbbb11112222");
+    store
+        .save_lane_receipt(&lane_receipt("deadbeef0000ffff"))
+        .unwrap();
+    let error = try_lane_ready(&cfg, &store, &git).unwrap_err().to_string();
+    assert!(error.contains("audit receipt"), "{error}");
+}
+
+#[test]
+fn cancelled_workflow_does_not_exempt_lane_receipt() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .insert_task_run(&agmag::store::TaskRun {
+            task_id: "x".into(),
+            branch_entry: Some("a/x".into()),
+            state: "cancelled".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    save_receipt(&store, "x", "deadbeef0000ffff");
+    let cfg = require_lane_receipt();
+    assert_lane_receipt_refused(try_lane_ready(&cfg, &store, &fake(true)));
+    store
+        .save_lane_receipt(&lane_receipt("deadbeef0000ffff"))
+        .unwrap();
+    try_lane_ready(&cfg, &store, &fake(true)).unwrap();
+}
+
+#[test]
+fn lane_receipt_not_required_by_default() {
+    let store = Store::open_in_memory().unwrap();
+    try_lane_ready(&Config::builtin(), &store, &fake(true)).unwrap();
 }
 
 #[test]

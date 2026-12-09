@@ -400,6 +400,7 @@ struct GitSnapshot {
     review: Option<ReviewEvidence>,
     workflow_review: Option<String>,
     workflow_receipt: Option<(String, bool)>,
+    lane_receipt: Option<bool>,
 }
 
 /// Những gì git nói về tệp review mà trường `review` trỏ tới.
@@ -579,9 +580,27 @@ fn check_review(merged: &[(String, String)], snap: &GitSnapshot) -> Result<()> {
     Ok(())
 }
 
-/// Bảo vệ ready: head hợp lệ, có worktree, worktree sạch, HEAD khớp head đã khai và có bằng
-/// chứng review cho đúng mã đó. Chỉ so sánh chuỗi — mọi lệnh git đã chạy xong trước khi giữ khóa.
-fn check_ready(merged: &[(String, String)], snap: Option<&GitSnapshot>) -> Result<()> {
+fn receipt_covers(
+    git: &dyn Git,
+    wt: &str,
+    head: &str,
+    receipt_head: &str,
+    guard_ok: bool,
+    gate_exit: i32,
+    block_lint_bypass: bool,
+) -> bool {
+    (!block_lint_bypass || guard_ok)
+        && gate_exit == 0
+        && (receipt_head == head
+            || (git.is_ancestor(wt, receipt_head, head).unwrap_or(false)
+                && git
+                    .changed_outside_agents(wt, receipt_head)
+                    .is_ok_and(|files| files.is_empty())))
+}
+
+/// Bảo vệ ready: kiểm tra HEAD, worktree sạch, receipt và bằng chứng review.
+/// Mọi lệnh git đã chạy xong trước khi giữ khóa.
+fn check_ready(entry: &str, merged: &[(String, String)], snap: Option<&GitSnapshot>) -> Result<()> {
     let head = field(merged, "head").unwrap_or("");
     if !is_sha(head) {
         bail!("không thể đặt ready: head phải là SHA 12-40 ký tự hex thường (đang là {head:?})");
@@ -604,6 +623,11 @@ fn check_ready(merged: &[(String, String)], snap: Option<&GitSnapshot>) -> Resul
     if let Some((task_id, false)) = &snap.workflow_receipt {
         bail!(
             "không thể đặt ready: thiếu audit receipt hoặc receipt đã cũ cho {task_id} — chạy lại gate"
+        );
+    }
+    if snap.lane_receipt == Some(false) {
+        bail!(
+            "không thể đặt ready: thiếu lane receipt hoặc receipt đã cũ cho {entry} — chạy agm gate run --entry {entry}"
         );
     }
     check_review(merged, snap)
@@ -705,23 +729,39 @@ fn do_update(
                         |entry| entry == req.entry,
                     )
             });
+            let block_lint_bypass = cfg.workflow.block_lint_bypass;
             let workflow_receipt = workflow_run
                 .as_ref()
                 .map(|run| -> Result<_> {
                     let valid = store.audit_receipt(&run.task_id)?.is_some_and(|receipt| {
-                        (!cfg.workflow.block_lint_bypass || receipt.guard_ok)
-                            && receipt.gate_exit == 0
-                            && (receipt.head_sha == head
-                                || (git
-                                    .is_ancestor(wt, &receipt.head_sha, &head)
-                                    .unwrap_or(false)
-                                    && git
-                                        .changed_outside_agents(wt, &receipt.head_sha)
-                                        .is_ok_and(|files| files.is_empty())))
+                        receipt_covers(
+                            git,
+                            wt,
+                            &head,
+                            &receipt.head_sha,
+                            receipt.guard_ok,
+                            receipt.gate_exit,
+                            block_lint_bypass,
+                        )
                     });
                     Ok((run.task_id.clone(), valid))
                 })
                 .transpose()?;
+            let lane_receipt = if cfg.branches.require_lane_receipt && workflow_run.is_none() {
+                Some(store.lane_receipt(&req.entry)?.is_some_and(|receipt| {
+                    receipt_covers(
+                        git,
+                        wt,
+                        &head,
+                        &receipt.head_sha,
+                        receipt.guard_ok,
+                        receipt.gate_exit,
+                        block_lint_bypass,
+                    )
+                }))
+            } else {
+                None
+            };
             // review mới trong lệnh, không thì giá trị đang có (đọc không khóa; so lại trong khóa)
             let review = match field(&req.fields, "review") {
                 Some(v) => Some(v.to_string()),
@@ -746,6 +786,7 @@ fn do_update(
                 head,
                 review,
                 workflow_receipt,
+                lane_receipt,
                 workflow_review: if cfg.branches.require_verdict {
                     workflow_run.and_then(|run| run.review_ref)
                 } else {
@@ -767,7 +808,7 @@ fn do_update(
     let merged = read_entry(&new_text, &req.entry)?.unwrap_or_default();
     let merged_ready = merged.iter().any(|(k, v)| k == "status" && v == "ready");
     if merged_ready && (to_ready || sets_head || sets_review) {
-        check_ready(&merged, snap.as_ref())?;
+        check_ready(&req.entry, &merged, snap.as_ref())?;
     }
     write_atomic_with(&req.file, &new_text, &|a, b| std::fs::rename(a, b))?;
     Ok(UpdateOutcome {

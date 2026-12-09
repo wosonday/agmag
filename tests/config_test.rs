@@ -17,6 +17,19 @@ fn branches_require_verdict_defaults_true_and_can_be_disabled() {
 }
 
 #[test]
+fn require_lane_receipt_defaults_false() {
+    assert!(!Config::builtin().branches.require_lane_receipt);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for text in ["", "[branches]\nrequire_verdict = false\n"] {
+        std::fs::write(&path, text).unwrap();
+        assert!(!Config::load(&path).unwrap().branches.require_lane_receipt);
+    }
+    std::fs::write(&path, "[branches]\nrequire_lane_receipt = true\n").unwrap();
+    assert!(Config::load(&path).unwrap().branches.require_lane_receipt);
+}
+
+#[test]
 fn tui_messages_max_age_defaults_to_72() {
     assert_eq!(Config::builtin().tui.messages_max_age_h, 72);
 

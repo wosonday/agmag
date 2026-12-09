@@ -2,6 +2,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 
 use super::{MessageRow, Store};
+use crate::workflow::receipt::LaneReceipt;
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct TaskRun {
@@ -141,6 +142,59 @@ impl Store {
                         guard_ok: r.get(4)?,
                         gate_exit: r.get(5)?,
                         finished_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_lane_receipt(&self, r: &LaneReceipt) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO lane_receipts
+             (entry, task_id, worktree, head_sha, base_sha, gate_cmd, config_hash,
+              guard_ok, gate_exit, finished_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(entry) DO UPDATE SET task_id = excluded.task_id,
+                 worktree = excluded.worktree, head_sha = excluded.head_sha,
+                 base_sha = excluded.base_sha, gate_cmd = excluded.gate_cmd,
+                 config_hash = excluded.config_hash, guard_ok = excluded.guard_ok,
+                 gate_exit = excluded.gate_exit, finished_ms = excluded.finished_ms",
+            params![
+                r.entry,
+                r.task_id,
+                r.worktree,
+                r.head_sha,
+                r.base_sha,
+                r.gate_cmd,
+                r.config_hash,
+                r.guard_ok,
+                r.gate_exit,
+                r.finished_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn lane_receipt(&self, entry: &str) -> Result<Option<LaneReceipt>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT entry, task_id, worktree, head_sha, base_sha, gate_cmd, config_hash,
+                        guard_ok, gate_exit, finished_ms
+                 FROM lane_receipts WHERE entry = ?1",
+                [entry],
+                |r| {
+                    Ok(LaneReceipt {
+                        entry: r.get(0)?,
+                        task_id: r.get(1)?,
+                        worktree: r.get(2)?,
+                        head_sha: r.get(3)?,
+                        base_sha: r.get(4)?,
+                        gate_cmd: r.get(5)?,
+                        config_hash: r.get(6)?,
+                        guard_ok: r.get(7)?,
+                        gate_exit: r.get(8)?,
+                        finished_ms: r.get(9)?,
                     })
                 },
             )

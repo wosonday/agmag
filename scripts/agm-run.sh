@@ -87,35 +87,92 @@ wait_health() {
 
 gates() { # $1 = log file
   if [ -n "$GATE_CMD" ]; then ( cd "$WT" && bash -c "$GATE_CMD" ) >"$1" 2>&1; return; fi
-  local langs
-  langs=$(detect_langs)
+  local summary
+  summary=$(gate_summary) || { printf '%s\n' "$summary" >"$1"; return 1; }
+  if [ "$summary" = "the command passed with --gates" ]; then
+    printf '%s\n' 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"' >"$1"
+    return 1
+  fi
   (
     cd "$WT" || exit 1
-    local lang py unformatted
-    if [ -z "$langs" ]; then
-      echo 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"'
-      exit 1
-    fi
-    for lang in $langs; do
-      echo "== gates: $lang"
-      case "$lang" in
-        rust) cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --offline --no-fail-fast ;;
-        python)
-          py="${AGM_RUN_PYTHON:-}"
-          if [ -z "$py" ]; then py=$(command -v python3 || command -v python) || exit 1; fi
-          ruff check . && ruff format --check . && "$py" -m pytest -q ;;
-        node) npm run --if-present lint && npm run --if-present typecheck && npm test ;;
-        go) unformatted=$(gofmt -l .) && test -z "$unformatted" && go vet ./... && go test ./... ;;
-      esac
-      [ "$?" -eq 0 ] || exit 1
+    local IFS=';' part
+    for part in $summary; do
+      part="${part# }"
+      echo "== gates: $part"
+      bash -c "$part" || exit 1
     done
   ) >"$1" 2>&1
 }
 
-# The commands gates() would run, for the worker prompt.
+node_pm() { # package manager from the lockfile
+  if [ -f "$WT/pnpm-lock.yaml" ]; then printf '%s\n' pnpm
+  elif [ -f "$WT/yarn.lock" ]; then printf '%s\n' yarn
+  else printf '%s\n' npm
+  fi
+}
+
+node_script_present() { # $1 = scripts.<name>
+  ( cd "$WT" && node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$1" ) >/dev/null 2>&1
+}
+
+# One Node gate command per line; prints the fail-closed message and returns 1 when a
+# required script is missing.
+node_gate_cmds() {
+  local pm script
+  pm=$(node_pm)
+  if node_script_present verify; then
+    printf '%s\n' "$pm run verify"
+    return 0
+  fi
+  for script in lint test; do
+    if ! node_script_present "$script"; then
+      printf 'package.json has no "%s" script; add it or pass --gates "CMD"\n' "$script"
+      return 1
+    fi
+  done
+  printf '%s\n' "$pm run lint"
+  node_script_present typecheck && printf '%s\n' "$pm run typecheck"
+  printf '%s\n' "$pm test"
+}
+
+python_bin() {
+  if [ -n "${AGM_RUN_PYTHON:-}" ]; then printf '%s\n' "$AGM_RUN_PYTHON"
+  elif command -v python3 >/dev/null 2>&1; then printf '%s\n' python3
+  elif command -v python >/dev/null 2>&1; then printf '%s\n' python
+  else return 1
+  fi
+}
+
+pyproject_has() { # $1 = table header, e.g. [tool.mypy]
+  [ -f "$WT/pyproject.toml" ] && grep -q -F "$1" "$WT/pyproject.toml"
+}
+
+# One Python gate command per line.
+python_gate_cmds() {
+  local py
+  py=$(python_bin) || py=python3
+  printf '%s\n' 'ruff check .' 'ruff format --check .'
+  if [ -f "$WT/mypy.ini" ] || [ -f "$WT/.mypy.ini" ] || pyproject_has '[tool.mypy]'; then
+    printf '%s\n' "$py -m mypy ."
+  fi
+  if [ -f "$WT/pyrightconfig.json" ] || pyproject_has '[tool.pyright]'; then
+    printf '%s\n' 'pyright .'
+  fi
+  if [ -f "$WT/pytest.ini" ] || [ -f "$WT/conftest.py" ] || [ -f "$WT/tests/conftest.py" ] \
+    || pyproject_has '[tool.pytest.ini_options]'; then
+    printf '%s\n' "$py -m pytest -q"
+  elif [ -d "$WT/tests" ]; then
+    printf '%s\n' "$py -m unittest discover -s tests"
+  else
+    printf '%s\n' "$py -m unittest discover"
+  fi
+}
+
+# The commands gates() runs, joined by "; " for the worker prompt. Every segment must
+# fail by exit code and contain no ";", because agm gate run splits the summary on ";".
 gate_summary() {
   if [ -n "$GATE_CMD" ]; then printf '%s\n' "$GATE_CMD"; return 0; fi
-  local langs lang out="" c cmds=()
+  local langs lang c out="" cmds=() node_out
   langs=$(detect_langs)
   if [ -z "$langs" ]; then
     printf '%s\n' 'the command passed with --gates'
@@ -124,9 +181,12 @@ gate_summary() {
   for lang in $langs; do
     case "$lang" in
       rust) cmds+=('cargo fmt --check' 'cargo clippy --all-targets -- -D warnings' 'cargo test --offline --no-fail-fast') ;;
-      python) cmds+=('ruff check .' 'ruff format --check .' "${AGM_RUN_PYTHON:-python3} -m pytest -q") ;;
-      node) cmds+=('npm run --if-present lint' 'npm run --if-present typecheck' 'npm test') ;;
-      go) cmds+=('gofmt -l .' 'go vet ./...' 'go test ./...') ;;
+      python)
+        while IFS= read -r c; do cmds+=("$c"); done < <(python_gate_cmds) ;;
+      node)
+        if ! node_out=$(node_gate_cmds); then printf '%s\n' "$node_out"; return 1; fi
+        while IFS= read -r c; do cmds+=("$c"); done <<<"$node_out" ;;
+      go) cmds+=('test -z "$(gofmt -l .)"' 'go vet ./...' 'go test ./...') ;;
     esac
   done
   for c in "${cmds[@]}"; do out="${out:+$out; }$c"; done
@@ -330,13 +390,15 @@ or an OpenCode provider/model (`--standalone` is added for openai/*).
 
 Default gates run all languages detected at the worktree root, in order:
   Cargo.toml: Rust (cargo fmt, clippy, test)
-  pyproject.toml / setup.py / setup.cfg: Python (ruff check, ruff format, pytest)
-  package.json: Node (npm lint, typecheck, test)
+  pyproject.toml / setup.py / setup.cfg: Python (ruff check, ruff format,
+    mypy/pyright when configured, pytest when configured, else unittest)
+  package.json: Node (pnpm/yarn/npm by lockfile; verify when present, else
+    lint and test, plus typecheck when present; a missing lint or test: fail closed)
   go.mod: Go (gofmt, go vet, go test)
 Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH.
 --gates "CMD" / GATE_CMD overrides detection; no markers fails closed and requires --gates.
-Auto-detected gates are a minimal baseline: repos using pnpm/yarn, mypy/pyright,
-unittest or a verify script must pass --gates / GATE_CMD.
+Other setups (another package manager layout, another test runner) pass --gates / GATE_CMD;
+a pnpm/yarn repo, mypy/pyright config and unittest are detected, not guessed.
 agm-run.sh does not run the lint-bypass guard, so scripts/check_guardrails.py,
 agm workflow or an independent review is still required before merge.
 

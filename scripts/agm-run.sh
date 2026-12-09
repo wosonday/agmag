@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/agm-run.sh — maintained headless runner (agm 0.9.0): one / tasks / retake.
+# scripts/agm-run.sh — maintained headless runner (agm 0.11.0): one / tasks / retake.
 # agm records runs; this script launches workers and posts outcomes. The worker gets
 # AGM_RUN_ID as a per-command prefix; the script itself never exports it.
 set -u
@@ -32,8 +32,45 @@ note() { echo "$(date +%H:%M:%S) $*" | tee -a "$STATUS_FILE"; }
 
 agm() { command "${AGM_BIN:-agm}" "$@"; }
 
-count_tests() { git -C "$WT" grep -h '#\[test\]' "$1" -- src tests 2>/dev/null | wc -l; }
-count_tests_wt() { grep -rh '#\[test\]' "$WT/src" "$WT/tests" 2>/dev/null | wc -l; }
+detect_langs() {
+  local langs=()
+  [ -f "$WT/Cargo.toml" ] && langs+=(rust)
+  if [ -f "$WT/pyproject.toml" ] || [ -f "$WT/setup.py" ] || [ -f "$WT/setup.cfg" ]; then langs+=(python); fi
+  [ -f "$WT/package.json" ] && langs+=(node)
+  [ -f "$WT/go.mod" ] && langs+=(go)
+  printf '%s\n' "${langs[*]}"
+}
+
+count_lang_tests() { # $1 = language, remaining args = git grep revision or working-tree flags
+  local lang="$1" pattern
+  shift
+  local paths=()
+  case "$lang" in
+    rust) pattern='#\[test\]'; paths=(src tests) ;;
+    python) pattern='^[[:space:]]*(async[[:space:]]+)?def test_'; paths=('*.py') ;;
+    node) pattern='^[[:space:]]*(it|test)\('; paths=('*.test.*' '*.spec.*') ;;
+    go) pattern='^func Test'; paths=('*_test.go') ;;
+  esac
+  git -C "$WT" grep -h -E -e "$pattern" "$@" -- "${paths[@]}" 2>/dev/null | wc -l
+}
+
+count_tests() {
+  local lang count total=0
+  for lang in $(detect_langs); do
+    count=$(count_lang_tests "$lang" "$1")
+    total=$((total + count))
+  done
+  echo "$total"
+}
+
+count_tests_wt() {
+  local lang count total=0
+  for lang in $(detect_langs); do
+    count=$(count_lang_tests "$lang" --untracked)
+    total=$((total + count))
+  done
+  echo "$total"
+}
 
 wait_health() {
   if [ "${SKIP_HEALTH}" = "1" ]; then return 0; fi
@@ -50,7 +87,50 @@ wait_health() {
 
 gates() { # $1 = log file
   if [ -n "$GATE_CMD" ]; then ( cd "$WT" && bash -c "$GATE_CMD" ) >"$1" 2>&1; return; fi
-  ( cd "$WT" && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --offline --no-fail-fast ) >"$1" 2>&1
+  local langs
+  langs=$(detect_langs)
+  (
+    cd "$WT" || exit 1
+    local lang py unformatted
+    if [ -z "$langs" ]; then
+      echo 'no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates "CMD"'
+      exit 1
+    fi
+    for lang in $langs; do
+      echo "== gates: $lang"
+      case "$lang" in
+        rust) cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --offline --no-fail-fast ;;
+        python)
+          py="${AGM_RUN_PYTHON:-}"
+          if [ -z "$py" ]; then py=$(command -v python3 || command -v python) || exit 1; fi
+          ruff check . && ruff format --check . && "$py" -m pytest -q ;;
+        node) npm run --if-present lint && npm run --if-present typecheck && npm test ;;
+        go) unformatted=$(gofmt -l .) && test -z "$unformatted" && go vet ./... && go test ./... ;;
+      esac
+      [ "$?" -eq 0 ] || exit 1
+    done
+  ) >"$1" 2>&1
+}
+
+# The commands gates() would run, for the worker prompt.
+gate_summary() {
+  if [ -n "$GATE_CMD" ]; then printf '%s\n' "$GATE_CMD"; return 0; fi
+  local langs lang out="" c cmds=()
+  langs=$(detect_langs)
+  if [ -z "$langs" ]; then
+    printf '%s\n' 'the command passed with --gates'
+    return 0
+  fi
+  for lang in $langs; do
+    case "$lang" in
+      rust) cmds+=('cargo fmt --check' 'cargo clippy --all-targets -- -D warnings' 'cargo test --offline --no-fail-fast') ;;
+      python) cmds+=('ruff check .' 'ruff format --check .' "${AGM_RUN_PYTHON:-python3} -m pytest -q") ;;
+      node) cmds+=('npm run --if-present lint' 'npm run --if-present typecheck' 'npm test') ;;
+      go) cmds+=('gofmt -l .' 'go vet ./...' 'go test ./...') ;;
+    esac
+  done
+  for c in "${cmds[@]}"; do out="${out:+$out; }$c"; done
+  printf '%s\n' "$out"
 }
 
 # MODEL → M_TOOL + M_MODEL: `codex`, `codex:<model>`, `copilot[:<model>]`, or an OpenCode provider/model.
@@ -100,7 +180,7 @@ EOF
 
 task_prompt() { # $1 = task number, $2 = title
   cat <<EOF
-You are implementing ONE task of the plan $PLAN in the Rust repo at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test --offline --no-fail-fast. Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
+You are implementing ONE task of the plan $PLAN in the repository at $WT (current directory). Read the spec it references and the '$2' section of the plan, then the code it names. Implement only that task, TDD: write the failing tests first, then the code. Run the gates yourself before finishing: $(gate_summary). Keep each file's existing line endings. Do NOT commit, push, reset, create branches or touch other tasks. Finish by printing a short DONE summary (files changed, tests added).
 EOF
   prompt_tail
 }
@@ -208,7 +288,7 @@ task_loop() { # $1 = task number, $2 = models comma list
     fi
     now=$(count_tests_wt)
     if ! [[ " ${NOTEST:-} " == *" $N "* ]] && [ "$now" -le "$base" ]; then
-      note "run ${rid}: gates green but #[test] $base -> $now (no new tests)"
+      note "run ${rid}: gates green but tests $base -> $now (no new tests)"
       fail_run "$rid" "$last" --reason no_tests --tests "${base}:${now}"
       continue
     fi
@@ -247,6 +327,18 @@ Usage: scripts/agm-run.sh one   --tool opencode|codex|copilot --model M --worktr
 
 MODEL is `codex` (model gpt-6.2-sol, or AGM_RUN_CODEX_MODEL), `codex:<model>`, `copilot[:<model>]`,
 or an OpenCode provider/model (`--standalone` is added for openai/*).
+
+Default gates run all languages detected at the worktree root, in order:
+  Cargo.toml: Rust (cargo fmt, clippy, test)
+  pyproject.toml / setup.py / setup.cfg: Python (ruff check, ruff format, pytest)
+  package.json: Node (npm lint, typecheck, test)
+  go.mod: Go (gofmt, go vet, go test)
+Python uses AGM_RUN_PYTHON, otherwise python3 or python from PATH.
+--gates "CMD" / GATE_CMD overrides detection; no markers fails closed and requires --gates.
+Auto-detected gates are a minimal baseline: repos using pnpm/yarn, mypy/pyright,
+unittest or a verify script must pass --gates / GATE_CMD.
+agm-run.sh does not run the lint-bypass guard, so scripts/check_guardrails.py,
+agm workflow or an independent review is still required before merge.
 
 Examples:
   scripts/agm-run.sh one --tool codex --model gpt-6.2-sol --worktree . --title "Task 1: x" --task 1 --batch b1 --prompt-file p.txt

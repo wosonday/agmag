@@ -54,6 +54,23 @@ fn script_has_required_calls() {
     );
 }
 
+#[test]
+fn usage_documents_gate_limits() {
+    let s = script_text();
+    for needle in [
+        "minimal baseline",
+        "pnpm/yarn",
+        "mypy/pyright",
+        "unittest",
+        "check_guardrails.py",
+    ] {
+        assert!(
+            s.contains(needle),
+            "usage must document gate limits: missing {needle}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn script_parses() {
@@ -90,13 +107,32 @@ fn agm_env(c: &mut Command, cwd: &Path) {
 /// Runs the script with the stub at `<cwd>/stub.sh` in place of every tool.
 #[cfg(unix)]
 fn run_script(args: &[&str], cwd: &Path) -> Output {
+    run_script_env(args, cwd, &[])
+}
+
+#[cfg(unix)]
+fn run_script_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Output {
     let mut c = Command::new("bash");
     c.arg(repo_root().join("scripts/agm-run.sh")).args(args);
     agm_env(&mut c, cwd);
     c.env("AGM_BIN", env!("CARGO_BIN_EXE_agm"))
         .env("AGM_RUN_TOOL_OVERRIDE", cwd.join("stub.sh"))
         .env("AGM_RUN_LOG_DIR", cwd.join("logs"))
-        .env("AGM_RUN_SKIP_HEALTH", "1");
+        .env("AGM_RUN_SKIP_HEALTH", "1")
+        .env_remove("GATE_CMD")
+        .env_remove("AGM_RUN_PYTHON");
+    if cwd.join("bin").is_dir() {
+        c.env(
+            "PATH",
+            format!(
+                "{}:{}",
+                cwd.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("TMP", cwd);
+    }
+    c.envs(env.iter().copied());
     c.current_dir(cwd)
         .output()
         .expect("spawn scripts/agm-run.sh")
@@ -144,9 +180,17 @@ const ADD_TEST: &str = "printf '#[test] fn t() {}\\n' >> src/a.rs";
 
 #[cfg(unix)]
 fn new_repo(tmp: &Path) -> PathBuf {
+    new_repo_with_markers(tmp, &["Cargo.toml"])
+}
+
+#[cfg(unix)]
+fn new_repo_with_markers(tmp: &Path, markers: &[&str]) -> PathBuf {
     let repo = tmp.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("src/a.rs"), "").unwrap();
+    for marker in markers {
+        fs::write(repo.join(marker), "").unwrap();
+    }
     for args in [
         &["init", "-q"][..],
         &["config", "user.email", "t@example.com"],
@@ -177,6 +221,362 @@ fn tasks(tmp: &Path, repo: &Path, models: &str) -> Output {
         ],
         tmp,
     )
+}
+
+#[cfg(unix)]
+fn tasks_detected(tmp: &Path, repo: &Path, env: &[(&str, &str)]) -> Output {
+    run_script_env(
+        &[
+            "tasks",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--plan",
+            tmp.join("plan.md").to_str().unwrap(),
+            "--batch",
+            "b1",
+            "1:stub/model",
+        ],
+        tmp,
+        env,
+    )
+}
+
+#[cfg(unix)]
+fn gate_stubs(tmp: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(tmp.join("bin")).unwrap();
+    for name in ["ruff", "python3", "python", "npm", "go", "gofmt", "cargo"] {
+        let path = tmp.join("bin").join(name);
+        fs::write(
+            &path,
+            format!(
+                "#!/usr/bin/env bash\necho \"{name} $*\" >> \"$TMP/gate-calls\"\nexit \"${{STUB_{}_EXIT:-0}}\"\n",
+                name.to_uppercase()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn python_repo_runs_ruff_and_pytest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(
+        out.status.success(),
+        "stdout: {}; stderr: {}; runs: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out),
+        runs(tmp)
+    );
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["tests_before"], 0);
+    assert_eq!(runs[0]["tests_after"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_worktree_detects_gates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > test_a.py");
+    let out = tasks_detected(tmp, Path::new("repo"), &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn node_repo_runs_lint_typecheck_and_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    fs::create_dir_all(tmp.join("repo/tests")).unwrap();
+    fs::write(
+        tmp.join("repo/tests/old.spec.ts"),
+        "  it('a', () => {});\ntest('b', () => {});\nit.only('c', () => {});\n",
+    )
+    .unwrap();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it('a', () => {});\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "npm run --if-present lint\nnpm run --if-present typecheck\nnpm test\n"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["tests_before"], 2);
+    assert_eq!(runs[0]["tests_after"], 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn node_only_test_does_not_count_as_growth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf \"it.only('a', () => {});\\n\" > a.test.js");
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+    assert_eq!(runs(tmp)[0]["reason"], "no_tests");
+}
+
+#[cfg(unix)]
+#[test]
+fn task_prompt_lists_detected_gates_without_rust() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '%s\\n' \"$1\" > \"$TMP/prompt\"\n\
+         mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
+    assert!(prompt.contains("ruff check"), "{prompt}");
+    assert!(!prompt.contains("cargo"), "{prompt}");
+    assert!(!prompt.contains("Rust"), "{prompt}");
+}
+
+#[cfg(unix)]
+#[test]
+fn task_prompt_keeps_cargo_gates_for_rust_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '%s\\n' \"$1\" > \"$TMP/prompt\"\n\
+         printf '#[test] fn t() {}\\n' >> src/a.rs",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let prompt = fs::read_to_string(tmp.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("cargo clippy --all-targets -- -D warnings"),
+        "{prompt}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn go_repo_runs_fmt_vet_and_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    fs::create_dir_all(tmp.join("repo/tests")).unwrap();
+    fs::write(
+        tmp.join("repo/tests/old_test.go"),
+        "func TestOld(t *testing.T) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("repo/tests/not_a_test.go.txt"),
+        "func TestNotGo(t *testing.T) {}\n",
+    )
+    .unwrap();
+    let repo = new_repo_with_markers(tmp, &["go.mod"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf 'func TestA(t *testing.T) {}\\n' > a_test.go");
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "gofmt -l .\ngo vet ./...\ngo test ./...\n"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["tests_before"], 1);
+    assert_eq!(runs[0]["tests_after"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_gofmt_blocks_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["go.mod"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "printf 'func TestA(t *testing.T) {}\\n' > a_test.go");
+    let out = tasks_detected(tmp, &repo, &[("STUB_GOFMT_EXIT", "1")]);
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+    assert_eq!(runs(tmp)[0]["reason"], "gates");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "gofmt -l .\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_without_markers_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &[]);
+    gate_stubs(tmp);
+    write_stub(tmp, ADD_TEST);
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+    let run = agm_json(tmp, &["run", "show", "1", "--json"]);
+    assert_eq!(run["status"], "failed");
+    assert_eq!(run["reason"], "gates");
+    assert_eq!(
+        run["detail"],
+        "no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates \"CMD\""
+    );
+    assert!(!tmp.join("gate-calls").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_language_gate_blocks_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "package.json"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[("STUB_RUFF_EXIT", "1")]);
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["status"], "failed");
+    assert_eq!(runs[0]["reason"], "gates");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "ruff check .\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_gates_override_detection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+    );
+    let out = run_script_env(
+        &[
+            "tasks",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--plan",
+            tmp.join("plan.md").to_str().unwrap(),
+            "--gates",
+            "true",
+            "1:stub/model",
+        ],
+        tmp,
+        &[("STUB_RUFF_EXIT", "1")],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(runs(tmp)[0]["status"], "done");
+    assert!(!tmp.join("gate-calls").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn python_change_without_new_test_finishes_no_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(tmp, "echo 'value = 1' > app.py");
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(!out.status.success());
+    assert_eq!(commits(&repo), "1");
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["status"], "failed");
+    assert_eq!(runs[0]["reason"], "no_tests");
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_repo_runs_both_and_counts_both() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    fs::create_dir_all(tmp.join("repo/tests")).unwrap();
+    fs::write(tmp.join("repo/tests/old.rs"), "#[test] fn old() {}\n").unwrap();
+    fs::write(tmp.join("repo/tests/test_old.py"), "def test_old(): pass\n").unwrap();
+    fs::write(tmp.join("repo/.gitignore"), "target/\nnode_modules/\n").unwrap();
+    let repo = new_repo_with_markers(tmp, &["Cargo.toml", "pyproject.toml"]);
+    gate_stubs(tmp);
+    write_stub(
+        tmp,
+        "printf '    async def test_a(): pass\\n' > tests/test_a.py\n\
+         mkdir -p target node_modules\n\
+         printf '#[test] fn ignored() {}\\n' > target/ignored.rs\n\
+         printf 'def test_ignored(): pass\\n' > node_modules/ignored.py",
+    );
+    let out = tasks_detected(tmp, &repo, &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(
+        fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+        "cargo fmt --check\ncargo clippy --all-targets -- -D warnings\ncargo test --offline --no-fail-fast\n\
+         ruff check .\nruff format --check .\npython3 -m pytest -q\n"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs[0]["tests_before"], 2);
+    assert_eq!(runs[0]["tests_after"], 3);
+    assert_eq!(
+        fs::read_to_string(tmp.join("logs/task1-stub_model-gates.log")).unwrap(),
+        "== gates: rust\n== gates: python\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn python_markers_and_interpreter_override() {
+    for marker in ["setup.py", "setup.cfg"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path();
+        let repo = new_repo_with_markers(tmp, &[marker]);
+        gate_stubs(tmp);
+        write_stub(tmp, "printf 'def test_a(): pass\\n' > test_a.py");
+        let out = tasks_detected(tmp, &repo, &[("AGM_RUN_PYTHON", "python")]);
+        assert!(out.status.success(), "{marker}: {}", stderr(&out));
+        assert_eq!(
+            fs::read_to_string(tmp.join("gate-calls")).unwrap(),
+            "ruff check .\nruff format --check .\npython -m pytest -q\n"
+        );
+    }
 }
 
 #[cfg(unix)]

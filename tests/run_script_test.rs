@@ -232,7 +232,9 @@ fn new_repo_with_markers(tmp: &Path, markers: &[&str]) -> PathBuf {
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("src/a.rs"), "").unwrap();
     for marker in markers {
-        fs::write(repo.join(marker), "").unwrap();
+        let path = repo.join(marker);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
     }
     for args in [
         &["init", "-q"][..],
@@ -358,11 +360,11 @@ fn package_json(scripts: &[&str]) -> String {
 fn python_repo_runs_ruff_and_pytest() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "conftest.py"]);
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
     assert!(
@@ -387,12 +389,9 @@ fn python_repo_runs_ruff_and_pytest() {
 fn relative_worktree_detects_gates() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "conftest.py"]);
     gate_stubs(tmp);
-    write_stub(
-        tmp,
-        "printf '' > conftest.py; printf 'def test_a(): pass\\n' > test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > test_a.py");
     let out = tasks_detected(tmp, Path::new("repo"), &[]);
     assert_detected_ok(&out, tmp);
     assert_eq!(commits(&repo), "2");
@@ -539,30 +538,21 @@ fn missing_lint_script_fails_closed() {
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "test")]);
-    assert!(
-        !out.status.success(),
-        "stdout: {} stderr: {} runs: {:?}",
-        String::from_utf8_lossy(&out.stdout),
-        stderr(&out),
-        runs(tmp)
-    );
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(commits(&repo), "1");
-    let runs = runs(tmp);
-    assert_eq!(runs[0]["reason"], "gates");
+    let error = stderr(&out);
     assert!(
-        runs[0]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("package.json has no \"lint\" script; add it or pass --gates \"CMD\""),
-        "detail: {}",
-        runs[0]["detail"]
+        error.contains("package.json has no \"lint\" script; add it or pass --gates \"CMD\""),
+        "stderr: {error}"
     );
+    assert!(runs(tmp).is_empty());
+    assert!(!repo.join("a.test.js").exists());
     assert!(!tmp.join("gate-calls").exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn missing_test_script_fails_closed() {
+fn failing_gate_summary_starts_no_run() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
     let repo = new_repo_with_markers(tmp, &["package.json"]);
@@ -570,22 +560,51 @@ fn missing_test_script_fails_closed() {
     gate_stubs(tmp);
     write_stub(tmp, "printf \"it('a', () => {});\\\\n\" > a.test.js");
     let out = tasks_detected(tmp, &repo, &[("NODE_STUB_SCRIPTS", "lint")]);
-    assert!(
-        !out.status.success(),
-        "stdout: {} stderr: {} runs: {:?}",
-        String::from_utf8_lossy(&out.stdout),
-        stderr(&out),
-        runs(tmp)
-    );
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(commits(&repo), "1");
-    let runs = runs(tmp);
-    assert_eq!(runs[0]["reason"], "gates");
-    let log = fs::read_to_string(tmp.join("logs/task1-stub_model-gates.log")).unwrap();
+    let error = stderr(&out);
     assert!(
-        log.contains("package.json has no \"test\" script; add it or pass --gates \"CMD\""),
-        "gates log: {log}"
+        error.contains("package.json has no \"test\" script; add it or pass --gates \"CMD\""),
+        "stderr: {error}"
     );
+    assert!(runs(tmp).is_empty());
+    assert!(!repo.join("a.test.js").exists());
     assert!(!tmp.join("gate-calls").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn tasks_reuses_prechecked_gate_summary_across_models() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["verify"])).unwrap();
+    commit_all(&repo, "add verify script");
+    gate_stubs(tmp);
+    write_gate_stub(
+        &tmp.join("bin"),
+        "node",
+        "echo \"${@: -1}\" >> \"$TMP/node-probes\"\n[ \"${@: -1}\" = verify ]",
+    );
+    write_stub(tmp, "echo 'test(\"a\", () => {})' > a.test.js");
+    let out = run_script_env(
+        &[
+            "tasks",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--plan",
+            tmp.join("plan.md").to_str().unwrap(),
+            "1:stub/a,stub/b",
+        ],
+        tmp,
+        &[("STUB_NPM_EXIT", "1")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(runs(tmp).len(), 2);
+    assert_eq!(
+        fs::read_to_string(tmp.join("node-probes")).unwrap(),
+        "verify\n"
+    );
 }
 
 #[cfg(unix)]
@@ -615,13 +634,13 @@ fn typecheck_runs_only_when_present() {
 fn mypy_runs_when_configured() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "conftest.py"]);
     fs::write(repo.join("pyproject.toml"), "[tool.mypy]\n").unwrap();
     commit_all(&repo, "pyproject.toml");
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
@@ -636,12 +655,12 @@ fn mypy_runs_when_configured() {
 fn mypy_skipped_without_config() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "conftest.py"]);
     fs::write(repo.join("pyproject.toml"), "[project]\nname = 'x'\n").unwrap();
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
@@ -656,7 +675,7 @@ fn mypy_skipped_without_config() {
 fn mypy_not_selected_by_comment() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "conftest.py"]);
     fs::write(
         repo.join("pyproject.toml"),
         "[project]\nname = 'x'\n# [tool.mypy]\n",
@@ -665,7 +684,7 @@ fn mypy_not_selected_by_comment() {
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
@@ -682,12 +701,9 @@ fn mypy_not_selected_by_comment() {
 fn mypy_ini_selects_mypy() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "mypy.ini"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "mypy.ini", "tests/.gitkeep"]);
     gate_stubs(tmp);
-    write_stub(
-        tmp,
-        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > tests/test_a.py");
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
     assert_eq!(
@@ -701,12 +717,9 @@ fn mypy_ini_selects_mypy() {
 fn dot_mypy_ini_selects_mypy() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml", ".mypy.ini"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", ".mypy.ini", "tests/.gitkeep"]);
     gate_stubs(tmp);
-    write_stub(
-        tmp,
-        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > tests/test_a.py");
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
     assert_eq!(
@@ -720,14 +733,11 @@ fn dot_mypy_ini_selects_mypy() {
 fn pyright_in_pyproject_runs_pyright() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "tests/.gitkeep"]);
     fs::write(repo.join("pyproject.toml"), "[tool.pyright]\n").unwrap();
     commit_all(&repo, "pyproject.toml");
     gate_stubs(tmp);
-    write_stub(
-        tmp,
-        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > tests/test_a.py");
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
     assert_eq!(
@@ -783,21 +793,14 @@ fn python_missing_interpreter_fails_closed() {
         "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[("PATH", bin.to_str().unwrap())]);
-    assert!(
-        !out.status.success(),
-        "stdout: {} stderr: {} runs: {:?}",
-        String::from_utf8_lossy(&out.stdout),
-        stderr(&out),
-        runs(tmp)
-    );
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(commits(&repo), "1");
-    let runs = runs(tmp);
-    assert_eq!(runs[0]["reason"], "gates");
-    let detail = runs[0]["detail"].as_str().unwrap();
+    let error = stderr(&out);
     assert!(
-        detail.contains("no python interpreter found; set AGM_RUN_PYTHON or pass --gates \"CMD\""),
-        "detail: {detail}"
+        error.contains("no python interpreter found; set AGM_RUN_PYTHON or pass --gates \"CMD\""),
+        "stderr: {error}"
     );
+    assert!(runs(tmp).is_empty());
 }
 
 #[cfg(unix)]
@@ -805,16 +808,13 @@ fn python_missing_interpreter_fails_closed() {
 fn python_interpreter_path_with_space() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "tests/.gitkeep"]);
     gate_stubs(tmp);
     let dir = tmp.join("my py");
     fs::create_dir_all(&dir).unwrap();
     write_gate_stub(&dir, "python", "echo \"python $*\" >> \"$TMP/gate-calls\"");
     let py = dir.join("python");
-    write_stub(
-        tmp,
-        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > tests/test_a.py");
     let out = tasks_detected(tmp, &repo, &[("AGM_RUN_PYTHON", py.to_str().unwrap())]);
     assert_detected_ok(&out, tmp);
     assert_eq!(
@@ -828,11 +828,14 @@ fn python_interpreter_path_with_space() {
 fn pyright_runs_when_configured() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "pyrightconfig.json"]);
+    let repo = new_repo_with_markers(
+        tmp,
+        &["pyproject.toml", "pyrightconfig.json", "conftest.py"],
+    );
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '' > conftest.py; mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
+        "mkdir -p tests; printf 'def test_a(): pass\\n' > tests/test_a.py",
     );
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
@@ -847,12 +850,9 @@ fn pyright_runs_when_configured() {
 fn unittest_used_without_pytest_markers() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "tests/.gitkeep"]);
     gate_stubs(tmp);
-    write_stub(
-        tmp,
-        "mkdir -p tests; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > tests/test_a.py");
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
     assert_eq!(
@@ -866,12 +866,9 @@ fn unittest_used_without_pytest_markers() {
 fn pytest_used_with_conftest() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
-    let repo = new_repo_with_markers(tmp, &["pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["pyproject.toml", "tests/conftest.py"]);
     gate_stubs(tmp);
-    write_stub(
-        tmp,
-        "mkdir -p tests; printf '' > tests/conftest.py; printf 'def test_a(): pass\\\\n' > tests/test_a.py",
-    );
+    write_stub(tmp, "printf 'def test_a(): pass\\n' > tests/test_a.py");
     let out = tasks_detected(tmp, &repo, &[]);
     assert_detected_ok(&out, tmp);
     assert_eq!(
@@ -1000,13 +997,11 @@ fn repo_without_markers_fails_closed() {
     gate_stubs(tmp);
     write_stub(tmp, ADD_TEST);
     let out = tasks_detected(tmp, &repo, &[]);
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(commits(&repo), "1");
-    let run = agm_json(tmp, &["run", "show", "1", "--json"]);
-    assert_eq!(run["status"], "failed");
-    assert_eq!(run["reason"], "gates");
+    assert!(runs(tmp).is_empty());
     assert_eq!(
-        run["detail"],
+        stderr(&out).trim_end(),
         "no gates detected (no Cargo.toml, pyproject.toml, setup.py, setup.cfg, package.json or go.mod); pass --gates \"CMD\""
     );
     assert!(!tmp.join("gate-calls").exists());
@@ -1097,11 +1092,11 @@ fn mixed_repo_runs_both_and_counts_both() {
     fs::write(tmp.join("repo/tests/old.rs"), "#[test] fn old() {}\n").unwrap();
     fs::write(tmp.join("repo/tests/test_old.py"), "def test_old(): pass\n").unwrap();
     fs::write(tmp.join("repo/.gitignore"), "target/\nnode_modules/\n").unwrap();
-    let repo = new_repo_with_markers(tmp, &["Cargo.toml", "pyproject.toml"]);
+    let repo = new_repo_with_markers(tmp, &["Cargo.toml", "pyproject.toml", "conftest.py"]);
     gate_stubs(tmp);
     write_stub(
         tmp,
-        "printf '' > conftest.py; printf '    async def test_a(): pass\\n' > tests/test_a.py\n\
+        "printf '    async def test_a(): pass\\n' > tests/test_a.py\n\
          mkdir -p target node_modules\n\
          printf '#[test] fn ignored() {}\\n' > target/ignored.rs\n\
          printf 'def test_ignored(): pass\\n' > node_modules/ignored.py",
@@ -1317,6 +1312,127 @@ fn gate_failure_after_commit_restores_worktree() {
 
 #[cfg(unix)]
 #[test]
+fn gate_that_commits_and_dirties_tree_restores_worker_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    commit_all(&repo, "add tracked file");
+    let before = head_sha(&repo);
+    write_stub(
+        tmp,
+        &format!(
+            "{ADD_TEST}\necho worker >> tracked.txt\ngit add -A && git diff --cached > ../worker.diff"
+        ),
+    );
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "echo x >> tracked.txt; git commit -qam gate; echo y >> tracked.txt; exit 1",
+        "1:stub/model",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(runs(tmp)[0]["reason"], "gates");
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        git(&repo, &["diff", "--cached"]).stdout,
+        fs::read(tmp.join("worker.diff")).unwrap()
+    );
+    assert!(git(&repo, &["diff", "--exit-code"]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_failure_without_gate_changes_keeps_soft_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    let before = head_sha(&repo);
+    write_stub(tmp, ADD_TEST);
+    let out = tasks_with_gates(tmp, &repo, "false", "1:stub/model");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(runs(tmp)[0]["reason"], "gates");
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        git(&repo, &["show", ":src/a.rs"]).stdout,
+        b"#[test] fn t() {}\n"
+    );
+    assert!(git(&repo, &["diff", "--exit-code"]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_restore_stops_before_overwriting_untracked_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    let before = head_sha(&repo);
+    write_stub(tmp, ADD_TEST);
+    let out = tasks_with_gates(
+        tmp,
+        &repo,
+        "git rm -q -f src/a.rs; mkdir -p src/a.rs; echo keep > src/a.rs/untracked.txt; exit 1",
+        "1:stub/a,stub/b",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        git(&repo, &["show", ":src/a.rs"]).stdout,
+        b"#[test] fn t() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/a.rs/untracked.txt")).unwrap(),
+        "keep\n"
+    );
+    let runs = runs(tmp);
+    assert_eq!(
+        runs.len(),
+        1,
+        "the next model must wait for the conflict to be resolved"
+    );
+    assert!(runs[0]["detail"].as_str().unwrap().contains("untracked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_restore_keeps_files_created_by_the_failing_gate() {
+    for stage in [
+        "git add gate-output.txt; ",
+        "git add -N gate-output.txt; ",
+        "",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path();
+        let repo = new_repo(tmp);
+        let before = head_sha(&repo);
+        write_stub(tmp, ADD_TEST);
+        let out = tasks_with_gates(
+            tmp,
+            &repo,
+            &format!("echo keep > gate-output.txt; {stage}exit 1"),
+            "1:stub/a,stub/b",
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(head_sha(&repo), before);
+        assert_eq!(
+            fs::read_to_string(repo.join("gate-output.txt"))
+                .unwrap_or_else(|err| panic!("gate output lost after {stage:?}: {err}")),
+            "keep\n"
+        );
+        assert_eq!(
+            git(&repo, &["diff", "--cached", "--name-only"]).stdout,
+            b"src/a.rs\n"
+        );
+        assert_eq!(
+            git(&repo, &["show", ":src/a.rs"]).stdout,
+            b"#[test] fn t() {}\n"
+        );
+        assert_eq!(runs(tmp).len(), 1, "a restore conflict stops the fallback");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn commit_prefix_config_does_not_break_runner() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
@@ -1528,6 +1644,57 @@ fn retake_links_the_new_run_and_carries_the_note() {
     assert_eq!(v["status"], "done");
     assert_eq!(v["model"], "stub/model");
     assert_eq!(v["task"], "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn retake_with_invalid_gate_summary_starts_no_new_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &["package.json"]);
+    fs::write(repo.join("package.json"), package_json(&["lint"])).unwrap();
+    gate_stubs(tmp);
+    write_stub(tmp, "\"$AGM_BIN\" send user --type QUESTION \"try again?\"");
+    assert_detected_ok(&tasks(tmp, &repo, "1:stub/model"), tmp);
+
+    write_stub(tmp, "echo launched > unexpected.txt");
+    let out = run_script_env(&["retake", "1"], tmp, &[("NODE_STUB_SCRIPTS", "lint")]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = stderr(&out);
+    assert!(
+        error.contains("package.json has no \"test\" script"),
+        "{error}"
+    );
+    assert_eq!(runs(tmp).len(), 1);
+    assert!(!repo.join("unexpected.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retake_of_one_run_needs_no_gate_markers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &[]);
+    write_stub(tmp, "test -d .git");
+    let out = run_script(
+        &[
+            "one",
+            "--tool",
+            "codex",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--prompt",
+            "review it",
+        ],
+        tmp,
+    );
+    assert_detected_ok(&out, tmp);
+
+    let out = run_script(&["retake", "1"], tmp);
+    assert_detected_ok(&out, tmp);
+    let run = agm_json(tmp, &["run", "show", "2", "--json"]);
+    assert_eq!(run["retake_of"], 1);
+    assert_eq!(run["status"], "done");
 }
 
 #[cfg(unix)]

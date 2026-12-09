@@ -13,10 +13,10 @@ This directory specifies startup commands, permission boundaries, `agm`/`hc` usa
 | [CODEX-ENGINEERING.md](CODEX-ENGINEERING.md) | Codex CLI / `openai/gpt-6.1-sol` | Hard engineering, fixes after 2 failed attempts, complex cross-reviews, single-lane management |
 | [AGY-GEMINI-OPUS.md](AGY-GEMINI-OPUS.md) | Antigravity CLI `agy` (3.8 Flash, Hydrogen Low/Medium/High, Neon High, Argon, Opus High) | Fast research (`3.8-flash-low`), lightweight docs/reports (`3.8-flash-medium` / `hydrogen-low`), default reviewer (`hydrogen-high`), hard-case/high-risk reviewer (`neon-high`), technical advisor & harness optimization (`argon`), Co-Architect (`Opus High`) |
 | [GEMINI-API-CLI.md](GEMINI-API-CLI.md) | `gemini-api` (`google-gemini/gemini-api-cli` via `GEMINI_API_KEY`) | Separate-quota stateless CLI for PDF/screenshot/log analysis (`analyze`), crawl+extract summarization, media/transcription (`image`, `transcribe`), and background `deep-research` |
-| [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) | DeepSeek Flash/Pro on OpenCode Go; scripts/CI and approved fallbacks | Flash for fast/mid/explore; Pro for qualified strong work and fallback review |
-| [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) | NVIDIA Kimi, Mistral, Nemotron | Read-only background synthesis/proposals/logs; not a merge gate, not benchmarked |
-| [HARNESS-LINT.md](HARNESS-LINT.md) | Python 3.11+, standard library only | Links/anchors, Markdown structure, model IDs, bilingual routing and safety contracts |
-| [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 → 0.7.0 (`agm branch`, `agm mcp`, `agm workflow`, `agm skills`) | Upgrade & usage guide (Vietnamese): locked `BRANCHES.md` writer, 10-tool role-filtered MCP server with `skill://` resources, durable workflow engine, machine-health checks and provider hard block |
+| [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) | OpenCode Free, Go Flash/Pro, scripts/CI | Free first for read-only evidence and qualified small edits; Go Flash for mid; Pro for strong tasks and fallback review |
+| [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) | NVIDIA Kimi, Mistral, Nemotron | Read-only background synthesis; limited Windows log trials, no merge gate |
+| [HARNESS-LINT.md](HARNESS-LINT.md) | Python 3.11+, standard library only | Links/anchors, Markdown structure, model IDs, routing and safety contracts |
+| [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 → 0.11.0 | Upgrade & usage guide (Vietnamese): OS file lock, role-filtered MCP, multi-language workflows & receipts, provider/stale quota blocks, `agm ratchet report` and headless runs |
 | [COPILOT-GIT.md](COPILOT-GIT.md) | GitHub Copilot CLI (`copilot`) | Git version manager: reads `BRANCHES.md`, merges exact SHA, post-merge verification, reverts, cleans up worktrees/branches |
 | [ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md) | ESLint (`--max-warnings 0`), Ruff, Clippy & Git Diff Check | **Mandatory guardrails for all models:** locks `harness:code-hygiene` (minimal `try/except` at core boundaries only, forbidden in tests, verb-first/consistent English function naming), blocks dead/redundant code, bloated functions, `any`, `@ts-ignore`, and lint bypasses |
 | [WINDOWS-AGENT-RUNTIME.md](WINDOWS-AGENT-RUNTIME.md) | `hc`, `opencode run`, `agy -p`, `copilot -p` on Windows | Verified runtime lessons: argv spawning, non-interactive permissions, default-deny read-only agents, headless reviews, Copilot permission rules, parallel-branch merges, worker-completion tracking, merge trials, quota-exhaustion fallback |
@@ -29,7 +29,7 @@ This directory specifies startup commands, permission boundaries, `agm`/`hc` usa
 
 ## Quick Quota Check Before Dispatch
 
-Claude CEO follows the [shared budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai). `agm 0.7.0` reads Claude, Codex, `agy`, and OpenCode Go (`5h`/`7d`/`mo`) via `agm quota --refresh`; verify Extra Usage and billing rules in the [Go Console](https://opencode.ai/console/go):
+Claude CEO follows the [shared budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai). `agm 0.11.0` reads Claude, Codex, `agy`, and OpenCode Go (`5h`/`7d`/`mo`) via `agm quota --refresh`; verify Extra Usage and billing rules in the [Go Console](https://opencode.ai/console/go):
 
 ```powershell
 agm quota --refresh           # % LEFT of plan windows (Claude, Codex, agy, OpenCode Go)

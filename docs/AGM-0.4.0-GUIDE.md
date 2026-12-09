@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.10.2**; khóa thư mục của 0.9/0.10.1 không còn áp dụng.
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.10.3**; khóa thư mục của 0.9/0.10.1 không còn áp dụng.
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -110,7 +110,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.10.2 (bản hiện tại)
+agm --version                                    # agm 0.10.3 (bản hiện tại)
 
 # 3. Chạy lại daemon
 hc run --bg --no-parent --name agm-daemon agm daemon
@@ -435,21 +435,27 @@ Lưu ý: tin gửi qua MCP mà **không có** `HC_TERMINAL_ID` sẽ mang ngườ
 
 ### 10.2. `agm workflow`: engine bền vững trong daemon (0.6.0)
 
-`agm daemon` sở hữu engine; mỗi đầu việc là một dòng `task_runs` trong `agm.db` (schema v6). Lệnh:
+`agm daemon` sở hữu engine; mỗi đầu việc là một dòng `task_runs` trong `agm.db` (hiện tại schema v12). CSDL tự migrate, thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` từ 0.10.3. Lệnh:
 
 | Lệnh | Việc |
 |---|---|
 | `agm workflow submit <ID> --repo <PATH> [...]` | Đưa việc vào hàng đợi; daemon tạo worktree/nhánh. Cờ: `--task-file`, `--gate`, `--tier`, `--manager`, `--worktree`, `--branch`, `--base`, `--review-template`, `--docs-template`. |
 | `agm workflow ls [--all]` | Liệt kê lượt đang chạy (hoặc cả lượt đã xong). |
 | `agm workflow show <ID> [--json]` | Xem toàn bộ trường của một lượt. |
-| `agm workflow resume <ID>` | Tiếp tục lượt `paused`/`needs_attention`. |
+| `agm workflow resume <ID> [--extra-round]` | Tiếp tục lượt `paused`/`needs_attention`; hết vòng review thì cần cờ cấp thêm một vòng. |
 | `agm workflow cancel <ID>` | Huỷ lượt; không kill phiên Claude/Codex. |
 
 Trạng thái: `queued` → `spawning` → `working` → `reviewing` → `docs_updating` → `ready`; rẽ nhánh `paused` (có câu hỏi/chặn cần người) và `needs_attention` (hết vòng review hoặc lỗi). Gate chạy 0 token trước khi gọi reviewer và yêu cầu worktree sạch. Hai lần fail cùng tier → tự nâng `fast → mid → strong`; fail ở `strong` → `needs_attention` + hộp thư. `agm policy off` dừng engine; daemon khởi động lại không spawn trùng.
 
+Từ 0.10.3, `agm workflow resume <ID> --extra-round` cấp thêm đúng một vòng khi dừng vì hết vòng review; thiếu cờ thì từ chối. Lý do dừng khác vẫn resume không cần cờ, truyền cờ thì bỏ qua. `needs_attention` là điểm dừng chờ người dùng, không tự tiến triển.
+
+Ý định thu hồi reviewer (`retire_pending`) được lưu cùng chuyển bước và xử lý trước khi tiếp tục sau lần khởi động lại daemon. Chỉ tự dừng OpenCode; reviewer Claude Code/Codex còn chạy hoặc thu hồi OpenCode thất bại mở hộp thư `retire_manual` để người dùng xử lý. Không kill/interrupt Claude/Codex; tắt `retire_workers` thì chủ động giữ các terminal.
+
 Khi `block_lint_bypass = true`, agm kiểm diff trước khi chạy `gate_cmd`. Gate chặn chỉ thị bỏ qua lint trong JS/TS, Python và Rust, thay đổi cấu hình lint/CI được bảo vệ, và thay đổi trong `.agents/memory/published/` hoặc `.ua/`. Với `pyproject.toml`, `Cargo.toml` và `package.json`, gate kiểm các mục lint và script liên quan để vẫn cho phép cập nhật phiên bản hoặc dependency ở các mục khác. Nếu bật thêm `require_commit_prefix`, commit phải có tiêu đề bắt đầu bằng `<ID task>:`. Commit chỉ sửa tệp trong `.agents/` được miễn quy tắc tiền tố.
 
 Khi gate đạt, agm lưu biên nhận trong CSDL với SHA của HEAD, SHA gốc và dấu vân tay cấu hình đã commit. Bản JSON trong `.agents/.runtime/audit/<ID>.json` của repo chính dùng để tra cứu. Guard `ready` đọc biên nhận từ CSDL (xem §4.4).
+
+Từ 0.10.3, bản JSON ghi `gate_sha` là commit thực sự chạy gate và `head_sha` là HEAD hiện tại. Khi khác nhau, có `gate_scope: .agents/-only diff`. `ready` luôn cần gate tại HEAD hoặc diff chỉ trong `.agents/` kể từ `gate_sha`; thiếu bằng chứng hoặc lỗi Git thì chạy lại gate.
 
 Các khóa sau nằm trong `providers.toml`.
 
@@ -509,6 +515,10 @@ Khi dừng gate quá hạn hoặc dọn cây tiến trình (quota Codex/OpenCode
 
 ### 10.6. Chặn cứng ngân sách provider (0.7.0)
 
+Từ 0.10.3, khởi tạo xoay vòng là nguyên tử: mỗi terminal nguồn chỉ có một lượt đang hoạt động; `cancelled` là kết quả kết thúc hợp lệ. Lượt còn `pending` vì agent bận quá `handoff_timeout_min` mở một cảnh báo hộp thư `waiting_idle` cho mỗi lượt, không đổi trạng thái, gửi, dừng hay sinh phiên.
+
+`[policy].spawn_wait_max_min = 30` đặt số phút chờ spawn kế nhiệm bị chặn do tải máy (mặc định `30`, tối thiểu `1`). Quá hạn thì chuyển `needs_attention`, giữ nguyên nguồn còn chạy, không kill/interrupt. OpenCode tính hạn `handoff_timeout_min + spawn_wait_max_min` từ lúc yêu cầu; Claude/Codex tính `spawn_wait_max_min` từ mốc bàn giao. Chặn provider trước yêu cầu hoặc ở `handoff_ready` không có hạn này; tiến triển giả định agent sẽ rảnh và chặn provider sẽ được gỡ.
+
 ```powershell
 agm budget set provider:codex:10080 --soft 80 --hard 95 --action block
 ```
@@ -540,7 +550,7 @@ Khi kiểm HEAD có "đổi" so với SHA đã gate hay không, commit chỉ ch�
 
 ### 11.3. Chạy lại gate sau bước docs
 
-`[workflow].regate_after_docs` (mặc định `true`) chạy lại gate khi bước docs làm HEAD đổi (so với lần gate trước, bỏ qua thay đổi chỉ trong `.agents/`). Khi đó lượt chạy về `gate_checking`; gate **đạt** và worktree sạch → `ready` ngay, không sinh reviewer/docs lần nữa; worktree bẩn → `needs_attention` (`uncommitted changes after gate`). Gate **fail** → `needs_attention` với `gate failed after docs stage: <dòng đầu>`, **không** nâng tier, không gửi phản hồi cho thợ. `agm workflow resume` từ trạng thái đó quay lại `gate_checking`; `docs_done` vẫn giữ nên lần đạt kế tiếp đi thẳng `ready`.
+`[workflow].regate_after_docs` đã deprecated và không còn tác dụng từ 0.10.3; giữ khóa để cấu hình cũ vẫn nạp được. Dù đặt `false`, `ready` luôn cần gate tại HEAD hoặc diff chỉ trong `.agents/` kể từ `gate_sha`. Khi cần gate lại, lượt chạy về `gate_checking`; gate **đạt** và worktree sạch → `ready` ngay, không sinh reviewer/docs lần nữa; worktree bẩn → `needs_attention` (`uncommitted changes after gate`). Gate **fail** → `needs_attention` với `gate failed after docs stage: <dòng đầu>`, **không** nâng tier, không gửi phản hồi cho thợ. `agm workflow resume` từ trạng thái đó quay lại `gate_checking`; `docs_done` vẫn giữ nên lần đạt kế tiếp đi thẳng `ready`.
 
 ### 11.4. Tự cập nhật `BRANCHES.md` khi `ready`
 

@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.2** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.10.3** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.10.2
+agm --version                   # agm 0.10.3
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -56,7 +56,7 @@ agm --version                   # agm 0.10.2
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> Upgrading from 0.1.x: the database migrates to schema v3 automatically on first run (rolled back on error). Nothing to do.
+> The database migrates automatically on first run (rolled back on error). Version 0.10.3 uses schema v12: `task_runs` adds nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0`.
 
 ## 2. Up and running in 1 minute
 
@@ -306,7 +306,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true`. Since 0.10.1 submit also checks the task file. `skills:` must be one CSV line. `work_type: mechanical` needs an empty `skills:`. `snc: S/N/C` (each 0–2) plus `touches_hotspot:` must not resolve to a tier above the submitted one (C = 2 or a hotspot needs `strong`). `phase:` must be a known phase. `files_allowed:` is a comma-separated list of repo-relative globs (`*`, `?`, `**`, `dir/`), stored in the database at submit; the gate then fails if the diff touches any path outside it except `.agents/`. All of these fields are optional; `[workflow].strict_brief = true` makes the 12 harness brief fields mandatory |
-| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID>` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
+| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
 | `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; built-in skills show `(built-in)`, and shadowed skills and warnings are reported |
 | `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); built-ins are materialized under `AGM_HOME/skills/builtin-0.8.0`; unknown names fail |
 | `agm mcp [--role R]` | MCP server over stdio: 10 tools for unrestricted callers, or 3 tools (`agm_send`, `agm_quota`, `agm_branch_get`) plus `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
@@ -322,6 +322,12 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm hook install` · `agm hook statusline` | Install / run the Claude Code statusline hook |
 
 Global flag: `--json` (default when output is not a terminal).
+
+**Workflow recovery (0.10.3).** `agm workflow resume <ID> --extra-round` grants one additional review round when a run stopped at the review cap; without the flag that resume is refused. Other attention reasons still resume without the flag (and ignore it if supplied). `needs_attention` remains a user stop, never automatic progress.
+
+Ready always requires a gate at HEAD or an `.agents/`-only diff since the last gate. The exported receipt at `.agents/.runtime/audit/<ID>.json` records `gate_sha` (the actual gated commit) and `head_sha` (current HEAD); when they differ it adds `gate_scope: .agents/-only diff`. Missing gate evidence or Git errors trigger another gate. `[workflow].regate_after_docs` is deprecated and has no effect since 0.10.3; the key is retained so old config files still load, even with `false`.
+
+Stage retirement is durable across daemon restarts. A live Claude Code/Codex reviewer is never killed or interrupted: the workflow opens a `retire_manual` inbox item for manual retirement instead. Failed automatic OpenCode retirement also opens this item; disabling `retire_workers` deliberately keeps the terminals.
 
 ## 8. Token statistics over time
 
@@ -377,6 +383,10 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # har
 
 `agm policy off` disables all automatic actions (works even if `providers.toml` is broken).
 
+Since 0.10.3, rotation start is atomic: only one active rotation per source terminal. A busy source left `pending` beyond `handoff_timeout_min` gets one `waiting_idle` inbox warning per rotation, without changing state or sending, killing or spawning anything. `cancelled` is a terminal outcome.
+
+`[policy].spawn_wait_max_min` defaults to `30` minutes (minimum `1`). A machine-blocked successor spawn changes to `needs_attention` after the deadline, leaving the source live with no kill or interrupt. OpenCode's deadline is `handoff_timeout_min + spawn_wait_max_min` after the request; Claude/Codex use `spawn_wait_max_min` after the handoff timestamp. Provider backpressure is separate: an idle interactive `pending` rotation or a provider-blocked `handoff_ready` can still wait without this deadline. Progress assumes busy agents eventually become idle and provider blocks are eventually lifted.
+
 ## 10. Configuration
 
 `~/.agmag/providers.toml` (no file → defaults from [assets/providers.default.toml](assets/providers.default.toml)):
@@ -410,6 +420,7 @@ ctx_rotate = 70                 # % context: rotate session (OpenCode workers an
 interactive_ctx_warn = 40       # % context: warn, Claude Code/Codex sessions
 interactive_ctx_rotate = 50     # % context: rotate, Claude Code/Codex sessions
 handoff_timeout_min = 10
+spawn_wait_max_min = 30          # machine-blocked successor spawn wait (minutes, >= 1)
 link_timeout_min = 5
 stats_months = 4                # number of recent calendar months for statistics & backfill
 agy_quota_poll_min = 15         # minutes between agy quota reads (`agy --print /usage`); 0 = off
@@ -441,7 +452,7 @@ stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
 gate_timeout_min = 30              # one gate run (>= 1)
 worktree_root = ""                 # "" = <parent of repo>/<repo dir name>.wt
 gate_shell = ""                    # "" = platform shell; cmd, pwsh, powershell, sh or bash
-regate_after_docs = true           # re-run the gate when the docs stage moves HEAD
+regate_after_docs = true           # deprecated since 0.10.3; no effect, kept for old configs
 update_branches = false            # update the BRANCHES.md entry when a run is ready
 auto_resume = "off"                # "off" or "answered": resume a paused run after a reply
 
@@ -517,7 +528,7 @@ python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # sanitize a r
 | Path | Contents |
 |---|---|
 | `src/parse/`, `src/ingest.rs`, `src/opencode.rs`, `src/agy.rs` | Read Codex/Claude/agy logs (jsonl) and OpenCode (SQLite) |
-| `src/store/` | SQLite database (WAL, schema v3) shared by daemon and CLI |
+| `src/store/` | SQLite database (WAL, schema v12) shared by daemon and CLI |
 | `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | herdr-core events, `hc` client, terminal ↔ session matching |
 | `src/actions.rs`, `src/policy.rs`, `src/rotation.rs`, `src/launch.rs`, `src/git.rs` | Guarded send/reply/spawn/kill, budgets, rotation & hand-off, `launch_spec`, git checks |
 | `src/hook.rs`, `src/ask.rs` | Claude statusline hook, one-shot agy |

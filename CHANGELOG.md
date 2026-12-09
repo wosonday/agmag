@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-09
+
+### Sửa lỗi
+
+- Workflow lưu ý định thu hồi reviewer trong `retire_pending` cùng lần chuyển bước và xử lý lại sau khi daemon khởi động lại. Chỉ dừng terminal OpenCode; reviewer Claude Code/Codex còn chạy được báo qua hộp thư `retire_manual` để người dùng xử lý.
+- `ready` luôn cần gate tại HEAD hoặc diff chỉ trong `.agents/` kể từ `gate_sha`. Biên nhận ghi cả `gate_sha` (SHA thực sự chạy gate) và `head_sha` (HEAD hiện tại); khi khác nhau, ghi `gate_scope: .agents/-only diff`. Thiếu bằng chứng hoặc lỗi Git thì chạy lại gate.
+- Khởi tạo xoay vòng kiểm tra và chèn trong cùng giao dịch SQLite `BEGIN IMMEDIATE`, tránh hai lượt đang hoạt động cho cùng terminal.
+- `[policy].spawn_wait_max_min` mặc định `30`, tối thiểu `1`: spawn kế nhiệm bị chặn do tải máy quá hạn chuyển `needs_attention`, không kill/interrupt phiên nguồn. OpenCode tính từ lúc yêu cầu bàn giao cộng `handoff_timeout_min`; Claude/Codex tính từ mốc bàn giao. Chặn provider trước yêu cầu vẫn chờ, không có hạn này.
+
+### Thêm mới
+
+- `agm workflow resume <ID> --extra-round` cấp thêm đúng một vòng khi dừng vì hết vòng review; thiếu cờ thì từ chối, các lý do dừng khác vẫn tiếp tục không cần cờ.
+- Xoay vòng còn `pending` vì agent bận quá `handoff_timeout_min` mở một cảnh báo hộp thư `waiting_idle` cho mỗi lượt, giữ nguyên trạng thái và không gửi, dừng hay sinh phiên.
+- Mô hình TLA+ workflow/xoay vòng đã kiểm lại L1–L4 và R1–R5, kèm mutation kiểm độ nhạy trong [FINDINGS.md](docs/tla/FINDINGS.md). `needs_attention` là điểm dừng chờ người dùng; `cancelled` là kết quả kết thúc hợp lệ. Tiến triển xoay vòng giả định agent sẽ rảnh và chặn provider sẽ được gỡ.
+
+### Nâng cấp
+
+- CSDL tự migrate sang schema v12, thêm `retire_pending`, `gate_sha` (mặc định NULL) và `review_cap_extra` (mặc định `0`) vào `task_runs`.
+- `[workflow].regate_after_docs` đã deprecated và không còn tác dụng từ 0.10.3; giữ khóa để cấu hình cũ vẫn nạp được. Quy tắc `gate_sha` luôn áp dụng, kể cả khi đặt `false`.
+
 ## [0.10.2] - 2026-12-08
 
 ### Sửa lỗi

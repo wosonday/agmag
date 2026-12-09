@@ -70,7 +70,19 @@ fn acquire_after_guard_drop_succeeds() -> anyhow::Result<()> {
     let paths = DaemonPaths::new(tmp.path());
     drop(acquire(&paths)?);
     assert!(paths.lock.exists(), "the lock file must keep its identity");
-    let _guard = acquire(&paths)?;
+    // On Linux a child that another test forks keeps a copy of the flock descriptor until its exec
+    // finishes (O_CLOEXEC closes it only then). A slow exec, such as a binary on a WSL /mnt drive,
+    // can hold the released lock briefly, so retry for a short, bounded time.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _guard = loop {
+        match acquire(&paths) {
+            Ok(guard) => break guard,
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err),
+        }
+    };
     assert!(paths.pid.is_file());
     Ok(())
 }

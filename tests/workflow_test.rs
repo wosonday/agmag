@@ -2886,6 +2886,51 @@ fn drain_retire_twice_kills_once() -> Result<()> {
     Ok(())
 }
 
+fn retire_manual_items(store: &Store) -> Result<Vec<agmag::store::InboxRow>> {
+    Ok(store
+        .inbox(true)?
+        .into_iter()
+        .filter(|item| item.kind.as_deref() == Some("retire_manual"))
+        .collect())
+}
+
+#[test]
+fn failed_retirement_opens_inbox_then_clears_intent() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "PASS", "review passed")?;
+    // The fresh `hc get` that must confirm the reviewer before a kill fails once.
+    f.hc.fail_get.set(true);
+    f.tick()?;
+    f.tick()?;
+
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.retire_pending, None);
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "live");
+    assert!(f.hc.calls.borrow().iter().all(|call| call != "kill t2"));
+    let items = retire_manual_items(&f.store)?;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].text.contains("abc") && items[0].text.contains("t2"));
+    assert!(items[0].text.contains("failed"), "{}", items[0].text);
+    Ok(())
+}
+
+#[test]
+fn retire_workers_off_claude_reviewer_opens_no_inbox() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.retire_workers = false;
+    f.hc.apps.insert("reviewer".into(), "claude-code".into());
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "PASS", "review passed")?;
+    f.tick()?;
+
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.retire_pending, None);
+    assert!(retire_manual_items(&f.store)?.is_empty());
+    assert!(f.hc.calls.borrow().iter().all(|call| call != "kill t2"));
+    Ok(())
+}
+
 #[test]
 fn retire_pending_claude_reviewer_opens_inbox_not_kill() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;

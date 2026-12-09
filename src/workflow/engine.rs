@@ -692,17 +692,30 @@ fn drain_retire(
     let Some(address) = run.retire_pending.as_deref() else {
         return Ok(());
     };
-    if store.terminal(address)?.is_some_and(|t| {
+    let interactive = store.terminal(address)?.is_some_and(|t| {
         t.address == address && t.state == "live" && t.app.as_deref() != Some("opencode")
-    }) {
-        let text = format!(
-            "workflow {}: retire terminal {address} manually",
-            run.task_id
-        );
+    });
+    // `retire_workers = false` keeps stage terminals on purpose: nothing to retire, nothing to ask.
+    let manual = if interactive {
+        cfg.workflow.retire_workers.then(|| {
+            format!(
+                "workflow {}: retire terminal {address} manually",
+                run.task_id
+            )
+        })
+    } else {
+        // A failed automatic retirement is already in the action log; the inbox keeps the intent
+        // once the field is cleared, so a live reviewer is never silently forgotten.
+        retire(store, cfg, hc, address, now)?.map(|_| {
+            format!(
+                "workflow {}: automatic retirement of terminal {address} failed; retire it manually",
+                run.task_id
+            )
+        })
+    };
+    if let Some(text) = manual {
         // The inbox deduplicates open items with the same source, terminal and text.
         store.open_inbox(None, "workflow", Some("retire_manual"), &text, now)?;
-    } else {
-        retire(store, cfg, hc, address, now)?;
     }
     ensure!(
         store.clear_retire_pending(&run.task_id, &run.state, address)?,
@@ -1309,15 +1322,22 @@ fn adopt(store: &Store, cfg: &Config, run: &mut TaskRun, address: &str, now: i64
     Ok(())
 }
 
-fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> Result<()> {
+/// `Some(reason)` when a live OpenCode terminal should have been retired and was not.
+fn retire(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    address: &str,
+    now: i64,
+) -> Result<Option<String>> {
     if cfg.workflow.retire_workers
         && store.terminal(address)?.is_some_and(|t| {
             t.address == address && t.state == "live" && t.app.as_deref() == Some("opencode")
         })
     {
-        retire_for_replacement(store, cfg, hc, address, now)?;
+        return retire_for_replacement(store, cfg, hc, address, now);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn fresh_worker_is_gone(hc: &dyn Hc, address: &str) -> std::result::Result<bool, String> {
@@ -1787,6 +1807,7 @@ pub fn list(store: &Store, active_only: bool) -> Result<Vec<TaskRun>> {
     store.task_runs(active_only)
 }
 
+/// Opens its own `BEGIN IMMEDIATE` transaction: do not call it inside another transaction on `store`.
 pub fn resume(
     store: &Store,
     task_id: &str,

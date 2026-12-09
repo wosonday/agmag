@@ -15,6 +15,7 @@ use crate::workflow::meta::{GateShell, split_gate};
 use crate::workflow::receipt::{LaneReceipt, config_hash_at};
 
 pub struct GateRunReq {
+    pub caller_terminal: Option<String>,
     pub worktree: String,
     pub base: String,
     pub gates: String,
@@ -48,6 +49,16 @@ pub fn run_gate(
     req: &GateRunReq,
     now: i64,
 ) -> Result<GateRunReport> {
+    let caller_terminal = req.caller_terminal.as_deref();
+    if let Some(terminal) = caller_terminal
+        && let Some(row) = store.terminal(terminal)?
+        && row.role.as_deref() == Some("worker")
+    {
+        return Err(GatePrecondition(
+            "worker terminals may not run agm gate run; report to BOT-CEO with agm send".into(),
+        )
+        .into());
+    }
     if let Some(entry) = &req.entry {
         validate_entry(entry).map_err(|_| {
             GatePrecondition(format!("invalid entry {entry:?}, expected repo/slug"))
@@ -67,6 +78,9 @@ pub fn run_gate(
         return Err(GatePrecondition("worktree is dirty".into()).into());
     }
     let head_sha = git.head(wt)?;
+    if !git.is_ancestor(wt, &base_sha, &head_sha)? {
+        return Err(GatePrecondition("--base must be an ancestor of HEAD".into()).into());
+    }
     let shell = req.shell.as_deref().unwrap_or(&cfg.workflow.gate_shell);
     let shell = GateShell::parse(shell)
         .ok_or_else(|| GatePrecondition(format!("unknown gate shell {shell:?}")))?;
@@ -154,7 +168,7 @@ pub fn run_gate(
             finished_ms: now,
         })?;
         store.log_action(
-            "user",
+            caller_terminal.unwrap_or("user"),
             "lane_gate",
             entry,
             &format!("entry={entry} head={head_sha} ok={ok}"),

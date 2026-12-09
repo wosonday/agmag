@@ -11,6 +11,7 @@ use agmag::git::{Git, GitCli};
 use agmag::store::Store;
 use agmag::workflow::gate::{GateExec, GateJob, GateOutcome};
 use agmag::workflow::meta::GateShell;
+use agmag::workflow::receipt::config_hash;
 
 const ENTRY: &str = "repo/lane";
 const NOW: i64 = 123;
@@ -51,6 +52,7 @@ impl Fixture {
             store: Store::open_in_memory().unwrap(),
             cfg: Config::builtin(),
             req: GateRunReq {
+                caller_terminal: None,
                 base: GitCli.head(&worktree).unwrap(),
                 worktree,
                 gates: "git --version".into(),
@@ -124,15 +126,16 @@ fn passing_gate_saves_receipt_for_head() {
     assert!(receipt.guard_ok);
     assert_eq!(receipt.gate_exit, 0);
     assert_eq!(receipt.finished_ms, NOW);
-    let detail: String = f
+    let (actor, detail): (String, String) = f
         .store
         .conn()
         .query_row(
-            "SELECT detail FROM actions WHERE kind = 'lane_gate' AND ok = 1",
+            "SELECT actor, detail FROM actions WHERE kind = 'lane_gate' AND ok = 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
+    assert_eq!(actor, "user");
     assert_eq!(detail, format!("entry={ENTRY} head={head} ok=true"));
 }
 
@@ -224,6 +227,68 @@ fn lint_config_change_is_checked_against_committed_base() {
     assert!(!report.ok && !report.guard_ok);
     assert!(report.violations.iter().any(|v| v.contains("Cargo.toml")));
     assert_eq!(gate.calls.get(), 1);
+}
+
+#[test]
+fn python_typechecker_config_edits_and_deletions_are_blocked() {
+    for (path, before, after) in [
+        (
+            ".mypy.ini",
+            "[mypy]\nstrict = True\n",
+            "[mypy]\nstrict = False\n",
+        ),
+        (
+            "pyrightconfig.json",
+            "{\"typeCheckingMode\":\"strict\"}\n",
+            "{\"typeCheckingMode\":\"off\"}\n",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let wt = &f.req.worktree;
+        let gate = StubGate::new(true);
+        commit(wt, path, before, "add typechecker config");
+        f.req.base = GitCli.head(wt).unwrap();
+
+        commit(wt, path, after, "edit typechecker config");
+        let edit = f.run(&gate).unwrap();
+        assert_eq!(edit.violations, [format!("{path}: lint/CI config changed")]);
+        assert_eq!(
+            f.store.lane_receipt(ENTRY).unwrap().unwrap().config_hash,
+            config_hash([(path, after)])
+        );
+        f.req.base = GitCli.head(wt).unwrap();
+
+        git(wt, &["rm", "--", path]);
+        git(wt, &["commit", "-qm", "delete typechecker config"]);
+        let delete = f.run(&gate).unwrap();
+        assert_eq!(
+            delete.violations,
+            [format!("{path}: lint/CI config changed")]
+        );
+        assert_eq!(
+            f.store.lane_receipt(ENTRY).unwrap().unwrap().config_hash,
+            "cbf29ce484222325"
+        );
+        assert_eq!(gate.calls.get(), 0);
+    }
+}
+
+#[test]
+fn python_typechecker_config_backups_are_unprotected() {
+    let mut f = Fixture::new();
+    for path in [".mypy.ini.bak", "pyrightconfig.json.bak"] {
+        commit(&f.req.worktree, path, "old backup\n", "add backup");
+    }
+    f.req.base = GitCli.head(&f.req.worktree).unwrap();
+    for path in [".mypy.ini.bak", "pyrightconfig.json.bak"] {
+        commit(&f.req.worktree, path, "new backup\n", "update backup");
+    }
+    let report = f.run(&StubGate::new(true)).unwrap();
+    assert!(report.ok && report.violations.is_empty());
+    assert_eq!(
+        f.store.lane_receipt(ENTRY).unwrap().unwrap().config_hash,
+        "cbf29ce484222325"
+    );
 }
 
 #[test]

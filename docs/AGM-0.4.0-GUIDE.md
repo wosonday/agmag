@@ -20,7 +20,7 @@
 9. [Giới hạn đã biết và bước tiếp theo](#9-giới-hạn-đã-biết-và-bước-tiếp-theo)
 10. [Từ 0.5.0 đến 0.7.0](#10-từ-050-đến-070)
 11. [agm 0.8.0 (Phase 4)](#11-agm-080-phase-4)
-12. [agm 0.11.0 (Đợt 3)](#12-agm-0110-đợt-3)
+12. [agm 0.11.x (Đợt 3)](#12-agm-011x-đợt-3)
 
 ---
 
@@ -591,7 +591,7 @@ Khi đọc hạn mức Codex, `fetch_usage` có thể dừng tiến trình `code
 
 ---
 
-## 12. agm 0.11.0 (Đợt 3)
+## 12. agm 0.11.x (Đợt 3)
 
 ### 12.1. Chặn spawn khi quota stale (`block_on_stale_quota`)
 
@@ -626,9 +626,11 @@ Số test tăng được cộng dồn qua các ngôn ngữ, kể cả tệp test
 
 CSDL lên **schema v13** với bảng `lane_receipts` (khóa chính `entry`), lưu biên nhận của lane thủ công: `task_id`, `worktree`, `head_sha`, `base_sha`, `gate_cmd`, dấu vân tay cấu hình, `guard_ok`, mã thoát gate và thời điểm. Bảng chỉ được ghi bởi `agm gate run --entry`.
 
-`agm gate run --worktree WT --base REV --gates "CMD" [--shell sh|bash|pwsh|powershell|cmd] [--entry REPO/SLUG] [--task ID]` từ chối worktree bẩn, chạy guard chặn lint-bypass (và tiền tố commit khi `require_commit_prefix` bật cùng `--task`) trên diff từ `--base`, rồi chạy các lệnh gate cách nhau bằng `;`. Mã thoát: **0** khi đạt, **1** khi guard hoặc gate lỗi, **2** khi điều kiện đầu vào sai (worktree bẩn, `--gates` rỗng, entry sai, `--base` không phân giải được). Đạt hay lỗi, `--entry` đều ghi đè biên nhận cũ; không có `--entry` thì vẫn chạy guard và gate nhưng không lưu. Nếu gate tự tạo commit hoặc để worktree bẩn, kết quả là lỗi chứ không phải đạt.
+`agm gate run --worktree WT --base REV --gates "CMD" [--shell sh|bash|pwsh|powershell|cmd] [--entry REPO/SLUG] [--task ID]` từ chối worktree bẩn, chạy guard chặn lint-bypass (và tiền tố commit khi `require_commit_prefix` bật cùng `--task`) trên diff từ `--base`, rồi chạy các lệnh gate cách nhau bằng `;`. Mã thoát: **0** khi đạt, **1** khi guard hoặc gate lỗi, **2** khi điều kiện đầu vào sai (worktree bẩn, `--gates` rỗng, entry sai, `--base` không phân giải được hoặc không phải tổ tiên của HEAD). Có thể dùng chính HEAD làm `--base`. Đạt hay lỗi, `--entry` đều ghi đè biên nhận cũ; không có `--entry` thì vẫn chạy guard và gate nhưng không lưu. Nếu gate tự tạo commit hoặc để worktree bẩn, kết quả là lỗi chứ không phải đạt.
 
-Lệnh chỉ dành cho CLI, không có tool MCP, và bị từ chối khi tiến trình có `AGM_RUN_ID` (thợ headless không tự tạo biên nhận). `scripts/agm-run.sh` không export `AGM_RUN_ID` cho chính nó.
+Lệnh chỉ dành cho CLI. Lượt chạy headless (có `AGM_RUN_ID`) và terminal có vai trò `worker` đều bị từ chối. `scripts/agm-run.sh` không export `AGM_RUN_ID` cho chính nó.
+
+Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp `.mypy.ini` và `pyrightconfig.json`.
 
 ### 12.6. `[branches].require_lane_receipt`
 
@@ -636,4 +638,4 @@ Lệnh chỉ dành cho CLI, không có tool MCP, và bị từ chối khi tiến
 
 ### 12.7. `agm-run.sh --entry` và gate qua `agm gate run`
 
-`scripts/agm-run.sh tasks` nhận `--entry REPO/SLUG` (hoặc biến `AGM_RUN_ENTRY`). Sau khi thợ xong và kiểm test tăng, runner commit rồi chạy `agm gate run --worktree "$WT" --base "$head_before" --gates "$(gate_summary)" --shell bash --task "$N"` (thêm `--entry` khi có), ghi đầu ra vào tệp log gate. Gate lỗi thì runner `git reset --soft` về `head_before`, đánh dấu lượt `failed` với lý do `gates` và chuyển model kế tiếp: không còn commit dở, thợ sau thấy lại đúng diff. Vì gate đi qua `agm gate run`, mọi commit của runner đều qua guard lint-bypass; `--entry` lưu biên nhận cho `ready` (xem 12.6). Không nhận diện được gate nào thì vẫn fail-closed và không gọi `agm gate run`.
+`scripts/agm-run.sh tasks` nhận `--entry REPO/SLUG` (hoặc biến `AGM_RUN_ENTRY`). Sau khi thợ xong và kiểm test tăng, runner commit rồi chạy `agm gate run --worktree "$WT" --base "$head_before" --gates "$(gate_summary)" --shell bash` (thêm `--entry` khi có), ghi đầu ra vào tệp log gate. Gate lỗi thì runner `git reset --soft` về `head_before`, đánh dấu lượt `failed` với lý do `gates` và chuyển model kế tiếp: không còn commit dở, thợ sau thấy lại đúng diff. Vì gate đi qua `agm gate run`, mọi commit của runner đều qua guard lint-bypass; `--entry` lưu biên nhận cho `ready` (xem 12.6). Không nhận diện được gate nào thì vẫn fail-closed và không gọi `agm gate run`.

@@ -822,6 +822,8 @@ fn is_whole_file_config(path: &str) -> bool {
             name,
             "ruff.toml"
                 | "mypy.ini"
+                | ".mypy.ini"
+                | "pyrightconfig.json"
                 | "pytest.ini"
                 | ".flake8"
                 | ".ruff.toml"

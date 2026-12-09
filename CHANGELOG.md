@@ -6,14 +6,15 @@
 
 ### Thêm mới
 
-- `agm gate run --worktree WT --base REV --gates "CMD" [--shell sh|bash|pwsh|powershell|cmd] [--entry REPO/SLUG] [--task ID]`: gate cho lane thủ công. Lệnh từ chối worktree bẩn (mã thoát 2), chạy guard chặn lint-bypass và tiền tố commit trên diff từ `--base`, rồi chạy các lệnh gate cách nhau bằng `;`. Mã thoát 0 khi đạt, 1 khi guard/gate lỗi, 2 khi điều kiện đầu vào sai. Có `--entry` thì lưu biên nhận lane cho HEAD (đạt hay lỗi đều ghi đè biên nhận cũ); không có `--entry` thì vẫn chạy guard và gate nhưng không lưu. Lệnh chỉ dành cho CLI: tiến trình có `AGM_RUN_ID` bị từ chối.
+- `agm gate run --worktree WT --base REV --gates "CMD" [--shell sh|bash|pwsh|powershell|cmd] [--entry REPO/SLUG] [--task ID]`: gate cho lane thủ công. Lệnh yêu cầu worktree sạch và `--base` là tổ tiên của HEAD (có thể dùng chính HEAD). Guard kiểm tra lint-bypass trên diff và kiểm tra tiền tố commit khi bật quy tắc và có `--task`. Sau đó lệnh chạy các gate cách nhau bằng `;`. Mã thoát 0 khi đạt, 1 khi guard/gate lỗi, 2 khi điều kiện đầu vào sai. Có `--entry` thì lưu biên nhận lane cho HEAD (đạt hay lỗi đều ghi đè biên nhận cũ); không có `--entry` thì vẫn chạy guard và gate nhưng không lưu. Lệnh chỉ dành cho CLI. Lượt chạy headless (có `AGM_RUN_ID`) và terminal có vai trò `worker` đều bị từ chối.
 - `[branches].require_lane_receipt` (mặc định `false`): khi bật, mục `ready` không có lượt workflow chưa huỷ cần biên nhận `agm gate run --entry` phủ HEAD; biên nhận của tổ tiên được chấp nhận nếu từ lúc gate đạt chỉ đổi tệp trong `.agents/`. Mục đã có lượt workflow giữ quy tắc biên nhận workflow, biên nhận lane bị bỏ qua.
 - `scripts/agm-run.sh --entry REPO/SLUG` (hoặc `AGM_RUN_ENTRY`): lưu biên nhận lane cho lượt chạy; thiếu `--entry` thì không lưu biên nhận.
 
 ### Thay đổi
 
-- `scripts/agm-run.sh` commit trước rồi chạy `agm gate run`, nên mọi commit của runner đều qua guard lint-bypass và gate; gate lỗi thì `reset --soft` về trạng thái trước commit để thợ thấy lại đúng diff.
+- `scripts/agm-run.sh` commit trước rồi chạy `agm gate run`, nên mọi commit của runner đều qua guard lint-bypass và gate; gate lỗi thì `reset --soft` về trạng thái trước commit để giữ lại diff và không giữ lại commit.
 - Gate Node chọn package manager theo lockfile (`pnpm-lock.yaml` → `pnpm`, `yarn.lock` → `yarn`, còn lại `npm`); có `scripts.verify` thì chỉ chạy `verify`, nếu không bắt buộc `lint` và `test` (thiếu thì fail-closed nêu tên script) và chạy `typecheck` khi có. Không còn `--if-present`.
+- Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp `.mypy.ini` và `pyrightconfig.json`.
 - Gate Python luôn chạy `ruff check .` và `ruff format --check .`; thêm `"$PY" -m mypy .` khi có `mypy.ini`, `.mypy.ini` hoặc `[tool.mypy]`, thêm `pyright` khi có `pyrightconfig.json` hoặc `[tool.pyright]`; test dùng pytest khi có marker pytest, nếu không dùng `"$PY" -m unittest discover -s tests` (hoặc không `-s tests` nếu không có thư mục `tests/`). `"$PY"` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`.
 - Gate Go dùng `test -z "$(gofmt -l .)"` thay cho `gofmt -l .`, vì lệnh cũ vẫn thoát 0 khi có tệp chưa định dạng.
 

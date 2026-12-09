@@ -318,7 +318,7 @@ fn gate_stubs(tmp: &Path) {
             &bin,
             name,
             &format!(
-                "echo \"{name} $*\" >> \"$TMP/gate-calls\"\nexit \"${{STUB_{}_EXIT:-0}}\"",
+                "echo \"{name}${{*:+ $*}}\" >> \"$TMP/gate-calls\"\nexit \"${{STUB_{}_EXIT:-0}}\"",
                 name.to_uppercase()
             ),
         );
@@ -732,7 +732,7 @@ fn pyright_in_pyproject_runs_pyright() {
     assert_detected_ok(&out, tmp);
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
-        "ruff check .\nruff format --check .\npyright .\npython3 -m unittest discover -s tests\n"
+        "ruff check .\nruff format --check .\npyright\npython3 -m unittest discover -s tests\n"
     );
 }
 
@@ -838,7 +838,7 @@ fn pyright_runs_when_configured() {
     assert_detected_ok(&out, tmp);
     assert_eq!(
         fs::read_to_string(tmp.join("gate-calls")).unwrap(),
-        "ruff check .\nruff format --check .\npyright .\npython3 -m pytest -q\n"
+        "ruff check .\nruff format --check .\npyright\npython3 -m pytest -q\n"
     );
 }
 
@@ -1299,6 +1299,8 @@ fn gate_failure_after_commit_restores_worktree() {
     );
     assert_eq!(commits(&repo), "1", "the runner commit is undone");
     assert_eq!(head_sha(&repo), before);
+    let status_log = fs::read_to_string(tmp.join("logs/STATUS.txt")).unwrap();
+    assert!(!status_log.contains(" COMMIT "), "{status_log}");
     let runs = runs(tmp);
     assert_eq!(runs.len(), 2, "the next model is tried");
     for run in &runs {
@@ -1311,6 +1313,28 @@ fn gate_failure_after_commit_restores_worktree() {
         status.contains("src/a.rs"),
         "the worker diff is kept: {status:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_prefix_config_does_not_break_runner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::create_dir_all(tmp.join("home")).unwrap();
+    fs::write(
+        tmp.join("home/providers.toml"),
+        "[workflow]\nrequire_commit_prefix = true\n",
+    )
+    .unwrap();
+    write_stub(tmp, ADD_TEST);
+
+    let out = tasks(tmp, &repo, "1:stub/model");
+    assert_detected_ok(&out, tmp);
+    assert_eq!(commits(&repo), "2");
+    assert_eq!(runs(tmp)[0]["status"], "done");
+    let status_log = fs::read_to_string(tmp.join("logs/STATUS.txt")).unwrap();
+    assert!(status_log.contains(" COMMIT "), "{status_log}");
 }
 
 #[cfg(unix)]

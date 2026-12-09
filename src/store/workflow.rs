@@ -39,13 +39,17 @@ pub struct TaskRun {
     pub branch_entry: Option<String>,
     /// The scope captured at submit. Stage updates leave it intact.
     pub files_allowed: Option<String>,
+    pub retire_pending: Option<String>,
+    pub gate_sha: Option<String>,
+    pub review_cap_extra: i64,
 }
 
 const TASK_RUN_COLS: &str = "task_id, repo_cwd, task_file, worktree_path, branch, base_sha,
     tier, attempt, tier_failures, review_rounds, state, paused_from, terminal, stage_terminal,
     spawn_role, spawn_name, spawn_seq, manager, gate_cmd, review_tpl, docs_tpl, head_sha,
     last_error, brief_extra, msg_seen_id, stage_ms, created_ms, updated_ms,
-    gate_shell, docs_done, review_ref, branch_entry, files_allowed";
+    gate_shell, docs_done, review_ref, branch_entry, files_allowed,
+    retire_pending, gate_sha, review_cap_extra";
 
 fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
     Ok(TaskRun {
@@ -82,6 +86,9 @@ fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
         review_ref: r.get(30)?,
         branch_entry: r.get(31)?,
         files_allowed: r.get(32)?,
+        retire_pending: r.get(33)?,
+        gate_sha: r.get(34)?,
+        review_cap_extra: r.get(35)?,
     })
 }
 
@@ -146,7 +153,7 @@ impl Store {
                 "INSERT INTO task_runs ({TASK_RUN_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                         ?29, ?30, ?31, ?32, ?33)"
+                         ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)"
             ),
             params![
                 r.task_id,
@@ -182,6 +189,9 @@ impl Store {
                 r.review_ref,
                 r.branch_entry,
                 r.files_allowed,
+                r.retire_pending,
+                r.gate_sha,
+                r.review_cap_extra,
             ],
         )?;
         Ok(())
@@ -204,12 +214,35 @@ impl Store {
         } else {
             ""
         };
+        self.task_runs_where(filter)
+    }
+
+    pub(crate) fn task_runs_for_tick(&self) -> Result<Vec<TaskRun>> {
+        self.task_runs_where(
+            "WHERE state NOT IN ('ready', 'cancelled') OR retire_pending IS NOT NULL",
+        )
+    }
+
+    fn task_runs_where(&self, filter: &str) -> Result<Vec<TaskRun>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TASK_RUN_COLS} FROM task_runs {filter} ORDER BY created_ms, task_id"
         ))?;
         Ok(stmt
             .query_map([], task_run_from)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn clear_retire_pending(
+        &self,
+        task_id: &str,
+        expected_state: &str,
+        address: &str,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE task_runs SET retire_pending = NULL
+             WHERE task_id = ?1 AND state = ?2 AND retire_pending = ?3",
+            params![task_id, expected_state, address],
+        )? > 0)
     }
 
     pub fn delete_task_run(&self, task_id: &str) -> Result<bool> {
@@ -230,8 +263,9 @@ impl Store {
                  spawn_name = ?16, spawn_seq = ?17, manager = ?18, gate_cmd = ?19,
                  review_tpl = ?20, docs_tpl = ?21, head_sha = ?22, last_error = ?23,
                  brief_extra = ?24, msg_seen_id = ?25, stage_ms = ?26, updated_ms = ?27,
-                 gate_shell = ?28, docs_done = ?29, review_ref = ?30, branch_entry = ?31
-             WHERE task_id = ?1 AND state = ?32",
+                 gate_shell = ?28, docs_done = ?29, review_ref = ?30, branch_entry = ?31,
+                 retire_pending = ?32, gate_sha = ?33, review_cap_extra = ?34
+             WHERE task_id = ?1 AND state = ?35",
             params![
                 r.task_id,
                 r.repo_cwd,
@@ -264,6 +298,9 @@ impl Store {
                 r.docs_done,
                 r.review_ref,
                 r.branch_entry,
+                r.retire_pending,
+                r.gate_sha,
+                r.review_cap_extra,
                 expected_state,
             ],
         )? > 0)

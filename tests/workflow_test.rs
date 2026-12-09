@@ -124,6 +124,14 @@ impl Hc for WfHc {
 
     fn kill(&self, address: &str) -> Result<()> {
         self.calls.borrow_mut().push(format!("kill {address}"));
+        if let Some(terminal) = self
+            .terminals
+            .borrow_mut()
+            .iter_mut()
+            .find(|terminal| terminal["address"] == address)
+        {
+            terminal["state"] = json!("finished");
+        }
         Ok(())
     }
 
@@ -778,14 +786,14 @@ fn resume_and_cancel_rules() -> Result<()> {
         "user",
         1,
     )?;
-    assert!(resume(&store, "abc", "user", 2).is_err());
-    assert!(resume(&store, "missing", "user", 2).is_err());
+    assert!(resume(&store, "abc", "user", false, 2).is_err());
+    assert!(resume(&store, "missing", "user", false, 2).is_err());
     assert!(cancel(&store, &cfg, &hc, "missing", "user", 2).is_err());
     row.state = "paused".into();
     row.paused_from = Some("working".into());
     row.msg_seen_id = 42;
     assert!(store.cas_task_run(&row, "queued")?);
-    row = resume(&store, "abc", "user", 3)?;
+    row = resume(&store, "abc", "user", false, 3)?;
     assert_eq!(row.state, "working");
     assert_eq!(row.paused_from, None);
     assert_eq!(row.msg_seen_id, 42);
@@ -794,12 +802,12 @@ fn resume_and_cancel_rules() -> Result<()> {
     row.paused_from = Some("queued".into());
     row.tier_failures = 2;
     assert!(store.cas_task_run(&row, "working")?);
-    row = resume(&store, "abc", "user", 4)?;
+    row = resume(&store, "abc", "user", false, 4)?;
     assert_eq!(row.state, "queued");
     assert_eq!(row.tier_failures, 0);
     row.state = "paused".into();
     assert!(store.cas_task_run(&row, "queued")?);
-    assert_eq!(resume(&store, "abc", "user", 5)?.state, "queued");
+    assert_eq!(resume(&store, "abc", "user", false, 5)?.state, "queued");
     row.state = "ready".into();
     assert!(store.cas_task_run(&row, "queued")?);
     assert!(cancel(&store, &cfg, &hc, "abc", "user", 6).is_err());
@@ -865,7 +873,7 @@ fn resume_and_cancel_drop_losing_cas_without_logging() -> Result<()> {
                 2,
             )?
         } else {
-            resume(&store, "abc", "user", 2)?
+            resume(&store, "abc", "user", false, 2)?
         };
         assert_eq!(winner.state, "needs_attention");
         assert_eq!(winner.updated_ms, 99);
@@ -1295,7 +1303,7 @@ fn spawn_error_needs_attention_with_spawning_resume() -> Result<()> {
     assert_eq!(row.spawn_name.as_deref(), Some("wf-abc-w1"));
     assert!(store.inbox(true)?.iter().any(|i| i.source == "workflow"));
     hc.fail_run = false;
-    resume(&store, "abc", "ceo", 11)?;
+    resume(&store, "abc", "ceo", false, 11)?;
     engine.tick(&store, &cfg, &hc, &git, 12)?;
     assert_eq!(store.task_run("abc")?.unwrap().state, "working");
     assert_eq!(hc.runs.borrow().len(), 2);
@@ -1532,7 +1540,11 @@ fn gate_pass_stores_receipt_and_exports_json_to_main_repo() -> Result<()> {
     assert_eq!(receipt.gate_exit, 0);
     assert_eq!(receipt.finished_ms, f.now);
     let export = Path::new(&row.repo_cwd).join(".agents/.runtime/audit/abc.json");
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    let mut json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    assert_eq!(
+        json.as_object_mut().unwrap().remove("gate_sha"),
+        Some(json!(receipt.head_sha))
+    );
     assert_eq!(json, serde_json::to_value(receipt)?);
     assert!(
         !Path::new(&row.worktree_path)
@@ -2451,6 +2463,7 @@ fn review_pass_with_docs_spawns_docs_then_ready() -> Result<()> {
     f.git
         .head
         .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
     report(&f.store, "t3", "BÁO CÁO")?;
     f.tick()?;
     assert_eq!(f.row()?.state, "ready");
@@ -2481,6 +2494,7 @@ fn docs_commit_regates_then_ready() -> Result<()> {
     let row = f.row()?;
     assert_eq!(row.state, "ready");
     assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(row.gate_sha.as_deref(), Some(docs_head));
     assert_eq!(row.attempt, 2);
     assert_eq!(f.hc.runs.borrow().len(), spawns);
     assert_eq!(f.gate.starts(), 2);
@@ -2522,7 +2536,7 @@ fn docs_regate_failure_needs_attention_without_escalation() -> Result<()> {
     );
     assert_eq!(f.hc.runs.borrow().len(), spawns);
 
-    let resumed = resume(&f.store, "abc", "ceo", f.now)?;
+    let resumed = resume(&f.store, "abc", "ceo", false, f.now)?;
     assert_eq!(resumed.state, "gate_checking");
     assert!(resumed.docs_done);
     f.gate.queue(true, "ok");
@@ -2551,19 +2565,69 @@ fn docs_without_code_change_goes_ready() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_agents_only_docs_skip_regate_reproduces() -> Result<()> {
+fn agents_only_docs_commit_keeps_gate_sha() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.enter_docs()?;
-    let gated = f.row()?.head_sha;
-    f.git
-        .head
-        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    let gated = f.git.head.borrow().clone();
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
     *f.git.outside.borrow_mut() = Ok(vec![]);
     report(&f.store, "t3", "REPORT")?;
     f.tick()?;
-    // L1: characterize the .agents-only exemption, not the requested strict regate.
-    assert_eq!(f.row()?.state, "ready");
-    assert_ne!(f.row()?.head_sha, gated);
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.gate_sha.as_deref(), Some(gated.as_str()));
+    assert_eq!(row.head_sha.as_deref(), Some(docs_head));
+    assert_eq!(f.gate.starts(), 1);
+    let receipt = f.store.audit_receipt("abc")?.expect("passing gate receipt");
+    assert_eq!(receipt.head_sha, gated);
+    let export = Path::new(&row.repo_cwd).join(".agents/.runtime/audit/abc.json");
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(export)?)?;
+    assert_eq!(json["head_sha"], docs_head);
+    assert_eq!(json["gate_sha"], gated);
+    assert_eq!(json["gate_scope"], ".agents/-only diff");
+    Ok(())
+}
+
+#[test]
+fn pre_v12_run_with_moved_head_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.enter_docs()?;
+    let mut row = f.row()?;
+    row.gate_sha = None;
+    assert!(f.store.cas_task_run(&row, "docs_updating")?);
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    let docs_head = "abcdef0123456789abcdef0123456789abcdef01";
+    f.git.head.replace(docs_head.into());
+    *f.git.outside.borrow_mut() = Ok(vec![]);
+    report(&f.store, "t3", "REPORT")?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "gate_checking");
+    assert!(f.row()?.docs_done);
+
+    f.gate.queue(true, "ok");
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.gate_sha.as_deref(), Some(docs_head));
+    assert_eq!(f.gate.starts(), 2);
+    Ok(())
+}
+
+#[test]
+fn gate_sha_check_error_regates() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.regate_after_docs = false;
+    f.enter_docs()?;
+    f.git
+        .head
+        .replace("abcdef0123456789abcdef0123456789abcdef01".into());
+    *f.git.outside.borrow_mut() = Err("boom".into());
+    report(&f.store, "t3", "REPORT")?;
+    f.tick()?;
+    let row = f.row()?;
+    assert_eq!(row.state, "gate_checking");
+    assert!(row.docs_done);
     assert_eq!(f.gate.starts(), 1);
     Ok(())
 }
@@ -2645,7 +2709,7 @@ fn review_fail_feeds_back_and_caps_rounds() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_resume_exceeds_review_cap_reproduces() -> Result<()> {
+fn resume_past_review_cap_requires_extra_round() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.cfg.workflow.max_review_rounds = 2;
     for reviewer in ["t2", "t3"] {
@@ -2653,17 +2717,84 @@ fn lifecycle_cex_resume_exceeds_review_cap_reproduces() -> Result<()> {
         stage_message(&f.store, reviewer, "FAIL", "fix again")?;
         f.tick()?;
     }
-    assert_eq!(f.row()?.review_rounds, 2);
-    assert_eq!(f.row()?.state, "needs_attention");
-    resume(&f.store, "abc", "ceo", f.now)?;
+    let capped = f.row()?;
+    assert_eq!(capped.review_rounds, 2);
+    assert_eq!(capped.state, "needs_attention");
+    let actions = action_kinds(&f.store);
+    let err = resume(&f.store, "abc", "ceo", false, f.now).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "abc stopped at the review round limit; pass --extra-round to grant one more round"
+    );
+    assert_eq!(f.row()?, capped);
+    assert_eq!(action_kinds(&f.store), actions);
+    assert!(
+        f.store
+            .inbox(true)?
+            .iter()
+            .any(|item| item.text.contains("agm workflow resume abc --extra-round"))
+    );
+
+    let resumed = resume(&f.store, "abc", "ceo", true, f.now)?;
+    assert_eq!(resumed.state, "queued");
+    assert_eq!(resumed.review_cap_extra, 1);
+    assert_eq!(f.row()?, resumed);
+    let (actor, target): (String, String) = f.store.conn().query_row(
+        "SELECT actor, target FROM actions WHERE kind = 'workflow_resume_extra_round'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((actor.as_str(), target.as_str()), ("ceo", "abc"));
+
     f.tick()?;
     assert_eq!(f.row()?.state, "working");
     f.pass_gate()?;
     stage_message(&f.store, "t4", "FAIL", "still failing")?;
     f.tick()?;
-    // L2: an explicit resume overrides the stop, but does not reset the counter.
+    let capped_again = f.row()?;
+    assert_eq!(capped_again.review_rounds, 3);
+    assert_eq!(capped_again.state, "needs_attention");
+    assert!(resume(&f.store, "abc", "ceo", false, f.now).is_err());
+    assert_eq!(f.row()?, capped_again);
+    Ok(())
+}
+
+#[test]
+fn review_cap_includes_stored_extra_round() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.max_review_rounds = 2;
+    let mut row = f.row()?;
+    row.review_cap_extra = 1;
+    assert!(f.store.cas_task_run(&row, "working")?);
+    for reviewer in ["t2", "t3"] {
+        f.pass_gate()?;
+        stage_message(&f.store, reviewer, "FAIL", "fix again")?;
+        f.tick()?;
+    }
+    assert_eq!(f.row()?.review_rounds, 2);
+    assert_eq!(f.row()?.state, "working");
+    f.pass_gate()?;
+    stage_message(&f.store, "t4", "FAIL", "still failing")?;
+    f.tick()?;
     assert_eq!(f.row()?.review_rounds, 3);
     assert_eq!(f.row()?.state, "needs_attention");
+    Ok(())
+}
+
+#[test]
+fn resume_other_attention_needs_no_flag() -> Result<()> {
+    for extra_round in [false, true] {
+        let mut f = GateFixture::new("fast", "opencode")?;
+        f.cfg.workflow.stage_timeout_min = 1;
+        f.now = f.row()?.stage_ms + 60_001;
+        f.tick()?;
+        assert_eq!(f.row()?.state, "needs_attention");
+        let resumed = resume(&f.store, "abc", "ceo", extra_round, f.now)?;
+        assert_eq!(resumed.state, "working");
+        assert_eq!(resumed.review_cap_extra, 0);
+        assert_eq!(f.row()?, resumed);
+        assert_eq!(action_kinds(&f.store).last().unwrap(), "workflow_resume");
+    }
     Ok(())
 }
 
@@ -2684,7 +2815,7 @@ fn lifecycle_cex_attention_does_not_progress_reproduces() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
+fn crash_before_reviewer_retirement_retires_on_restart() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.pass_gate()?;
     f.git
@@ -2692,8 +2823,9 @@ fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
         .replace("abcdef0123456789abcdef0123456789abcdef01".into());
     let verdict = stage_message(&f.store, "t2", "PASS", "review passed")?;
     let mut row = f.row()?;
-    // Crash snapshot: regate_review saved gate_checking, before retire_stage.
+    // Crash snapshot: regate_review saved gate_checking, before draining retirement.
     row.state = "gate_checking".into();
+    row.retire_pending = row.stage_terminal.clone();
     row.msg_seen_id = verdict;
     row.review_ref = Some(format!(
         ".agents/reviews/abc-1.md@{}",
@@ -2707,9 +2839,145 @@ fn lifecycle_cex_crash_before_reviewer_retirement_reproduces() -> Result<()> {
     f.tick()?;
     assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
     assert_eq!(f.store.terminal("t3")?.unwrap().state, "live");
-    // L4: restart forgot the retirement continuation; both reviewers are live.
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "finished");
+    assert_eq!(f.row()?.retire_pending, None);
+    let calls = f.hc.calls.borrow();
+    let kill = calls.iter().position(|call| call == "kill t2").unwrap();
+    let spawn = calls
+        .iter()
+        .position(|call| call.contains("wf-abc-r3"))
+        .unwrap();
+    assert!(kill < spawn);
+    Ok(())
+}
+
+#[test]
+fn drain_retire_twice_kills_once() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "PASS", "review passed")?;
+    // Interrupt reconciliation after the host kill and before the local terminal update.
+    f.store.conn().execute_batch(
+        "CREATE TEMP TRIGGER crash_retire BEFORE UPDATE OF state ON terminals
+         WHEN NEW.address = 't2' AND NEW.state = 'finished'
+         BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
+    )?;
+    f.tick()?;
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.retire_pending.as_deref(), Some("t2"));
+
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+    assert_eq!(f.row()?.retire_pending.as_deref(), Some("t2"));
+
+    f.store.conn().execute_batch("DROP TRIGGER crash_retire;")?;
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "finished");
+    assert_eq!(f.row()?.retire_pending, None);
+    assert_eq!(
+        f.hc.calls
+            .borrow()
+            .iter()
+            .filter(|call| *call == "kill t2")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+fn retire_manual_items(store: &Store) -> Result<Vec<agmag::store::InboxRow>> {
+    Ok(store
+        .inbox(true)?
+        .into_iter()
+        .filter(|item| item.kind.as_deref() == Some("retire_manual"))
+        .collect())
+}
+
+#[test]
+fn failed_retirement_opens_inbox_then_clears_intent() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "PASS", "review passed")?;
+    // The fresh `hc get` that must confirm the reviewer before a kill fails once.
+    f.hc.fail_get.set(true);
+    f.tick()?;
+    f.tick()?;
+
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.retire_pending, None);
     assert_eq!(f.store.terminal("t2")?.unwrap().state, "live");
-    assert!(!f.hc.calls.borrow().iter().any(|call| call == "kill t2"));
+    assert!(f.hc.calls.borrow().iter().all(|call| call != "kill t2"));
+    let items = retire_manual_items(&f.store)?;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].text.contains("abc") && items[0].text.contains("t2"));
+    assert!(items[0].text.contains("failed"), "{}", items[0].text);
+    Ok(())
+}
+
+#[test]
+fn retire_workers_off_claude_reviewer_opens_no_inbox() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.cfg.workflow.retire_workers = false;
+    f.hc.apps.insert("reviewer".into(), "claude-code".into());
+    f.pass_gate()?;
+    stage_message(&f.store, "t2", "PASS", "review passed")?;
+    f.tick()?;
+
+    assert_eq!(f.row()?.state, "ready");
+    assert_eq!(f.row()?.retire_pending, None);
+    assert!(retire_manual_items(&f.store)?.is_empty());
+    assert!(f.hc.calls.borrow().iter().all(|call| call != "kill t2"));
+    Ok(())
+}
+
+#[test]
+fn retire_pending_claude_reviewer_opens_inbox_not_kill() -> Result<()> {
+    let mut f = GateFixture::new("fast", "opencode")?;
+    f.hc.apps.insert("reviewer".into(), "claude-code".into());
+    f.pass_gate()?;
+    let mut row = f.row()?;
+    row.state = "ready".into();
+    row.retire_pending = row.stage_terminal.clone();
+    assert!(f.store.cas_task_run(&row, "reviewing")?);
+    // A crash after opening the inbox item but before clearing the intent must be safe to replay.
+    f.store.conn().execute_batch(
+        "CREATE TEMP TRIGGER crash_retire BEFORE UPDATE OF retire_pending ON task_runs
+         WHEN OLD.retire_pending IS NOT NULL AND NEW.retire_pending IS NULL
+         BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
+    )?;
+    f.tick()?;
+    assert_eq!(f.row()?.retire_pending.as_deref(), Some("t2"));
+    let manual_id = f
+        .store
+        .inbox(true)?
+        .into_iter()
+        .find(|item| item.kind.as_deref() == Some("retire_manual"))
+        .expect("manual retirement was published before clearing the intent")
+        .id;
+    f.store.conn().execute_batch("DROP TRIGGER crash_retire;")?;
+    f.engine = Engine::new(Box::new(f.gate.clone()));
+    f.tick()?;
+
+    assert_eq!(f.row()?.retire_pending, None);
+    assert_eq!(f.store.terminal("t2")?.unwrap().state, "live");
+    assert!(
+        f.hc.calls
+            .borrow()
+            .iter()
+            .all(|call| !call.starts_with("kill "))
+    );
+    let items: Vec<_> = f
+        .store
+        .inbox(true)?
+        .into_iter()
+        .filter(|item| item.kind.as_deref() == Some("retire_manual"))
+        .collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, manual_id);
+    assert_eq!(items[0].source, "workflow");
+    assert_eq!(items[0].terminal, None);
+    assert!(items[0].text.contains("abc") && items[0].text.contains("t2"));
     Ok(())
 }
 
@@ -2724,7 +2992,7 @@ fn reviewer_exit_without_verdict_needs_attention() -> Result<()> {
     assert_eq!(row.paused_from.as_deref(), Some("spawning"));
     assert_eq!(row.spawn_role.as_deref(), Some("reviewer"));
     assert_eq!(f.hc.runs.borrow().len(), 2);
-    resume(&f.store, "abc", "ceo", f.now)?;
+    resume(&f.store, "abc", "ceo", false, f.now)?;
     f.tick()?;
     assert_eq!(f.row()?.state, "reviewing");
     assert_eq!(f.row()?.stage_terminal.as_deref(), Some("t3"));
@@ -2746,7 +3014,7 @@ fn question_pauses_and_resume_continues() -> Result<()> {
     report(&f.store, "t1", "BÁO CÁO")?;
     f.tick()?;
     assert_eq!(f.row()?, row);
-    resume(&f.store, "abc", "ceo", f.now)?;
+    resume(&f.store, "abc", "ceo", false, f.now)?;
     f.tick()?;
     assert_eq!(f.row()?.state, "gate_checking");
     Ok(())
@@ -3395,7 +3663,7 @@ fn reviewer_and_docs_can_pause_and_time_out() -> Result<()> {
         let row = f.row()?;
         assert_eq!(row.state, "paused");
         assert_eq!(row.paused_from.as_deref(), Some(stage));
-        resume(&f.store, "abc", "ceo", f.now)?;
+        resume(&f.store, "abc", "ceo", false, f.now)?;
         f.now += 61_000;
         f.tick()?;
         let row = f.row()?;

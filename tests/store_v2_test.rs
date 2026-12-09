@@ -406,7 +406,7 @@ fn migrates_v6_to_v7_and_keeps_task_runs() -> anyhow::Result<()> {
 }
 
 #[test]
-fn v10_database_migrates_to_v11_with_null_files_allowed() -> anyhow::Result<()> {
+fn v10_database_migrates_with_null_files_allowed() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("agm.db");
     let store = Store::open(&path)?;
@@ -425,7 +425,7 @@ fn v10_database_migrates_to_v11_with_null_files_allowed() -> anyhow::Result<()> 
     let version: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(version, 11);
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
     let run = store.task_run("abc")?.expect("v10 run kept");
     assert_eq!(run.state, "gate_checking");
     assert_eq!(run.files_allowed, None);

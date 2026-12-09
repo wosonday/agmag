@@ -19,11 +19,14 @@ use super::gate::{
     lint_bypass_violations_with_files, out_of_scope_paths,
 };
 use super::gate_feedback;
+use super::receipt::AuditReceipt;
 use super::{
     FINAL_STATES, GateShell, TaskMeta, Tier, gate_preflight_for, parse_task_file,
     resolve_shell_program, split_gate, valid_task_id,
 };
 use super::{WORKFLOW_ACTOR, docs_brief, reviewer_brief, stage_name, tail_chars, worker_brief};
+
+const REVIEW_ROUND_LIMIT_REASON: &str = "review round limit reached";
 
 pub struct Engine {
     exec: Box<dyn GateExec>,
@@ -49,22 +52,22 @@ impl Engine {
         if !policy::enabled(store)? {
             return Ok(());
         }
-        let runs = store.task_runs(true)?;
+        let runs = store.task_runs_for_tick()?;
         self.pending.retain(|id, _| {
             runs.iter()
                 .any(|r| &r.task_id == id && r.state == "gate_checking")
         });
         for mut run in runs {
-            let result = if run.state == "gate_checking" {
-                self.check_gate(cfg, git, &mut run).and_then(|outcome| {
-                    if let Some(outcome) = outcome {
+            let result = drain_retire(store, cfg, hc, &mut run, now).and_then(|()| {
+                if run.state == "gate_checking" {
+                    if let Some(outcome) = self.check_gate(cfg, git, &mut run)? {
                         apply_gate_outcome(store, cfg, hc, git, &mut run, outcome, now)?;
                     }
                     Ok(())
-                })
-            } else {
-                advance(store, cfg, hc, git, &mut run, now)
-            };
+                } else {
+                    advance(store, cfg, hc, git, &mut run, now)
+                }
+            });
             if let Err(err) = result {
                 if let Some(busy) = err.downcast_ref::<actions::MachineBusy>() {
                     record_resource_wait(store, &run, busy, now)?;
@@ -207,6 +210,7 @@ fn checked_gate_outcome(
         });
     }
     if outcome.ok {
+        run.gate_sha = Some(head.into());
         run.head_sha = Some(head.into());
     }
     Ok(outcome)
@@ -229,6 +233,7 @@ fn record_resource_wait(
              SELECT kind FROM actions WHERE target = ?3
                AND kind IN ('resource_wait', 'workflow_spawn', 'workflow_gate', 'workflow_review',
                             'workflow_pause', 'workflow_attention', 'workflow_resume',
+                            'workflow_resume_extra_round',
                             'workflow_submit', 'workflow_resubmit', 'workflow_cancel')
              ORDER BY id DESC LIMIT 1
          ), '') <> 'resource_wait'",
@@ -428,7 +433,7 @@ fn advance_stage(
                 return review_fail(store, cfg, hc, run, &message.text, now);
             }
             ("docs_updating", "REPORT" | "PASS") => {
-                return finish_docs(store, cfg, hc, git, run, now);
+                return finalize_ready(store, cfg, hc, git, run, now);
             }
             _ => {}
         }
@@ -450,7 +455,7 @@ fn advance_stage(
                     now,
                 )
             }
-            _ => finish_docs(store, cfg, hc, git, run, now),
+            _ => finalize_ready(store, cfg, hc, git, run, now),
         };
     }
     if terminal.as_ref().and_then(|t| t.status.as_deref()) == Some("blocked") {
@@ -505,17 +510,22 @@ fn save_stage(store: &Store, run: &mut TaskRun, expected: &str, now: i64) -> Res
 }
 
 /// Changes outside `.agents/` or an unverifiable HEAD require a fresh gate run.
-fn head_moved(git: &dyn Git, run: &TaskRun) -> Result<bool> {
-    let Some(gated) = run.head_sha.as_deref() else {
-        return Ok(true);
+fn head_moved(git: &dyn Git, run: &TaskRun) -> bool {
+    let Some(gated) = run.gate_sha.as_deref().or(run.head_sha.as_deref()) else {
+        return true;
     };
     let Ok(head) = git.head(&run.worktree_path) else {
-        return Ok(true);
+        return true;
     };
-    Ok(head != gated
-        && !git
-            .changed_outside_agents(&run.worktree_path, gated)
-            .is_ok_and(|files| files.is_empty()))
+    !gate_covers_head(git, &run.worktree_path, gated, &head)
+}
+
+fn gate_covers_head(git: &dyn Git, cwd: &str, gated: &str, head: &str) -> bool {
+    head == gated
+        || (git
+            .changed_outside_agents(cwd, gated)
+            .is_ok_and(|files| files.is_empty())
+            && git.head(cwd).is_ok_and(|current| current == head))
 }
 
 fn review_pass(
@@ -534,7 +544,7 @@ fn review_pass(
     if run.docs_tpl.is_none() {
         return finalize_ready(store, cfg, hc, git, run, now);
     }
-    if head_moved(git, run)? {
+    if head_moved(git, run) {
         return regate_review(store, cfg, hc, run, now);
     }
     if run.spawn_seq >= 99 {
@@ -543,8 +553,9 @@ fn review_pass(
         prepare_spawn(store, run, "docs")?;
         run.state = "spawning".into();
     }
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, "reviewing", now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         if run.state == "spawning" {
             attempt_spawn(store, cfg, hc, run, None, now)?;
         } else {
@@ -562,8 +573,9 @@ fn regate_review(
     now: i64,
 ) -> Result<()> {
     run.state = "gate_checking".into();
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, "reviewing", now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         store.log_action(
             WORKFLOW_ACTOR,
             "workflow_review",
@@ -585,40 +597,38 @@ fn review_fail(
     now: i64,
 ) -> Result<()> {
     run.review_rounds += 1;
-    let capped = run.review_rounds >= i64::from(cfg.workflow.max_review_rounds);
-    let limit_reason = "review round limit reached";
+    let cap = i64::from(cfg.workflow.max_review_rounds) + run.review_cap_extra;
+    let capped = run.review_rounds >= cap;
     run.brief_extra = Some(verdict.into());
     if capped {
-        mark_attention(run, "queued", limit_reason);
+        mark_attention(run, "queued", REVIEW_ROUND_LIMIT_REASON);
     } else {
         run.state = "queued".into();
     }
+    run.retire_pending = run.stage_terminal.clone();
     if !save_stage(store, run, "reviewing", now)? {
         return Ok(());
     }
-    retire_stage(store, cfg, hc, run, now)?;
+    drain_retire(store, cfg, hc, run, now)?;
     if capped {
-        return publish_attention(store, hc, run, limit_reason, now);
+        return publish_attention(store, hc, run, REVIEW_ROUND_LIMIT_REASON, now);
     }
     deliver_worker_feedback(store, hc, run, verdict, now, false)?;
     Ok(())
 }
 
-fn finish_docs(
+fn regate_docs(
     store: &Store,
     cfg: &Config,
     hc: &dyn Hc,
-    git: &dyn Git,
     run: &mut TaskRun,
     now: i64,
 ) -> Result<()> {
-    if !cfg.workflow.regate_after_docs || !head_moved(git, run)? {
-        return finalize_ready(store, cfg, hc, git, run, now);
-    }
     run.docs_done = true;
     run.state = "gate_checking".into();
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, "docs_updating", now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         store.log_action(
             WORKFLOW_ACTOR,
             "workflow_docs",
@@ -641,21 +651,28 @@ fn finalize_ready(
 ) -> Result<()> {
     let stage = run.state.clone();
     let dirty = !git.is_clean(&run.worktree_path)?;
-    if stage == "reviewing" && head_moved(git, run)? {
-        return regate_review(store, cfg, hc, run, now);
-    }
+    let head = git.head(&run.worktree_path).ok().filter(|head| {
+        run.gate_sha
+            .as_deref()
+            .is_some_and(|gated| gate_covers_head(git, &run.worktree_path, gated, head))
+    });
+    let Some(head) = head else {
+        return if stage == "reviewing" {
+            regate_review(store, cfg, hc, run, now)
+        } else {
+            regate_docs(store, cfg, hc, run, now)
+        };
+    };
     let reason = format!("uncommitted changes after {stage}");
     if dirty {
         mark_attention(run, "gate_checking", &reason);
     } else {
-        run.head_sha = Some(match git.head(&run.worktree_path) {
-            Err(_) if stage == "reviewing" => return regate_review(store, cfg, hc, run, now),
-            head => head?,
-        });
+        run.head_sha = Some(head);
         run.state = "ready".into();
     }
+    run.retire_pending = run.stage_terminal.clone();
     if save_stage(store, run, &stage, now)? {
-        retire_stage(store, cfg, hc, run, now)?;
+        drain_retire(store, cfg, hc, run, now)?;
         if dirty {
             publish_attention(store, hc, run, &reason, now)?;
         } else {
@@ -665,10 +682,46 @@ fn finalize_ready(
     Ok(())
 }
 
-fn retire_stage(store: &Store, cfg: &Config, hc: &dyn Hc, run: &TaskRun, now: i64) -> Result<()> {
-    if let Some(address) = &run.stage_terminal {
-        retire(store, cfg, hc, address, now)?;
+fn drain_retire(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    run: &mut TaskRun,
+    now: i64,
+) -> Result<()> {
+    let Some(address) = run.retire_pending.as_deref() else {
+        return Ok(());
+    };
+    let interactive = store.terminal(address)?.is_some_and(|t| {
+        t.address == address && t.state == "live" && t.app.as_deref() != Some("opencode")
+    });
+    // `retire_workers = false` keeps stage terminals on purpose: nothing to retire, nothing to ask.
+    let manual = if interactive {
+        cfg.workflow.retire_workers.then(|| {
+            format!(
+                "workflow {}: retire terminal {address} manually",
+                run.task_id
+            )
+        })
+    } else {
+        // A failed automatic retirement is already in the action log; the inbox keeps the intent
+        // once the field is cleared, so a live reviewer is never silently forgotten.
+        retire(store, cfg, hc, address, now)?.map(|_| {
+            format!(
+                "workflow {}: automatic retirement of terminal {address} failed; retire it manually",
+                run.task_id
+            )
+        })
+    };
+    if let Some(text) = manual {
+        // The inbox deduplicates open items with the same source, terminal and text.
+        store.open_inbox(None, "workflow", Some("retire_manual"), &text, now)?;
     }
+    ensure!(
+        store.clear_retire_pending(&run.task_id, &run.state, address)?,
+        "workflow state or retirement changed while retiring {address}"
+    );
+    run.retire_pending = None;
     Ok(())
 }
 
@@ -745,7 +798,7 @@ fn apply_gate_outcome(
             .head_sha
             .as_deref()
             .context("passing gate has no head")?;
-        Some(super::receipt::AuditReceipt {
+        Some(AuditReceipt {
             task_id: run.task_id.clone(),
             head_sha: head.into(),
             base_sha: run.base_sha.clone(),
@@ -786,12 +839,10 @@ fn apply_gate_outcome(
         )?;
     }
     tx.commit()?;
-    if let Some(receipt) = receipt
-        && let Err(err) = receipt.export(Path::new(&run.repo_cwd))
-    {
-        eprintln!(
-            "workflow {}: warning: audit receipt export failed: {err:#}",
-            run.task_id
+    if let Some(receipt) = receipt {
+        report_receipt_export(
+            run,
+            receipt.export(Path::new(&run.repo_cwd), &receipt.head_sha),
         );
     }
     if let Some(reason) = attention
@@ -826,6 +877,16 @@ fn publish_ready(
         .head_sha
         .as_deref()
         .context("ready workflow has no head")?;
+    if let Some(gated) = run.gate_sha.as_deref()
+        && gated != head
+    {
+        let export = store.audit_receipt(&run.task_id).and_then(|receipt| {
+            let receipt = receipt.context("missing gate receipt")?;
+            ensure!(receipt.head_sha == gated, "gate receipt SHA changed");
+            receipt.export(Path::new(&run.repo_cwd), head)
+        });
+        report_receipt_export(run, export);
+    }
     let short_head: String = head.chars().take(12).collect();
     let text = format!(
         "workflow {} ready: branch {} head {short_head} worktree {}",
@@ -844,6 +905,15 @@ fn publish_ready(
         branch_ready(store, cfg, git, run, head, now)?;
     }
     notify_manager(store, hc, run, "PASS", &text, now)
+}
+
+fn report_receipt_export(run: &TaskRun, export: Result<()>) {
+    if let Err(err) = export {
+        eprintln!(
+            "workflow {}: warning: audit receipt export failed: {err:#}",
+            run.task_id
+        );
+    }
 }
 
 /// Derive the BRANCHES.md entry from the checkout directory and task ID.
@@ -1252,15 +1322,22 @@ fn adopt(store: &Store, cfg: &Config, run: &mut TaskRun, address: &str, now: i64
     Ok(())
 }
 
-fn retire(store: &Store, cfg: &Config, hc: &dyn Hc, address: &str, now: i64) -> Result<()> {
+/// `Some(reason)` when a live OpenCode terminal should have been retired and was not.
+fn retire(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    address: &str,
+    now: i64,
+) -> Result<Option<String>> {
     if cfg.workflow.retire_workers
         && store.terminal(address)?.is_some_and(|t| {
             t.address == address && t.state == "live" && t.app.as_deref() == Some("opencode")
         })
     {
-        retire_for_replacement(store, cfg, hc, address, now)?;
+        return retire_for_replacement(store, cfg, hc, address, now);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn fresh_worker_is_gone(hc: &dyn Hc, address: &str) -> std::result::Result<bool, String> {
@@ -1376,8 +1453,13 @@ fn publish_attention(
     reason: &str,
     now: i64,
 ) -> Result<()> {
+    let resume_flag = if reason == REVIEW_ROUND_LIMIT_REASON {
+        " --extra-round"
+    } else {
+        ""
+    };
     let text = format!(
-        "workflow {} needs attention: {reason} — fix it, then run `agm workflow resume {}`",
+        "workflow {} needs attention: {reason} — fix it, then run `agm workflow resume {}{resume_flag}`",
         run.task_id, run.task_id
     );
     store.open_inbox(None, "workflow", Some("needs_attention"), &text, now)?;
@@ -1725,13 +1807,37 @@ pub fn list(store: &Store, active_only: bool) -> Result<Vec<TaskRun>> {
     store.task_runs(active_only)
 }
 
-pub fn resume(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<TaskRun> {
+/// Opens its own `BEGIN IMMEDIATE` transaction: do not call it inside another transaction on `store`.
+pub fn resume(
+    store: &Store,
+    task_id: &str,
+    actor: &str,
+    extra_round: bool,
+    now: i64,
+) -> Result<TaskRun> {
+    // Serialize the state check and persist each extra-round grant with its audit entry.
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
     let mut row = get_run(store, task_id)?;
     ensure!(
         matches!(row.state.as_str(), "paused" | "needs_attention"),
         "{task_id} cannot resume from state {}",
         row.state
     );
+    let action = if row.state == "needs_attention"
+        && row.last_error.as_deref() == Some(REVIEW_ROUND_LIMIT_REASON)
+    {
+        ensure!(
+            extra_round,
+            "{task_id} stopped at the review round limit; pass --extra-round to grant one more round"
+        );
+        row.review_cap_extra += 1;
+        "workflow_resume_extra_round"
+    } else {
+        "workflow_resume"
+    };
     let expected = row.state.clone();
     row.state = row.paused_from.take().unwrap_or_else(|| "queued".into());
     if row.state == "queued" {
@@ -1740,11 +1846,12 @@ pub fn resume(store: &Store, task_id: &str, actor: &str, now: i64) -> Result<Tas
     row.stage_ms = now;
     row.updated_ms = now;
     if store.cas_task_run(&row, &expected)? {
-        store.log_action(actor, "workflow_resume", task_id, &row.state, true, now)?;
-        Ok(row)
+        store.log_action(actor, action, task_id, &row.state, true, now)?;
     } else {
-        get_run(store, task_id)
+        row = get_run(store, task_id)?;
     }
+    tx.commit()?;
+    Ok(row)
 }
 
 pub fn cancel(

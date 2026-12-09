@@ -83,7 +83,58 @@ fn run(task_id: &str) -> TaskRun {
         review_ref: None,
         branch_entry: None,
         files_allowed: Some("src/, tests/*.rs".into()),
+        ..Default::default()
     }
+}
+
+#[test]
+fn migration_v11_to_v12_defaults() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store.db");
+    let row = run("abc");
+    {
+        let store = Store::open(&path)?;
+        store.insert_task_run(&row)?;
+        store.conn().execute_batch(
+            "ALTER TABLE task_runs DROP COLUMN retire_pending;
+             ALTER TABLE task_runs DROP COLUMN gate_sha;
+             ALTER TABLE task_runs DROP COLUMN review_cap_extra;
+             PRAGMA user_version = 11;",
+        )?;
+    }
+    for _ in 0..2 {
+        let store = Store::open(&path)?;
+        assert_eq!(
+            store
+                .conn()
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            12
+        );
+        assert_eq!(store.task_run("abc")?, Some(row.clone()));
+        assert_eq!(store.conn().query_row(
+            "SELECT retire_pending, gate_sha, review_cap_extra FROM task_runs WHERE task_id = 'abc'",
+            [],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)),
+        )?, (None, None, 0));
+    }
+    {
+        let store = Store::open(&path)?;
+        store.conn().execute_batch(
+            "ALTER TABLE task_runs DROP COLUMN retire_pending;
+             UPDATE task_runs SET gate_sha = 'gated-head', review_cap_extra = 1;
+             PRAGMA user_version = 11;",
+        )?;
+    }
+    let store = Store::open(&path)?;
+    assert_eq!(
+        store.task_run("abc")?,
+        Some(TaskRun {
+            gate_sha: Some("gated-head".into()),
+            review_cap_extra: 1,
+            ..row
+        })
+    );
+    Ok(())
 }
 
 #[test]
@@ -185,6 +236,9 @@ fn new_columns_round_trip_and_cas() -> anyhow::Result<()> {
     row.docs_done = true;
     row.review_ref = Some(".agents/reviews/abc-1.md@0123456789ab".into());
     row.branch_entry = Some("repo/abc".into());
+    row.retire_pending = Some("t2".into());
+    row.gate_sha = Some("gated-head".into());
+    row.review_cap_extra = 1;
     store.insert_task_run(&row)?;
     assert_eq!(store.task_run("abc")?, Some(row.clone()));
 
@@ -194,6 +248,9 @@ fn new_columns_round_trip_and_cas() -> anyhow::Result<()> {
     changed.docs_done = false;
     changed.review_ref = Some(".agents/reviews/abc-2.md@abcdef012345".into());
     changed.branch_entry = Some("repo/other".into());
+    changed.retire_pending = None;
+    changed.gate_sha = Some("regated-head".into());
+    changed.review_cap_extra = 2;
     assert!(store.cas_task_run(&changed, "queued")?);
     assert_eq!(store.task_run("abc")?, Some(changed));
     Ok(())

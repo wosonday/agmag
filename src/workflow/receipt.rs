@@ -19,7 +19,7 @@ pub struct AuditReceipt {
 
 impl AuditReceipt {
     /// Export only: readiness always reads the store, never this worker-writable file.
-    pub fn export(&self, repo: &Path) -> Result<()> {
+    pub fn export(&self, repo: &Path, head: &str) -> Result<()> {
         ensure!(
             super::valid_task_id(&self.task_id),
             "invalid receipt task_id"
@@ -27,7 +27,13 @@ impl AuditReceipt {
         let dir = repo.join(".agents/.runtime/audit");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.json", self.task_id));
-        std::fs::write(&path, serde_json::to_vec_pretty(self)?)
+        let mut receipt = serde_json::to_value(self)?;
+        receipt["gate_sha"] = self.head_sha.as_str().into();
+        if head != self.head_sha {
+            receipt["head_sha"] = head.into();
+            receipt["gate_scope"] = ".agents/-only diff".into();
+        }
+        std::fs::write(&path, serde_json::to_vec_pretty(&receipt)?)
             .with_context(|| format!("write audit receipt {}", path.display()))
     }
 }

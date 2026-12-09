@@ -228,6 +228,19 @@ fn spawn_wait_max_min_defaults_and_accepts_one() {
 }
 
 #[test]
+fn block_on_stale_quota_defaults_false_and_parses_true() {
+    assert!(!Config::builtin().policy.block_on_stale_quota);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for text in ["", "[policy]\nmax_workers = 2\n"] {
+        std::fs::write(&path, text).unwrap();
+        assert!(!Config::load(&path).unwrap().policy.block_on_stale_quota);
+    }
+    std::fs::write(&path, "[policy]\nblock_on_stale_quota = true\n").unwrap();
+    assert!(Config::load(&path).unwrap().policy.block_on_stale_quota);
+}
+
+#[test]
 fn policy_defaults() {
     let p = Config::builtin().policy;
     assert_eq!(

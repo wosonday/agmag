@@ -52,15 +52,21 @@ pub fn task_tokens(store: &Store, task: &str) -> Result<u64> {
     Ok(n.max(0) as u64)
 }
 
-/// % ĐÃ DÙNG của gói (đơn vị của ngân sách `provider:`). Cửa sổ đã reset mà chưa có số mới → 0,
-/// để số cũ (vd 96%) không tiếp tục kích hoạt ngưỡng sau khi hạn mức đã đầy lại.
-pub fn provider_percent(
+#[derive(Debug, PartialEq)]
+pub enum ProviderQuota {
+    Fresh(f64),
+    Stale,
+    Missing,
+}
+
+/// Read the current provider quota. A fresh reading for a reset window counts as 0% used.
+pub fn provider_quota(
     store: &Store,
     cfg: &Config,
     provider: &str,
     window: u32,
     now_ms: i64,
-) -> Result<Option<f64>> {
+) -> Result<ProviderQuota> {
     let row: Option<(f64, i64, i64)> = store
         .conn()
         .query_row(
@@ -70,16 +76,32 @@ pub fn provider_percent(
         )
         .optional()?;
     let Some((used, resets_at_s, observed_ms)) = row else {
-        return Ok(None);
+        return Ok(ProviderQuota::Missing);
     };
     if crate::report::quota_is_stale(store, cfg, provider, observed_ms, now_ms) {
-        return Ok(None);
+        return Ok(ProviderQuota::Stale);
     }
-    Ok(Some(crate::report::effective_used_percent(
+    Ok(ProviderQuota::Fresh(crate::report::effective_used_percent(
         used,
         resets_at_s,
         now_ms / 1000,
     )))
+}
+
+/// Return the percent used for a fresh provider quota reading.
+pub fn provider_percent(
+    store: &Store,
+    cfg: &Config,
+    provider: &str,
+    window: u32,
+    now_ms: i64,
+) -> Result<Option<f64>> {
+    Ok(
+        match provider_quota(store, cfg, provider, window, now_ms)? {
+            ProviderQuota::Fresh(used) => Some(used),
+            ProviderQuota::Stale | ProviderQuota::Missing => None,
+        },
+    )
 }
 
 /// Giá trị hiện tại của một ngân sách; None nếu chưa có số liệu.
@@ -144,7 +166,31 @@ pub fn provider_budget_exceeded(
     Ok(None)
 }
 
-/// Return the reason to refuse a spawn when a mapped provider reaches a hard block limit.
+/// Return a stable block reason for the first budget with stale or missing quota.
+pub fn provider_quota_unknown(
+    store: &Store,
+    cfg: &Config,
+    provider: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    for b in store.budgets()?.into_iter().filter(|b| b.action == "block") {
+        if let Some((p, window)) = provider_budget_scope(&b.scope)
+            && p == provider
+            && matches!(
+                provider_quota(store, cfg, p, window, now_ms)?,
+                ProviderQuota::Stale | ProviderQuota::Missing
+            )
+        {
+            return Ok(Some(format!(
+                "provider budget {}: quota data is stale or missing and [policy].block_on_stale_quota is on",
+                b.scope
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Return the reason a mapped provider budget blocks a template spawn.
 pub fn spawn_blocked_by_provider(
     store: &Store,
     cfg: &Config,
@@ -158,8 +204,11 @@ pub fn spawn_blocked_by_provider(
     else {
         return Ok(None);
     };
-    Ok(provider_budget_exceeded(store, cfg, provider, now_ms)?
-        .map(|reason| format!("{reason} (template {template} is blocked)")))
+    let mut reason = provider_budget_exceeded(store, cfg, provider, now_ms)?;
+    if reason.is_none() && cfg.policy.block_on_stale_quota {
+        reason = provider_quota_unknown(store, cfg, provider, now_ms)?;
+    }
+    Ok(reason.map(|reason| format!("{reason} (template {template} is blocked)")))
 }
 
 /// Return the provider budget block for a managed Claude Code or Codex successor.

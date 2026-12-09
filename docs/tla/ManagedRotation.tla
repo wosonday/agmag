@@ -1,25 +1,29 @@
 ------------------------- MODULE ManagedRotation --------------------------
 EXTENDS Integers, FiniteSets
 
-\* Bounded diagnosis of src/rotation.rs, not a proposed production fix.
-\* StartMode = current splits the SELECT/INSERT; atomic is a diagnostic control.
+\* Fixed 0.10.3 protocol; current/unchecked start modes are mutations.
 CONSTANTS Deadline, StartMode, StableEnvironment,
           MUT_KILL_INTERACTIVE, MUT_SKIP_HANDOFF,
-          MUT_REOPEN_ON_RECOVERY, MUT_NO_LINK_TIMEOUT
+          MUT_REOPEN_ON_RECOVERY, MUT_NO_LINK_TIMEOUT,
+          Mutation
 
 Apps == {"opencode", "claude", "codex"}
 Ids == {1, 2}
 Auto == 1
 Active == {"pending", "requested", "handoff_ready", "spawning", "awaiting_link"}
-Outcomes == {"done", "failed", "needs_attention"}
+Outcomes == {"done", "failed", "needs_attention"} \cup
+            (IF Mutation = "exclude_cancelled" THEN {} ELSE {"cancelled"})
 Files == {"missing", "wrong_id", "ready"}
 NoIO == [id |-> 0, step |-> "idle"]
 EmptyRow == [state |-> "absent", age |-> 0, handoff |-> "missing",
              newTurn |-> FALSE, verified |-> FALSE, earlyOpen |-> FALSE,
-             opens |-> 0, successor |-> "absent", linked |-> FALSE]
+             opens |-> 0, successor |-> "absent", linked |-> FALSE,
+             warnings |-> 0, missedWarning |-> FALSE, spawnTimedOut |-> FALSE]
 
-VARIABLES source, rows, approved, blocked, io, crashed, recover
-vars == <<source, rows, approved, blocked, io, crashed, recover>>
+VARIABLES source, rows, approved, blocked, io, crashed, recover,
+          providerBlocked, busySeen, providerSeen
+vars == <<source, rows, approved, blocked, io, crashed, recover,
+          providerBlocked, busySeen, providerSeen>>
 Interactive == source.app \in {"claude", "codex"}
 Live == source.life = "live"
 Eligible == Live /\ source.eligible /\ ~source.handedOff
@@ -34,6 +38,9 @@ Init ==
     /\ io = NoIO
     /\ crashed = FALSE
     /\ recover = 0
+    /\ providerBlocked = FALSE
+    /\ busySeen = FALSE
+    /\ providerSeen = FALSE
 
 CanStart(r) ==
     /\ Eligible
@@ -45,38 +52,46 @@ CanStart(r) ==
             /\ rows[other].state \notin Active
             /\ r = Auto => rows[other].state \notin {"failed", "needs_attention"}
 
-\* start reads busy separately from INSERT. Atomic and unchecked are controls.
+\* Mutation: restore the pre-0.10.3 check/insert split.
 CheckStart(r) ==
     /\ StartMode = "current"
     /\ CanStart(r)
     /\ approved' = approved \cup {r}
-    /\ UNCHANGED <<source, rows, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<source, rows, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 InsertStart(r) ==
     /\ IF StartMode = "current" THEN r \in approved ELSE CanStart(r)
     /\ rows' = [rows EXCEPT ![r].state = "pending"]
     /\ approved' = approved \ {r}
-    /\ UNCHANGED <<source, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<source, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 UserOpens ==
     /\ source.life = "absent"
     /\ source' = [source EXCEPT !.life = "live"]
-    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 UserCloses ==
     /\ Live
     /\ source' = [source EXCEPT !.life = "closed"]
-    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 UserClosesSuccessor(r) ==
     /\ rows[r].successor = "live"
     /\ rows' = [rows EXCEPT ![r].successor = "closed"]
-    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 AgentBusy ==
     /\ ~StableEnvironment /\ Live /\ source.idle
+    /\ ~busySeen
     /\ source' = [source EXCEPT !.idle = FALSE]
-    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover>>
+    /\ busySeen' = TRUE
+    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover,
+                  providerBlocked, providerSeen>>
 
 AgentIdle ==
     /\ Live
@@ -84,35 +99,55 @@ AgentIdle ==
     /\ rows' = [r \in Ids |-> IF rows[r].state = "requested"
                                 THEN [rows[r] EXCEPT !.newTurn = TRUE]
                                 ELSE rows[r]]
-    /\ UNCHANGED <<approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 WriteHandoff(r) ==
     /\ Live /\ rows[r].state = "requested"
     /\ \E file \in (IF Interactive THEN Files ELSE {"missing", "ready"}):
         rows' = [rows EXCEPT ![r].handoff = file]
-    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 ContextDrops ==
     /\ ~StableEnvironment /\ Interactive /\ Live /\ source.high
     /\ source' = [source EXCEPT !.high = FALSE]
-    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<rows, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 HealthChanges ==
     /\ ~StableEnvironment
     /\ blocked' = ~blocked
-    /\ UNCHANGED <<source, rows, approved, io, crashed, recover>>
+    /\ UNCHANGED <<source, rows, approved, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
+
+\* One finite provider-block episode; separate from machine-health pressure.
+ProviderBlock ==
+    /\ ~StableEnvironment /\ ~providerSeen
+    /\ providerBlocked' = TRUE
+    /\ providerSeen' = TRUE
+    /\ UNCHANGED <<source, rows, approved, blocked, io, crashed, recover, busySeen>>
+
+ProviderUnblock ==
+    /\ providerBlocked
+    /\ providerBlocked' = FALSE
+    /\ UNCHANGED <<source, rows, approved, blocked, io, crashed, recover,
+                  busySeen, providerSeen>>
 
 LinkSuccessor(r) ==
     /\ rows[r].state = "awaiting_link" /\ rows[r].successor = "live"
     /\ rows' = [rows EXCEPT ![r].linked = TRUE]
-    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 Clock ==
     /\ rows' = [r \in Ids |->
-         IF rows[r].state \in {"requested", "awaiting_link"} /\ rows[r].age < Deadline
+         IF rows[r].state \in {"pending", "requested", "handoff_ready", "awaiting_link"}
+            /\ rows[r].age < 2 * Deadline
             THEN [rows[r] EXCEPT !.age = @ + 1]
             ELSE rows[r]]
-    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover>>
+    /\ UNCHANGED <<source, approved, blocked, io, crashed, recover,
+                  providerBlocked, busySeen, providerSeen>>
 
 Crash ==
     /\ ~crashed
@@ -120,7 +155,7 @@ Crash ==
     /\ recover' = io.id
     /\ approved' = approved \ {Auto}
     /\ crashed' = TRUE
-    /\ UNCHANGED <<source, rows, blocked>>
+    /\ UNCHANGED <<source, rows, blocked, providerBlocked, busySeen, providerSeen>>
 
 SetState(r, s) == rows' = [rows EXCEPT ![r].state = s, ![r].age = 0]
 
@@ -128,8 +163,13 @@ Pending(r) ==
     /\ rows[r].state = "pending"
     /\ IF ~Eligible THEN SetState(r, "failed")
         ELSE IF Interactive /\ r = Auto /\ ~source.high THEN SetState(r, "cancelled")
-        ELSE /\ source.idle
-             /\ Interactive => ~blocked
+        ELSE IF ~source.idle THEN
+             rows' = [rows EXCEPT
+                 ![r].warnings = IF rows[r].age >= Deadline
+                                    /\ Mutation # "no_warning" THEN 1 ELSE @,
+                 ![r].missedWarning = rows[r].age >= Deadline
+                                      /\ Mutation = "no_warning"]
+        ELSE /\ Interactive => ~providerBlocked
              /\ SetState(r, "requested")
     /\ UNCHANGED <<source, io>>
 
@@ -148,25 +188,37 @@ Requested(r) ==
                  THEN rows' = [rows EXCEPT ![r].state = "handoff_ready",
                                            ![r].age = 0,
                                            ![r].verified = InteractiveReady(r)]
-                 ELSE /\ ~Live \/ rows[r].age = Deadline
+                  ELSE /\ ~Live \/ rows[r].age >= Deadline
                       /\ SetState(r, "failed")
            /\ UNCHANGED <<source, io>>
-       ELSE IF OpenCodeReady(r) THEN
-           /\ ~blocked
-           /\ source' = [source EXCEPT !.life = "closed"]
-           /\ io' = [id |-> r, step |-> "run"]
-           /\ rows' = [rows EXCEPT ![r].verified = TRUE]
+        ELSE IF OpenCodeReady(r) THEN
+          IF blocked THEN
+            /\ rows[r].age >= 2 * Deadline /\ Mutation # "no_opencode_deadline"
+            /\ rows' = [rows EXCEPT ![r].state = "needs_attention",
+                                      ![r].spawnTimedOut = TRUE]
+            /\ UNCHANGED <<source, io>>
+          ELSE
+            /\ ~blocked
+             /\ source' = [source EXCEPT !.life = "closed"]
+             /\ io' = [id |-> r, step |-> "run"]
+             /\ rows' = [rows EXCEPT ![r].verified = TRUE]
        ELSE
-           /\ ~Live \/ rows[r].age = Deadline
+            /\ ~Live \/ rows[r].age >= Deadline
            /\ SetState(r, "failed")
            /\ UNCHANGED <<source, io>>
 
 BeginInteractive(r) ==
     /\ rows[r].state = "handoff_ready"
-    /\ ~blocked
-    /\ SetState(r, "spawning")
-    /\ io' = [id |-> r, step |-> "run"]
-    /\ source' = IF MUT_KILL_INTERACTIVE /\ Live
+    /\ ~providerBlocked
+    /\ IF blocked THEN
+          /\ rows[r].age >= Deadline /\ Mutation # "no_interactive_deadline"
+          /\ rows' = [rows EXCEPT ![r].state = "needs_attention",
+                                    ![r].spawnTimedOut = TRUE]
+          /\ UNCHANGED <<source, io>>
+       ELSE
+         /\ SetState(r, "spawning")
+         /\ io' = [id |-> r, step |-> "run"]
+         /\ source' = IF MUT_KILL_INTERACTIVE /\ Live
                     THEN [source EXCEPT !.life = "closed", !.killed = TRUE]
                     ELSE source
 
@@ -205,13 +257,13 @@ AwaitLink(r) ==
            /\ SetState(r, "done")
            /\ source' = [source EXCEPT !.handedOff = TRUE]
        ELSE
-           /\ ~MUT_NO_LINK_TIMEOUT /\ rows[r].age = Deadline
+            /\ ~MUT_NO_LINK_TIMEOUT /\ rows[r].age >= Deadline
            /\ SetState(r, "needs_attention")
            /\ UNCHANGED source
     /\ UNCHANGED io
 
 Tick(r) ==
-    /\ UNCHANGED <<approved, blocked, crashed>>
+    /\ UNCHANGED <<approved, blocked, crashed, providerBlocked, busySeen, providerSeen>>
     /\ IF recover # 0 THEN Recover(r)
        ELSE /\ UNCHANGED recover
             /\ IF io.id = 0
@@ -221,18 +273,24 @@ Tick(r) ==
 
 Next ==
     \/ UserOpens \/ UserCloses \/ AgentBusy \/ AgentIdle
-    \/ ContextDrops \/ HealthChanges \/ Crash \/ Clock
+    \/ ContextDrops \/ HealthChanges \/ ProviderBlock \/ ProviderUnblock \/ Crash \/ Clock
     \/ \E r \in Ids:
         CheckStart(r) \/ InsertStart(r) \/ Tick(r) \/ WriteHandoff(r)
         \/ LinkSuccessor(r) \/ UserClosesSuccessor(r)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Clock) /\ \A r \in Ids: WF_vars(Tick(r))
+        /\ (Mutation # "no_idle_fairness" => WF_vars(AgentIdle))
+        /\ (Mutation # "no_provider_fairness" => WF_vars(ProviderUnblock))
 
 \* killed abstracts either forbidden destructive operation: kill or interrupt.
 NeverKillInteractive == ~(Interactive /\ source.killed)
 OneRotationPerTerminal == Cardinality({r \in Ids : rows[r].state \in Active}) <= 1
 SuccessorAfterHandoff == \A r \in Ids: ~rows[r].earlyOpen
 NoOrphanAfterCrash == \A r \in Ids: rows[r].opens <= 1
+BusyPendingWarns == \A r \in Ids:
+    ~rows[r].missedWarning /\ rows[r].warnings \in 0..1
+SpawnTimeoutKeepsSource == \A r \in Ids:
+    rows[r].spawnTimedOut => ~source.killed /\ rows[r].opens = 0
 CrashRecoveryCompletes == \A r \in Ids: (recover = r) ~> (recover # r)
 RotationsFinish == \A r \in Ids: (rows[r].state \in Active) ~> (rows[r].state \in Outcomes)
 

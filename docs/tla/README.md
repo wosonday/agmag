@@ -252,15 +252,15 @@ for name, timeouts, mutation, invariants, properties, expected in checks:
 
 ## Managed rotation
 
-`ManagedRotation.tla` diagnoses `src/rotation.rs`; it does not change the
-rotation protocol. `ManagedRotation.cfg` intentionally reports
-`OneRotationPerTerminal` violated. Run it with the Java/TLC setup above:
+`ManagedRotation.tla` checks the fixed 0.10.3 `src/rotation.rs` protocol.
+The default configuration checks all safety and liveness properties.
+Run it with the Java/TLC setup above:
 
 ```bash
 java -Xmx2g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers 1 \
   -noGenerateSpecTE -metadir "$LOCALAPPDATA/Temp/opencode/rotation-base-states" \
   -config ManagedRotation.cfg ManagedRotation.tla
-cargo test --offline --test rotation_test rotation_cex_
+cargo test --offline --test rotation_test
 ```
 
 ### Mapping and bounds
@@ -269,13 +269,11 @@ cargo test --offline --test rotation_test rotation_cex_
   `codex`; two rotation IDs (automatic and manual), each used once.
   `eligible` abstracts `rotatable*`, management, role/task and valid launch
   metadata. The user can open/close the source or close a successor.
-- Rows retain the code's states, including `cancelled`. The requested
-  `RotationsFinish` deliberately accepts only `done`, `failed` and
-  `needs_attention`; accepting cancellation would hide R2.
-- `StartMode = "current"` separates `start`'s busy SELECT and INSERT.
-  A manual caller can interleave with the daemon. `"atomic"` is a
-  **stronger diagnostic control, not today's implementation**;
-  `"unchecked"` removes the busy guard as a mutation.
+- `RotationsFinish` accepts `done`, `failed`, `needs_attention` and
+  `cancelled` (R2's approved contract).
+- `StartMode = "atomic"` models the IMMEDIATE transaction in `start`.
+  `"current"` restores the split SELECT/INSERT race (R1 mutation);
+  `"unchecked"` removes the busy guard entirely.
 - `Tick` is split at durable writes and external spawn calls. Interactive
   spawning persists `spawning` before `hc.run`; restart adopts the labeled
   successor or stops at `needs_attention`, never automatically reopening.
@@ -288,95 +286,130 @@ cargo test --offline --test rotation_test rotation_cex_
   use `is_handoff_ready`. `verified`/`earlyOpen` record validation history,
   not a promise that agents cannot later edit a validated file.
 - `newTurn`, idle/busy and source closure follow the requested-state
-  guards. `blocked` abstracts provider backpressure; the spawn-stage wait
-  also represents equivalent machine-health backpressure. Pending
-  interactive checks provider availability before sending, and ready
-  rotations wait without an overall timeout. Arbitrary DB/I/O errors,
+  guards. `blocked` is machine-health pressure; `providerBlocked` separately
+  models `successor_blocked` / `ProviderBlocked`. An idle interactive row
+  can stay `pending` (or `handoff_ready`) on provider quota/budget. No
+  spawn-wait deadline applies before the machine-health check. Arbitrary DB/I/O errors,
   misclassified/reused terminal addresses, multiple simultaneous daemon
   ticks and full launch/correlation internals are outside this model.
-- `Deadline = 2` abstracts elapsed time *past* each strict `>` timeout;
-  it is not a wall-clock duration. Clock advances requested/link ages,
-  but pending and handoff_ready have no timeout in the implementation.
+- `Deadline = 2` abstracts elapsed time *past* each strict `>` timeout,
+  not wall-clock duration. Pending age triggers one durable busy warning,
+  not a state change. Interactive machine-pressure waits use handoff age;
+  OpenCode uses requested age with handoff + spawn-wait bounds (`2 * Deadline`).
+  Timeouts reach `needs_attention` without killing/interrupting the source.
+  `SpawnTimeoutKeepsSource` checks the timeout action's nondestructive history;
+  a later user close is still allowed.
 - At most one crash prevents an unfair crash loop. DB rows and external
   terminals/files survive; volatile daemon I/O and automatic-start approval
   do not. A separately running manual caller's approval can survive.
   Recovery's observation is abstracted from the durable state and labeled
   external terminal; zero/ambiguous matches stop for attention.
-- Weak fairness covers Clock and each row's Tick, not agent completion,
-  becoming idle or clearing resource pressure. Thus R3–R5 are genuine
-  missing environmental assumptions/timeouts, not evidence that busy
-  agents should be killed. `StableEnvironment = TRUE` keeps the source
-  idle, context high and capacity available to isolate mutations.
+- Weak fairness covers Clock, each row's Tick, `AgentIdle` and
+  `ProviderUnblock`. The two environment assumptions are **a busy agent
+  eventually becomes idle** and **a provider block is eventually lifted**:
+  quota windows reset at `resets_at`; a budget block is lifted by the user.
+  One busy episode and one provider-block episode are allowed per bounded
+  behavior, excluding adversarial endless reblocking that weak fairness
+  alone cannot cure. Machine pressure may change indefinitely; the
+  spawn-wait deadlines require no eventual machine-capacity assumption.
+  `StableEnvironment = TRUE` disables busy/context/provider/health changes.
 
 ### Isolated checks and mutations
 
-Run this standard-library Python recipe from `docs/tla`. Each mutation gets
-its own generated `.cfg`; configs, complete logs and TLC state directories
-stay outside the repository. Exit 12 is an expected safety counterexample;
-13 is an expected liveness counterexample. The two passing controls are
-not claims that today's full protocol passes.
+Run this standard-library Python recipe from `docs/tla`. It checks **both**
+models and their mutations. Each check gets a separate `.cfg`, full log
+and state directory outside the repository. Exit 12 is an expected safety
+counterexample; 13 is an expected liveness counterexample. Exact diagnostic
+assertions reject syntax/tool errors rather than mistaking them for detection.
 
 ```python
 import os
 from pathlib import Path
 import subprocess
-import tempfile
-
-scratch = Path(tempfile.gettempdir()) / "opencode/managed-rotation"
+scratch = Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode/agm-task7"
 scratch.mkdir(parents=True, exist_ok=True)
-atomic = {"StartMode": '"atomic"'}
-stable = {**atomic, "StableEnvironment": "TRUE"}
+# model, name, invariant, temporal property, overrides, expected exit
 checks = [
-    ("current-safe", "NeverKillInteractive SuccessorAfterHandoff NoOrphanAfterCrash", False, {}, 0),
-    ("current-recovery", "CrashRecoveryCompletes", True, {}, 0),
-    ("current-mutex", "OneRotationPerTerminal", False, {}, 12),
-    ("current-finish", "RotationsFinish", True, {}, 13),
-    ("cancelled", "CancelledFinishes", True, atomic, 13),
-    ("pending", "PendingAdvances", True, atomic, 13),
-    ("interactive-block", "InteractiveReadyAdvances", True, atomic, 13),
-    ("opencode-block", "OpenCodeRequestAdvances", True, atomic, 13),
-    ("control", "NeverKillInteractive OneRotationPerTerminal SuccessorAfterHandoff NoOrphanAfterCrash",
-     False, stable, 0),
-    ("control-live", "CrashRecoveryCompletes RotationsFinish", True, stable, 0),
-    ("kill", "NeverKillInteractive", False, {**stable, "MUT_KILL_INTERACTIVE": "TRUE"}, 12),
-    ("duplicate", "OneRotationPerTerminal", False, {**stable, "StartMode": '"unchecked"'}, 12),
-    ("handoff", "SuccessorAfterHandoff", False, {**stable, "MUT_SKIP_HANDOFF": "TRUE"}, 12),
-    ("recovery", "NoOrphanAfterCrash", False, {**stable, "MUT_REOPEN_ON_RECOVERY": "TRUE"}, 12),
-    ("timeout", "RotationsFinish", True, {**stable, "MUT_NO_LINK_TIMEOUT": "TRUE"}, 13),
+    ("WorkflowLifecycle", "workflow", "", "", {}, 0),
+    ("WorkflowLifecycle", "auto-off", "", "", {"AutoResume": '"off"'}, 0),
+    ("WorkflowLifecycle", "regate-off", "", "", {"RegateDocs": "FALSE"}, 0),
+    ("ManagedRotation", "rotation", "", "", {}, 0),
 ]
-for name, properties, temporal, overrides, expected in checks:
-    constants = dict(Deadline="2", StartMode='"current"', StableEnvironment="FALSE",
-                     MUT_KILL_INTERACTIVE="FALSE", MUT_SKIP_HANDOFF="FALSE",
-                     MUT_REOPEN_ON_RECOVERY="FALSE", MUT_NO_LINK_TIMEOUT="FALSE")
-    constants.update(overrides)
+for mutation, invariant, prop in [
+    ("volatile_retire", "NoDoubleSpawn", ""),
+    ("skip_regate", "RegateOutsideAgents", ""),
+    ("resume_cap", "ReviewRoundsBounded", ""),
+    ("round_cap", "ReviewRoundsBounded", ""),
+    ("attention_not_stop", "", "RunsProgressOrAttention"),
+    ("terminal_escape", "TerminalAbsorbing", ""),
+    ("double_spawn", "NoDoubleSpawn", ""),
+    ("unanswered", "AutoResumeOnlyWhenAnswered", ""),
+    ("stall", "", "RunsProgressOrAttention"),
+]:
+    checks.append(("WorkflowLifecycle", mutation, invariant, prop,
+                   {"Mutation": f'"{mutation}"'}, 13 if prop else 12))
+for name, invariant, prop, overrides in [
+    ("split-start", "OneRotationPerTerminal", "", {"StartMode": '"current"'}),
+    ("exclude_cancelled", "", "CancelledFinishes", {}),
+    ("no_warning", "BusyPendingWarns", "", {}),
+    ("no_idle_fairness", "", "RotationsFinish", {}),
+    ("no_provider_fairness", "", "RotationsFinish", {}),
+    ("no_interactive_deadline", "", "InteractiveReadyAdvances", {}),
+    ("no_opencode_deadline", "", "OpenCodeRequestAdvances", {}),
+    ("kill", "NeverKillInteractive", "", {"MUT_KILL_INTERACTIVE": "TRUE"}),
+    ("handoff", "SuccessorAfterHandoff", "", {"MUT_SKIP_HANDOFF": "TRUE"}),
+    ("recovery", "NoOrphanAfterCrash", "", {"MUT_REOPEN_ON_RECOVERY": "TRUE"}),
+    ("link-timeout", "", "RotationsFinish", {"MUT_NO_LINK_TIMEOUT": "TRUE"}),
+]:
+    if not overrides:
+        overrides = {"Mutation": f'"{name}"'}
+    checks.append(("ManagedRotation", name, invariant, prop, overrides,
+                   13 if prop else 12))
+for model, name, invariant, prop, overrides, expected in checks:
+    base = Path(f"{model}.cfg").read_text()
+    cfg = base
+    for key, value in overrides.items():
+        import re
+        cfg = re.sub(rf"(?m)^(\s*{key} = ).*$", rf"\g<1>{value}", cfg)
+    if expected:
+        cfg = cfg.split("INVARIANTS")[0]
+        if invariant:
+            cfg += f"INVARIANT {invariant}\n"
+        if prop:
+            cfg += f"PROPERTY {prop}\n"
+    # Workflow has CHECK_DEADLOCK at the end of its default config.
+    cfg += "\nCHECK_DEADLOCK FALSE\n" if "CHECK_DEADLOCK" not in cfg else ""
     config = scratch / f"{name}.cfg"
-    config.write_text(
-        "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANTS\n"
-        + "\n".join(f"    {k} = {v}" for k, v in constants.items())
-        + f"\n{'PROPERTIES' if temporal else 'INVARIANTS'}\n    {properties}\n")
+    config.write_text(cfg)
     result = subprocess.run([
         "java", "-Xmx2g", "-XX:+UseParallelGC", "-cp", os.environ["TLA2TOOLS"],
-        "tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-difftrace",
+        "tlc2.TLC", "-workers", "1", "-seed", "1", "-fp", "0",
+        "-noGenerateSpecTE", "-difftrace",
         "-metadir", str(scratch / f"{name}-states"),
-        "-config", str(config), "ManagedRotation.tla",
+        "-config", str(config), f"{model}.tla",
     ], capture_output=True, text=True)
-    (scratch / f"{name}.log").write_text(result.stdout + result.stderr)
-    assert result.returncode == expected, (name, result.returncode)
-    print(name, result.returncode)
+    text = result.stdout + result.stderr
+    (scratch / f"{name}.log").write_text(text)
+    assert result.returncode == expected, (name, text)
+    if expected == 12:
+        assert f"Invariant {invariant} is violated" in text, (name, text)
+    elif expected == 13:
+        assert f"Temporal property {prop} was violated" in text, (name, text)
+    else:
+        assert "Model checking completed. No error has been found." in text, (name, text)
+    print(name, result.returncode,
+          [line for line in text.splitlines() if "distinct states found" in line][-1])
 ```
 
-The five `rotation_cex_*_reproduces` tests first failed assertions of the
-requested guarantees, then were changed to characterize the observed behavior.
 Synthetic mutation failures are sensitivity checks, not production findings.
-See [Managed rotation findings](FINDINGS.md#managed-rotation) for R1–R5.
+See [0.10.3 results](FINDINGS.md#0103-fixes-re-checked) for state counts.
 
 ## Workflow lifecycle
 
-`WorkflowLifecycle.tla` models the workflow engine, not a proposed fix.
-`WorkflowLifecycle.cfg` deliberately checks the literal Task 3 properties;
-it exits 12 on a safety violation. Check properties separately to expose
-L1–L4 rather than letting the first failure mask them. Results and the
-four passing Rust characterizations are in [FINDINGS.md](FINDINGS.md#workflow-lifecycle).
+`WorkflowLifecycle.tla` models the fixed workflow engine. The default
+configuration checks all safety properties and `RunsProgressOrAttention`.
+`needs_attention` and `paused` are user-decision stops, not automatic-resume
+promises. The executable recipe above checks both models.
 
 ### State and source mapping
 
@@ -396,20 +429,25 @@ four passing Rust characterizations are in [FINDINGS.md](FINDINGS.md#workflow-li
   Instance 0 is normal; instance 1 distinguishes the duplicate spawned by
   the adoption mutant after a crash.
 - `Crash` can happen between any actions, once per behavior: it clears
-  volatile `pc`, gate jobs/results and retirement continuations, retaining DB rows,
+  volatile `pc` and gate jobs/results, retaining DB rows and durable retirement intents,
   messages and the external host. Gates restart on the next tick. Host state
   survives independently of daemon memory and is rediscovered through `hc ls`.
-- `Report`, `GateResult`, `HeadCommit`, `Answer`, `Resume`, and `Cancel`
+- `Report`, `GateResult`, `HeadCommit`, `Answer`, `Resume`, `ResumeExtra`, and `Cancel`
   represent the external inputs. `head` is a logical revision; `gated`
-  records the last actual gate pass, **not** `TaskRun.head_sha`, which
-  `finalize_ready` can overwrite without a new gate.
+  records `gate_sha`, the last actual gate pass. `head_sha` records the
+  receipt HEAD and is updated separately when finalizing.
 - `StageTick` maps worker reports to gate, reviewer PASS to docs (or
   `regate_review` for a code-changing HEAD), reviewer FAIL to feedback/cap,
   and docs completion to `finish_docs`. Both review and docs use the
-  `.agents/`-only exemption in `head_moved`. `docsDone` prevents a second
+  `.agents/`-only exemption in `head_moved`, regardless of `RegateDocs`.
+  `outside` accumulates changes since the last gate, not just the last commit.
+  `docsDone` prevents a second
   review/docs cycle after the docs gate. Stage transitions first save the
-  DB state; a separate `RetireTick` removes the old stage terminal.
-  A crash in between loses that continuation, exposing L4.
+  DB state and `retiring` (`retire_pending`) atomically; a separate
+  `RetireTick` drains it before any further advance, including after restart.
+  Retirement abstracts successful OpenCode retirement. Interactive manual
+  retirement/inbox reconciliation is covered by Rust tests, not a claim
+  that live interactive reviewers are automatically killed.
   A gate failure abstracts the
   eventual retry/escalation stop as `needs_attention`.
 - A missing report abstracts the eventual stage timeout; a pending gate
@@ -421,109 +459,34 @@ four passing Rust characterizations are in [FINDINGS.md](FINDINGS.md#workflow-li
   The model assumes the paused terminal remains live and unblocked;
   Rust's additional terminal/message freshness guards are covered by
   existing integration tests, not proved by this abstraction.
+- Review failures stop at `MaxReviewRounds + extra`. Ordinary `Resume`
+  cannot override a cap stop; only the user action `ResumeExtra` grants
+  one extra round. Non-cap stops need no extra grant.
 
 Bounds: one run in the checked config (the model accepts a `Runs` set),
 three roles, `max_review_rounds = 2`, at most one manual resume, one daemon
 crash, one reviewer commit and one docs commit (logical HEAD 0..2).
-Review round 3 is retained so the cap violation is not pruned away.
-Spawns use reliable host listing; retirement succeeds if its continuation
-runs. Spawn sequences are checked in 0..12, without pruning overflow states.
+Review round 3 is retained to exercise the explicit grant and cap mutations.
+Spawns use reliable host listing; retirement succeeds when drained.
+Spawn sequences are checked in 0..12, without pruning overflow states.
 The model does not cover concurrent daemons, provider/host failures,
 terminal-name collisions, arbitrary DB/I/O errors, HEAD movement *during*
 a gate, config changes, resubmission of terminal runs, or unbounded crashes.
 There is no production-code correctness proof beyond these bounds.
 
-### Reproduce isolated checks and mutations
-
-Run this standard-library Python recipe from `docs/tla`, with `TLA2TOOLS`
-set as above. It keeps one separate override config and complete log per
-check outside the repository and asserts both exit status and the named
-diagnostic. Exit 0 is a completed check, 12 is an invariant violation, and
-13 is a temporal counterexample.
-
-```python
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-
-scratch = Path(tempfile.gettempdir()) / "opencode/workflow-lifecycle"
-scratch.mkdir(parents=True, exist_ok=True)
-base = Path("WorkflowLifecycle.cfg").read_text().split("INVARIANTS")[0]
-defenses = ("TerminalAbsorbing "
-            "AutoResumeOnlyWhenAnswered RegateOutsideAgents")
-# name, mutation, invariants, temporal property, constraint, expected exit
-checks = [
-    ("defenses", "none", defenses, "RunsProgressOrAttention", "", 0),
-    ("spawn", "none", "NoDoubleSpawn", "", "", 12),
-    ("docs", "none", "RegateAfterDocs", "", "", 12),
-    ("rounds", "none", "ReviewRoundsBounded", "", "", 12),
-    ("progress", "none", "", "RunsProgress", "", 13),
-    ("terminal-mut", "terminal_escape", "TerminalAbsorbing", "", "", 12),
-    ("spawn-mut", "double_spawn", "NoDoubleSpawn", "", "", 12),
-    ("answer-mut", "unanswered", "AutoResumeOnlyWhenAnswered", "", "", 12),
-    ("docs-mut", "skip_regate", "RegateOutsideAgents", "", "", 12),
-    ("rounds-mut", "round_cap", "ReviewRoundsBounded", "", "", 12),
-    ("progress-mut", "stall", "", "RunsProgressOrAttention", "", 13),
-    ("progress-literal-mut", "stall", "", "RunsProgress", "", 13),
-    ("off", "none", defenses, "RunsProgressOrAttention", "", 0),
-    ("no-regate", "none", defenses, "RunsProgressOrAttention", "", 0),
-    ("docs-outside", "none", "RegateAfterDocs", "", "OutsideDocsOnly", 0),
-    ("docs-outside-mut", "skip_regate", "RegateAfterDocs", "",
-     "OutsideDocsOnly", 12),
-    ("rounds-no-resume", "none", "ReviewRoundsBounded", "", "NoManualResume", 0),
-    ("rounds-no-resume-mut", "round_cap", "ReviewRoundsBounded", "",
-     "NoManualResume", 12),
-    ("spawn-safe-retire", "none", "NoDoubleSpawn", "", "", 0),
-    ("spawn-safe-retire-mut", "double_spawn", "NoDoubleSpawn", "", "", 12),
-]
-for name, mutation, invariants, prop, constraint, expected in checks:
-    cfg = base.replace('Mutation = "none"', f'Mutation = "{mutation}"')
-    if name == "off":
-        cfg = cfg.replace('AutoResume = "answered"', 'AutoResume = "off"')
-    if name == "no-regate":
-        cfg = cfg.replace("RegateDocs = TRUE", "RegateDocs = FALSE")
-    cfg += f"INVARIANTS TypeOK {invariants}\nCHECK_DEADLOCK FALSE\n"
-    if prop:
-        cfg += f"PROPERTY {prop}\n"
-    if constraint:
-        cfg += f"CONSTRAINT {constraint}\n"
-    if name.startswith("spawn-safe-retire"):
-        cfg += "ACTION_CONSTRAINT NoRetirementCrash\n"
-    config = scratch / f"{name}.cfg"
-    config.write_text(cfg)
-    result = subprocess.run([
-        "java", "-Xmx2g", "-XX:+UseParallelGC", "-cp", os.environ["TLA2TOOLS"],
-        "tlc2.TLC", "-workers", "1", "-seed", "1", "-fp", "0",
-        "-noGenerateSpecTE", "-difftrace",
-        "-metadir", str(scratch / f"{name}-states"),
-        "-config", str(config), "WorkflowLifecycle.tla",
-    ], capture_output=True, text=True)
-    text = result.stdout + result.stderr
-    (scratch / f"{name}.log").write_text(text)
-    assert result.returncode == expected, (name, text)
-    if expected == 12:
-        assert f"Invariant {invariants} is violated" in text, (name, text)
-    elif expected == 13:
-        assert f"Temporal property {prop} was violated" in text, (name, text)
-    print(name, result.returncode)
-```
-
-The constrained docs/round/spawn checks isolate sensitivity to a *removed*
-defense: their unmutated counterparts pass. These constraints are diagnostic,
-not assumptions in the default model or a way to dismiss L1/L2/L4.
-`NoRetirementCrash` permits crashes at all other boundaries, including
-between external spawn and DB adoption.
-`RunsProgressOrAttention` explicitly permits a user-decision stop; its stall
-mutant instead remains in `spawning`. It does not redefine the failing
-literal `RunsProgress` property as a pass.
+### Regression checks
 
 ```bash
-cargo test --offline --test workflow_test lifecycle_cex_
+cargo test --offline --test workflow_test
 ```
 
-Each reproduction first failed the literal desired-property assertion, then
-was changed to assert today's behavior. These are characterization tests,
-not production fixes. Existing tests exercise normal crash adoption,
-answered/off auto-resume, terminal cancel/resume rules, code-changing docs
-regating, and review-cap stopping without a manual override.
+The final characterization tests are now regressions:
+`attention_is_a_user_stop_with_inbox_item` checks a persistent stop and one
+inbox item across restarts; `cancelled_is_a_terminal_outcome` checks stable
+cancellation without external calls. Tasks 1–6 converted the other
+characterizations. No Rust test was removed.
+
+The old `RunsProgress` formula remains available as a historical diagnostic,
+not part of the approved 0.10.3 contract. `RegateAfterDocs` permits
+`.agents/`-only changes; `RegateOutsideAgents` additionally checks receipt HEAD.
+No diagnostic state/action constraints are used in the 0.10.3 default checks.

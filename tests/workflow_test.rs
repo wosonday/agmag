@@ -2799,7 +2799,7 @@ fn resume_other_attention_needs_no_flag() -> Result<()> {
 }
 
 #[test]
-fn lifecycle_cex_attention_does_not_progress_reproduces() -> Result<()> {
+fn attention_is_a_user_stop_with_inbox_item() -> Result<()> {
     let mut f = GateFixture::new("fast", "opencode")?;
     f.cfg.workflow.stage_timeout_min = 1;
     f.now = f.row()?.stage_ms + 60_001;
@@ -2811,6 +2811,11 @@ fn lifecycle_cex_attention_does_not_progress_reproduces() -> Result<()> {
         f.tick()?;
     }
     assert_eq!(f.row()?.state, "needs_attention");
+    let items = f.store.inbox(true)?;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].source, "workflow");
+    assert_eq!(items[0].kind.as_deref(), Some("needs_attention"));
+    assert!(items[0].text.contains("abc"), "{}", items[0].text);
     Ok(())
 }
 

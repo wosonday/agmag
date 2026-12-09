@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.1** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.2** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.11.1
+agm --version                   # agm 0.11.2
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -54,9 +54,11 @@ agm --version                   # agm 0.11.1
 
 > Before upgrading to 0.10.2 with `cargo install`, stop the daemon, TUI, board and every `agm mcp`. The directory locks in agm 0.9/0.10.1 do not interlock with the new file lock; do not run old and new writers together.
 
+> Upgrading to 0.11.2: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. A 0.11.1 daemon has no pid file and holds no `daemon.lock`, so `agm daemon stop` cannot see it: stop it by hand (Ctrl+C in its terminal) before installing 0.11.2. `agm daemon status` shows what the new pid file records.
+
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> The database migrates automatically on first run (rolled back on error). Version 0.11.1 moves to schema v13: the new `lane_receipts` table stores `agm gate run` receipts for manual lanes. The previous schema v12 (introduced in 0.10.3) had added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
+> The database migrates automatically on first run (rolled back on error). Version 0.11.2 stays on schema v13 (introduced in 0.11.1): the `lane_receipts` table stores `agm gate run` receipts for manual lanes. The previous schema v12 (0.10.3) had added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
 
 ## 2. Up and running in 1 minute
 
@@ -113,6 +115,18 @@ hc run --bg --no-parent --name agm-daemon agm daemon
 hc read agm-daemon            # see what it's doing
 hc kill agm-daemon            # stop it
 ```
+
+Since 0.11.2 the daemon also manages its own lifecycle:
+
+```powershell
+agm daemon --bg [--interval N]   # detached daemon; prints "agm daemon started (pid N, log <path>)"
+agm daemon status                # running with pid/version, or not running (stale pid file reported)
+agm daemon stop [--timeout 30]   # asks the daemon to stop, then forces it if needed
+```
+
+`stop` writes `daemon.stop`; the daemon checks it at every loop boundary and before each sleep, finishes the current tick, removes its pid and stop files, and exits 0. If the lock is still held after `--timeout` (default 30 s), `stop` terminates the process tree only when the pid file's `start_time` matches the live process **and** the executable's file name is `agm` or `agm.exe`; otherwise it refuses with exit 1 and kills nothing. In-flight gates behave exactly as after Ctrl+C: the workflow engine recovers on the next start.
+
+Files in `AGM_HOME` (default `~/.agmag/`): `daemon.lock` (held for the daemon's whole life), `daemon.pid` (JSON `{pid, start_time, started_ms, version}`), `daemon.stop` (the stop request) and `daemon.log` (stdout/stderr of `--bg`). Exactly one daemon runs: a second `--bg` is refused, a foreground `agm daemon` while a background one runs is refused, and `--replay` takes no lock. `stop` and `--bg` are interactive-user commands only - headless runs (`AGM_RUN_ID`) and terminals with role `worker` are refused; `status` is read-only and allowed for everyone. A stale `daemon.pid` left by a crashed daemon is reported by `status` and makes `stop` kill nothing, while `--bg` starts normally because the lock is free.
 
 Then open the dashboard in a herdr pane:
 
@@ -295,7 +309,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits). `--grep` patterns of 3+ characters use the FTS5 trigram index and match case-insensitively across Unicode; shorter patterns use `LIKE` as before |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Scan Codex/Claude/agy/OpenCode logs now (view commands scan automatically) |
-| `agm daemon [--interval 10] [--replay <file>]` | Background: hc events, log scanning, terminal↔session matching, budgets, rotation (`--replay`: load events from a file, for debugging) |
+| `agm daemon [--interval 10] [--replay <file>]` · `agm daemon --bg [--interval N]` · `agm daemon status` · `agm daemon stop [--timeout 30]` | Background: hc events, log scanning, terminal↔session matching, budgets, rotation (`--replay`: load events from a file, for debugging; takes no lock). `--bg`: detached daemon with stdout/stderr in `daemon.log`; `status`: running or not, plus a stale pid file; `stop`: graceful stop request, then a verified forced stop after the timeout. `stop` and `--bg` are user-only; `status` is read-only. See [section 4](#4-background-daemon-and-dashboard) |
 | `agm sys` | Live machine load: CPU % with a grid of **every logical core** (`#0 ██████▏░ 76%`, busiest core and idle count on the CPU line), RAM (and swap), every disk (used/free, read/write per second) and each agent's **process tree** (`claude-code`, `codex`, `opencode`, `agy`; desktop apps as `claude-app`, `codex-app`, `agy-app`): process count, RAM, % of machine CPU, plus a **Σ SUM** row. Colored report in three sections (MACHINE · DISKS · AGENTS) opening with a load verdict: green `● OK` (room for more workers), yellow `● BUSY` (CPU or RAM ≥ 60%), red `● HIGH LOAD` (≥ 85%, hold off spawning) and `⚠ <disk> nearly full` at 90%. Each agent keeps its TERMINALS color and gets a RAM-share bar. Takes about 1–1.5 s (CPU % needs two readings, plus a scan of the process table); nothing is stored. `--json` for agents, `NO_COLOR=1` for plain text. `--check` prints `ok` / `ok (warn: …)` / `busy: …`: exit code **0** (warnings included) or **7** when busy; `--samples N` overrides the CPU sample count for one check (CPU is advisory) |
 | `agm tui [--refresh 2]` | Dashboard. The header always shows `cpu · ram · fullest disk` (green < 60%, yellow < 85%, red); `view system` adds the full SYSTEM section, with one colored column per core (`┊ cores ▆▃▆▅▅▅`) |
 | `agm ps [--all]` | herdr-core terminals known to agm |
@@ -311,7 +325,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
 | `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; built-in skills show `(built-in)`, and shadowed skills and warnings are reported |
 | `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); built-ins are materialized under `AGM_HOME/skills/builtin-0.8.0`; unknown names fail |
-| `agm mcp [--role R]` | MCP server over stdio: 10 tools for unrestricted callers, or 3 tools (`agm_send`, `agm_quota`, `agm_branch_get`) plus `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
+| `agm mcp [--role R] [--skills a,b]` | MCP server over stdio: 10 tools for unrestricted callers, or 3 tools (`agm_send`, `agm_quota`, `agm_branch_get`) plus `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
 | `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Kill / interrupt — Codex, Claude, unknown apps: **you only**, always requires typing `y` (`--yes` doesn't apply) |
 | `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Enable/disable rotation management for a hand-opened Claude Code or Codex session |
 | `agm rotate <t> [--yes]` | Rotate now: OpenCode worker (hand-off + kill + respawn) or a managed Claude/Codex session (hand-off + new session, old one is **not** killed) |
@@ -322,6 +336,12 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm link <t> <session>` | Manually pair terminal ↔ session when agm isn't sure |
 | `agm ask [--model gemini-pro-orchestrator-argon] [--timeout 300] <question>` | One-shot agy question (read-only, runs in a temp dir outside the repo), tokens recorded |
 | `agm hook install` · `agm hook statusline` | Install / run the Claude Code statusline hook |
+
+**Scoped skills (0.11.2).** `agm mcp --skills a,b` serves exactly those names on every endpoint (`resources/list`, `skill://index.json`, `resources/read`, `prompts/list`, `prompts/get`), plus `agm-worker-protocol` when the effective role is restricted. An unlisted skill answers exactly like an unknown skill (fail closed); a listed name that is not in the catalog exits 2; without the flag nothing changes.
+
+**Brief skill ceiling (0.11.2).** `[workflow].max_brief_skills` (default 3, must be >= 1) makes `validate_brief` reject a `skills:` line with more entries; `skills: none` and an empty line count as 0. It applies in strict and non-strict mode alike, with no justification field.
+
+**One bypass rule (0.11.2).** Worker and reviewer briefs carry the single line: Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them. The docs brief no longer repeats it, the worker skill points to the gate, and the reviewer skill points to the brief instead of copying the review-class list.
 
 The workflow guard and `agm gate run` protect the entire `.mypy.ini` and `pyrightconfig.json` files.
 
@@ -456,6 +476,7 @@ gate_allow = []                    # additional full gate commands agents may su
 block_lint_bypass = true           # check lint suppressions, lint/CI config and protected paths before running the gate
 require_commit_prefix = false      # with block_lint_bypass, require <task ID>: and exempt .agents/-only commits
 strict_brief = false               # require all 12 harness brief fields at submit
+max_brief_skills = 3               # ceiling for the brief `skills:` line (>= 1; none/empty = 0)
 retire_workers = true
 max_review_rounds = 2              # CHƯA ĐẠT verdicts before needs_attention (>= 1)
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
@@ -537,7 +558,9 @@ Since 0.11.1, `scripts/agm-run.sh` picks its gates from marker files at the work
 | `package.json` | node | `<pm> run verify` when `scripts.verify` exists; otherwise `<pm> run lint`, `<pm> run typecheck` (only when present) and `<pm> test`. `<pm>` is `pnpm` with `pnpm-lock.yaml`, `yarn` with `yarn.lock`, else `npm` |
 | `go.mod` | go | `test -z "$(gofmt -l .)"` (must print nothing), `go vet ./...`, `go test ./...` |
 
-`<PY>` is `AGM_RUN_PYTHON`, else `python3`, else `python`. Every detected language runs in that order and the first failure stops the run, so no commit is kept. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate. Node counts only `it(` / `test(` lines, never `it.only(` / `test.only(`, and the worker prompt lists the detected gates instead of assuming Rust. A missing required Node `lint`/`test` script also fails closed with a message naming it; no gate uses `--if-present`. `agm-run.sh` commits, then runs `agm gate run` on that commit (lint-bypass guard plus gates); a gate failure resets `--soft` to the pre-commit state. Pass `--entry REPO/SLUG` (or set `AGM_RUN_ENTRY`) to save a lane receipt that `agm branch set <ENTRY> status=ready` can require. `scripts/check_guardrails.py` and an independent review are still required before merge.
+`<PY>` is `AGM_RUN_PYTHON`, else `python3`, else `python`. Every detected language runs in that order and the first failure stops the run, so no commit is kept. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate. Node counts only `it(` / `test(` lines, never `it.only(` / `test.only(`, and the worker prompt lists the detected gates instead of assuming Rust. A missing required Node `lint`/`test` script also fails closed with a message naming it; no gate uses `--if-present`.
+
+Since 0.11.2 the runner calls `gate_summary` once before starting any `tasks` or `retake` run; when it fails it prints the message and exits 1 without a run record. `agm-run.sh` then commits, and runs `agm gate run` on that commit (lint-bypass guard plus gates). A gate failure with no extra changes still resets `--soft` to the pre-commit state; if the gate committed or dirtied the tree, the runner first runs `git reset -q --hard <runner-commit>` and then `git reset -q --soft <head_before>`, so the next model sees exactly the worker diff. Untracked files are never deleted, and gitignored files neither block the restore nor get deleted. Pass `--entry REPO/SLUG` (or set `AGM_RUN_ENTRY`) to save a lane receipt that `agm branch set <ENTRY> status=ready` can require. `scripts/check_guardrails.py` and an independent review are still required before merge.
 
 ```powershell
 cargo test                                    # ~190 tests

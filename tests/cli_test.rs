@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.1");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.2");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.11.1";
+    let version = "0.11.2";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -136,6 +136,38 @@ fn release_docs_cover_lane_receipts() {
     for name in ["README.md", "README_vi.md"] {
         let doc = fs::read_to_string(root.join(name)).unwrap();
         for token in ["agm gate run", "require_lane_receipt"] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+}
+
+#[test]
+fn release_docs_cover_daemon_bg_and_stop() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in [
+        "CHANGELOG.md",
+        "README.md",
+        "README_vi.md",
+        "docs/AGM-0.4.0-GUIDE.md",
+    ] {
+        let doc = fs::read_to_string(root.join(name)).unwrap();
+        for token in [
+            "0.11.2",
+            "agm mcp --skills",
+            "max_brief_skills",
+            "Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them.",
+            "agm daemon --bg",
+            "agm daemon status",
+            "agm daemon stop",
+            "daemon.lock",
+            "daemon.pid",
+            "daemon.stop",
+            "daemon.log",
+            "gate_summary",
+            "git reset -q --hard",
+            "cargo install --path .",
+            "Ctrl+C",
+        ] {
             assert!(doc.contains(token), "{name} must document {token}");
         }
     }

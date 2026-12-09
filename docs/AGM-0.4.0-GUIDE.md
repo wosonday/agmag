@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.1**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.1) ở [§12](#12-agm-011x-đợt-3).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.2**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.2) ở [§12](#12-agm-011x-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -111,7 +111,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.11.1 (bản hiện tại)
+agm --version                                    # agm 0.11.2 (bản hiện tại)
 
 # 3. Chạy lại daemon
 hc run --bg --no-parent --name agm-daemon agm daemon
@@ -639,3 +639,19 @@ Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp 
 ### 12.7. `agm-run.sh --entry` và gate qua `agm gate run`
 
 `scripts/agm-run.sh tasks` nhận `--entry REPO/SLUG` (hoặc biến `AGM_RUN_ENTRY`). Sau khi thợ xong và kiểm test tăng, runner commit rồi chạy `agm gate run --worktree "$WT" --base "$head_before" --gates "$(gate_summary)" --shell bash` (thêm `--entry` khi có), ghi đầu ra vào tệp log gate. Gate lỗi thì runner `git reset --soft` về `head_before`, đánh dấu lượt `failed` với lý do `gates` và chuyển model kế tiếp: không còn commit dở, thợ sau thấy lại đúng diff. Vì gate đi qua `agm gate run`, mọi commit của runner đều qua guard lint-bypass; `--entry` lưu biên nhận cho `ready` (xem 12.6). Không nhận diện được gate nào thì vẫn fail-closed và không gọi `agm gate run`.
+
+### 12.8. agm 0.11.2: ngữ cảnh gọn, vòng đời daemon và runner
+
+**Kỹ năng theo phạm vi.** `agm mcp --skills a,b` chỉ phục vụ đúng các tên được liệt kê trên mọi endpoint (`resources/list`, `skill://index.json`, `resources/read`, `prompts/list`, `prompts/get`), thêm `agm-worker-protocol` khi vai trò hiệu lực bị hạn chế. Kỹ năng không được liệt kê trả lỗi y như kỹ năng không tồn tại (fail closed); tên được liệt kê mà không có trong danh mục làm lệnh thoát 2. Không có `--skills` thì hành vi giữ nguyên, kể cả mặc định của `--role worker`.
+
+**Trần kỹ năng trong brief.** `[workflow].max_brief_skills` mặc định `3` và phải `>= 1`. `validate_brief` từ chối dòng `skills:` có nhiều mục hơn trần; `skills: none` và dòng rỗng tính là 0. Giới hạn áp dụng cả khi bật lẫn tắt `strict_brief`; không có trường biện minh.
+
+**Một nguồn cho quy tắc bypass và class review.** Brief của worker và reviewer chỉ mang đúng một câu: Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them. `docs_brief` không còn câu này; skill worker trỏ về gate, skill reviewer trỏ về brief thay vì chép lại danh sách class. `branches::REVIEW_CLASSES` vẫn là nguồn duy nhất.
+
+**Vòng đời daemon.** `agm daemon --bg [--interval N]` chạy daemon tách nền (stdout/stderr vào `daemon.log`), `agm daemon status` cho biết đang chạy hay không kèm pid file cũ, và `agm daemon stop [--timeout 30]` dừng daemon. Tệp trong `AGM_HOME` (mặc định `~/.agmag/`): `daemon.lock` giữ suốt vòng đời daemon, `daemon.pid` JSON `{pid, start_time, started_ms, version}`, `daemon.stop` là yêu cầu dừng, `daemon.log` là đầu ra của `--bg`.
+
+`stop` ghi `daemon.stop`; daemon kiểm tra ở mỗi ranh giới vòng lặp và trước mỗi lần ngủ, kết thúc tick hiện tại, xóa pid file và stop file rồi thoát 0. Hết `--timeout` (mặc định 30 giây) mà khóa vẫn bị giữ thì nó chỉ kill cây tiến trình khi `start_time` trong pid file khớp tiến trình đang sống **và** tên tệp thực thi là `agm`/`agm.exe`; ngược lại từ chối, thoát 1 và không kill gì. Gate đang chạy hành xử như sau Ctrl+C; engine workflow tự phục hồi ở lần khởi động sau. Chỉ một daemon: `--bg` lần hai bị từ chối, `agm daemon` foreground khi daemon nền đang chạy cũng bị từ chối, còn `--replay` không lấy khóa. `stop` và `--bg` chỉ dành cho người dùng tương tác - run headless (`AGM_RUN_ID`) và terminal role `worker` bị từ chối; `status` chỉ đọc, ai cũng dùng được. Pid file cũ do daemon chết để lại được `status` báo là stale và `stop` không kill gì, còn `--bg` vẫn khởi động vì khóa đã trống.
+
+**Runner.** `tasks` và `retake` gọi `gate_summary` một lần trước khi bắt đầu; lỗi thì in thông báo và thoát 1, không tạo run record. Gate lỗi sau khi gate đã commit hoặc làm bẩn cây: runner chạy `git reset -q --hard <runner-commit>` rồi `git reset -q --soft <head_before>` để model sau thấy đúng diff của worker; không bao giờ xóa tệp chưa track.
+
+**Nâng cấp.** Công thức: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. Daemon 0.11.1 không có pid file và không giữ `daemon.lock`, nên `agm daemon stop` không thấy nó: dừng tay (Ctrl+C) trước khi cài 0.11.2.

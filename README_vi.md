@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.1** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.2** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.11.1
+agm --version                   # agm 0.11.2
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -52,9 +52,11 @@ agm --version                   # agm 0.11.1
 
 > Trước khi nâng cấp lên 0.10.2 bằng `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`. Khóa thư mục của agm 0.9/0.10.1 không chặn lẫn với khóa tệp mới; không chạy đồng thời bản cũ và mới để ghi.
 
+> Nâng cấp lên 0.11.2: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. Daemon 0.11.1 không có pid file và không giữ `daemon.lock`, nên `agm daemon stop` không thấy nó: dừng tay (Ctrl+C ngay trong terminal của nó) trước khi cài 0.11.2. `agm daemon status` cho biết pid file mới đang ghi gì.
+
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.1 lên schema v13 với bảng mới `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; đây là bước nối tiếp schema v12 (có từ 0.10.3), nơi `task_runs` đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0`.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.2 vẫn ở schema v13 (có từ 0.11.1): bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công. Schema trước đó, schema v12 (0.10.3), đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
 
 ## 2. Dùng ngay trong 1 phút
 
@@ -111,6 +113,18 @@ hc run --bg --no-parent --name agm-daemon agm daemon
 hc read agm-daemon            # xem nó đang làm gì
 hc kill agm-daemon            # dừng
 ```
+
+Từ 0.11.2 daemon tự quản vòng đời:
+
+```powershell
+agm daemon --bg [--interval N]   # daemon tách nền; in "agm daemon started (pid N, log <path>)"
+agm daemon status                # đang chạy kèm pid/version, hoặc không chạy (báo pid file cũ)
+agm daemon stop [--timeout 30]   # xin daemon dừng, quá hạn thì dừng cưỡng bức
+```
+
+`stop` ghi `daemon.stop`; daemon kiểm tra ở mỗi ranh giới vòng lặp và trước mỗi lần ngủ, kết thúc tick hiện tại, xóa tệp pid và stop rồi thoát 0. Hết `--timeout` (mặc định 30 giây) mà khóa vẫn bị giữ thì `stop` chỉ kill cây tiến trình khi `start_time` trong pid file khớp tiến trình đang sống **và** tên tệp thực thi là `agm` hoặc `agm.exe`; ngược lại từ chối, thoát 1 và không kill gì. Gate đang chạy hành xử đúng như sau Ctrl+C: engine workflow tự phục hồi ở lần khởi động sau.
+
+Tệp trong `AGM_HOME` (mặc định `~/.agmag/`): `daemon.lock` (giữ suốt vòng đời daemon), `daemon.pid` (JSON `{pid, start_time, started_ms, version}`), `daemon.stop` (yêu cầu dừng) và `daemon.log` (stdout/stderr của `--bg`). Chỉ một daemon: `--bg` lần hai bị từ chối, `agm daemon` foreground khi daemon nền đang chạy cũng bị từ chối, và `--replay` không lấy khóa. `stop` và `--bg` chỉ dành cho người dùng tương tác - run headless (`AGM_RUN_ID`) và terminal role `worker` bị từ chối; `status` chỉ đọc, ai cũng dùng được. `daemon.pid` cũ do daemon chết để lại được `status` báo là stale và `stop` không kill gì, còn `--bg` vẫn khởi động bình thường vì khóa đã trống.
 
 Rồi mở bảng điều khiển trong một pane của herdr:
 
@@ -286,7 +300,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Tổng token, có hàng **SUM** in đậm; tóm tắt 24h/hôm nay/tháng này + bar chart 4 tháng theo giờ máy. **USD** = token × giá API niêm yết của từng model, tính cho mọi model (kể cả gói tháng, như số tiền nếu dùng qua API); `≥ $x` khi có token chưa biết giá, `?` khi không token nào có giá. Cột `billed (API)` trong `--summary` là tiền thực trả của model tính theo API |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude); hoặc tìm nhanh qua actions, tin nhắn và lỗi workflow (`--json`: mảng kết quả). Mẫu `--grep` từ 3 ký tự dùng chỉ mục FTS5 trigram và không phân biệt hoa thường theo Unicode; mẫu ngắn hơn vẫn dùng `LIKE` như trước |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Quét log Codex/Claude/agy/OpenCode ngay (các lệnh xem tự quét) |
-| `agm daemon [--interval 10] [--replay <tệp>]` | Chạy nền: sự kiện hc, quét log, ghép terminal↔phiên, ngân sách, xoay vòng (`--replay`: nạp sự kiện từ tệp để gỡ lỗi) |
+| `agm daemon [--interval 10] [--replay <tệp>]` · `agm daemon --bg [--interval N]` · `agm daemon status` · `agm daemon stop [--timeout 30]` | Chạy nền: sự kiện hc, quét log, ghép terminal↔phiên, ngân sách, xoay vòng (`--replay`: nạp sự kiện từ tệp để gỡ lỗi; không lấy khóa). `--bg`: daemon tách nền, stdout/stderr vào `daemon.log`; `status`: đang chạy hay không, kèm pid file cũ; `stop`: xin dừng nhẹ nhàng, quá hạn thì dừng cưỡng bức sau khi kiểm danh tính. `stop` và `--bg` chỉ dành cho người dùng; `status` chỉ đọc. Xem [mục 4](#4-chạy-nền-và-bảng-điều-khiển) |
 | `agm sys` | Tải máy hiện tại: CPU % kèm lưới **từng nhân logic** (`#0 ██████▏░ 76%`, dòng CPU ghi nhân bận nhất và số nhân rảnh), RAM (và swap), từng ổ đĩa (đã dùng/còn trống, đọc/ghi mỗi giây) và **cây tiến trình** của từng agent (`claude-code`, `codex`, `opencode`, `agy`; app desktop là `claude-app`, `codex-app`, `agy-app`): số tiến trình, RAM, % CPU toàn máy, kèm hàng **Σ SUM**. Báo cáo có màu gồm ba phần (MACHINE · DISKS · AGENTS), mở đầu bằng dòng đánh giá tải: xanh `● OK` (còn chỗ mở thêm thợ), vàng `● BUSY` (CPU hoặc RAM ≥ 60%), đỏ `● HIGH LOAD` (≥ 85%, tạm dừng mở thợ) và `⚠ <ổ> nearly full` khi ổ đầy từ 90%. Mỗi agent giữ màu như bảng TERMINALS và có thanh tỉ lệ RAM. Mất khoảng 1–1,5 giây (CPU % cần hai lần đo, cộng thời gian quét bảng tiến trình); không lưu gì. `--json` cho agent, `NO_COLOR=1` để in không màu. `--check` in `ok` / `ok (warn: …)` / `busy: …`: mã thoát **0** (kể cả có cảnh báo) hoặc **7** khi busy; `--samples N` đổi số lần đo CPU cho một lần kiểm tra (CPU chỉ để cảnh báo) |
 | `agm tui [--refresh 2]` | Bảng điều khiển. Thanh tiêu đề luôn hiện `cpu · ram · ổ đầy nhất` (xanh < 60%, vàng < 85%, đỏ); `view system` thêm bảng SYSTEM đầy đủ, mỗi nhân một cột màu (`┊ cores ▆▃▆▅▅▅`) |
 | `agm ps [--all]` | Terminal của herdr-core mà agm biết |
@@ -302,7 +316,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | Liệt kê lượt đang chạy (`--all`: kể cả đã xong), xem mọi trường, tiếp tục lượt `paused`/`needs_attention`, hủy lượt chạy |
 | `agm skills ls [--json]` | Liệt kê kỹ năng đã cấu hình: `name`, thư mục nguồn, mô tả và URI; kỹ năng built-in hiện `(built-in)`, kỹ năng bị che và cảnh báo cũng được báo lại |
 | `agm skills resolve <CSV> [--json]` | In đường dẫn `SKILL.md` tuyệt đối theo thứ tự đầu vào cho danh sách tên cách nhau bằng dấu phẩy (dùng cho `skill_refs:` trong brief không mount MCP); bản built-in được ghi vào `AGM_HOME/skills/builtin-0.8.0`; tên không tồn tại thì báo lỗi |
-| `agm mcp [--role R]` | MCP server qua stdio: 10 tool cho bên gọi không bị hạn chế, hoặc 3 tool (`agm_send`, `agm_quota`, `agm_branch_get`) cùng toàn bộ `resources/*` cho vai trò bị hạn chế (xem [MCP server](#mcp-server)) |
+| `agm mcp [--role R] [--skills a,b]` | MCP server qua stdio: 10 tool cho bên gọi không bị hạn chế, hoặc 3 tool (`agm_send`, `agm_quota`, `agm_branch_get`) cùng toàn bộ `resources/*` cho vai trò bị hạn chế (xem [MCP server](#mcp-server)) |
 | `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Dừng / ngắt — Codex, Claude, app chưa rõ: **chỉ bạn**, luôn phải gõ `y` (`--yes` không áp dụng) |
 | `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Bật/tắt quản lý xoay vòng cho phiên Claude Code hoặc Codex mở tay |
 | `agm rotate <t> [--yes]` | Xoay vòng ngay: OpenCode worker (bàn giao + dừng + sinh mới) hoặc Claude/Codex đã `manage` (bàn giao + mở mới, **không** dừng phiên cũ) |
@@ -317,6 +331,12 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp `.mypy.ini` và `pyrightconfig.json`.
 
 Cờ chung: `--json` (mặc định khi đầu ra không phải terminal).
+
+**Kỹ năng theo phạm vi (0.11.2).** `agm mcp --skills a,b` chỉ phục vụ đúng các tên đó trên mọi endpoint (`resources/list`, `skill://index.json`, `resources/read`, `prompts/list`, `prompts/get`), thêm `agm-worker-protocol` khi vai trò hiệu lực bị hạn chế. Kỹ năng không được liệt kê trả lỗi y như kỹ năng không tồn tại (fail closed); tên được liệt kê mà không có trong danh mục làm lệnh thoát 2; không có cờ thì hành vi giữ nguyên.
+
+**Trần kỹ năng trong brief (0.11.2).** `[workflow].max_brief_skills` (mặc định 3, phải >= 1) khiến `validate_brief` từ chối dòng `skills:` có nhiều mục hơn; `skills: none` và dòng rỗng tính là 0. Giới hạn áp dụng cả khi bật lẫn tắt `strict_brief`, không có trường biện minh.
+
+**Một câu bypass duy nhất (0.11.2).** Brief của worker và reviewer mang đúng một câu: Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them. Brief docs không còn câu này, skill worker trỏ về gate, và skill reviewer trỏ về brief thay vì chép lại danh sách class review.
 
 Từ 0.11.0, `agm run ls` và `agm run show` theo quy tắc đó: in JSON khi đầu ra không phải terminal, dù có hay không có `--json`. `run start`, `finish`, `cancel`, `prompt` và `check` vẫn in text trừ khi đưa `--json` để `scripts/agm-run.sh` đọc được.
 
@@ -447,6 +467,7 @@ gate_allow = []                    # các lệnh gate đầy đủ bổ sung mà
 block_lint_bypass = true           # kiểm chỉ thị bỏ qua lint, cấu hình lint/CI và đường dẫn được bảo vệ trước khi chạy gate
 require_commit_prefix = false      # khi bật block_lint_bypass, yêu cầu <ID task>: và miễn commit chỉ sửa tệp trong .agents/
 strict_brief = false               # bắt buộc đủ 12 trường brief của harness khi submit
+max_brief_skills = 3               # trần cho dòng `skills:` của brief (>= 1; none/rỗng = 0)
 retire_workers = true
 max_review_rounds = 2              # số verdict CHƯA ĐẠT trước needs_attention (>= 1)
 stage_timeout_min = 120            # working / reviewing / docs_updating (>= 1)
@@ -528,7 +549,9 @@ Từ 0.11.1, `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở g
 | `package.json` | node | `<pm> run verify` khi có `scripts.verify`; nếu không `<pm> run lint`, `<pm> run typecheck` (chỉ khi có) và `<pm> test`. `<pm>` là `pnpm` khi có `pnpm-lock.yaml`, `yarn` khi có `yarn.lock`, còn lại `npm` |
 | `go.mod` | go | `test -z "$(gofmt -l .)"` (phải không in gì), `go vet ./...`, `go test ./...` |
 
-`<PY>` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`. Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không giữ lại commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Thiếu script Node `lint`/`test` bắt buộc cũng fail-closed và nêu tên script; không gate nào dùng `--if-present`. `agm-run.sh` commit trước, rồi chạy `agm gate run` trên commit đó (guard lint-bypass cộng gate); gate lỗi thì `reset --soft` về trạng thái trước commit. Truyền `--entry REPO/SLUG` (hoặc đặt `AGM_RUN_ENTRY`) để lưu biên nhận lane mà `agm branch set <ENTRY> status=ready` có thể yêu cầu. `scripts/check_guardrails.py` và một reviewer độc lập vẫn cần trước khi merge.
+`<PY>` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`. Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không giữ lại commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Thiếu script Node `lint`/`test` bắt buộc cũng fail-closed và nêu tên script; không gate nào dùng `--if-present`.
+
+Từ 0.11.2, runner gọi `gate_summary` một lần trước khi bắt đầu mọi lượt `tasks` hoặc `retake`; nếu lỗi thì in thông báo và thoát 1, không tạo run record. Sau đó `agm-run.sh` commit và chạy `agm gate run` trên commit đó (guard lint-bypass cộng gate). Gate lỗi mà không có thay đổi thêm vẫn `reset --soft` về trạng thái trước commit; nếu gate đã commit hoặc làm bẩn cây, runner chạy `git reset -q --hard <runner-commit>` rồi `git reset -q --soft <head_before>` để model sau thấy đúng diff của worker. Không bao giờ xóa tệp chưa track, và tệp bị gitignore không chặn restore cũng không bị xóa. Truyền `--entry REPO/SLUG` (hoặc đặt `AGM_RUN_ENTRY`) để lưu biên nhận lane mà `agm branch set <ENTRY> status=ready` có thể yêu cầu. `scripts/check_guardrails.py` và một reviewer độc lập vẫn cần trước khi merge.
 
 ```powershell
 cargo test                                    # ~190 test

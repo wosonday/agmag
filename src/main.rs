@@ -13,6 +13,7 @@ use agmag::config::Config;
 use agmag::gate_cmd::{GatePrecondition, GateRunReq, run_gate};
 use agmag::git::GitCli;
 use agmag::ingest::{Roots, ingest_source};
+use agmag::mcp::{self, McpCtx, UnknownSkill};
 use agmag::model::Source;
 use agmag::report::{
     self, GroupBy, UsageSummary, UsageWindow, compute_local_bounds, coverage_status,
@@ -288,6 +289,9 @@ enum Cmd {
         /// Restrict the tool set for this role (worker, explore, auditor, audit). The caller terminal's role in agm.db also applies; the most restrictive wins
         #[arg(long)]
         role: Option<String>,
+        /// Expose only these comma-separated skill names (restricted roles also get the worker protocol)
+        #[arg(long, value_delimiter = ',')]
+        skills: Option<Vec<String>>,
     },
     /// Inspect and resolve skills from the configured roots
     Skills {
@@ -855,7 +859,7 @@ fn main() -> ExitCode {
         Err(e) if e.is::<GateFailed>() => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("agm: error: {e:#}");
-            if e.is::<GatePrecondition>() {
+            if e.is::<GatePrecondition>() || e.is::<UnknownSkill>() {
                 ExitCode::from(2)
             } else {
                 ExitCode::from(agmag::actions::exit_code(&e))
@@ -1144,14 +1148,14 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             argv,
         } => ops::manage(&store, &target, off, cmd.as_deref(), &argv, now),
         Cmd::Cleanup { targets, all, yes } => ops::cleanup(&store, &targets, all, yes, json, now),
-        Cmd::Mcp { role } => {
+        Cmd::Mcp { role, skills } => {
             let (caller_terminal, role) = match run_caller {
                 Some(party) => (Some(party), Some("worker".into())),
                 None => (ops::hc_terminal(), role),
             };
             let hc = agmag::hc::HcCli::default();
             let git = agmag::git::GitCli;
-            let ctx = agmag::mcp::McpCtx {
+            let mut ctx = McpCtx {
                 store: &store,
                 hc: &hc,
                 git: &git,
@@ -1159,9 +1163,15 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 caller_terminal,
                 clock: now_ms,
                 role,
+                skills_allow: None,
             };
+            if let Some(requested) = skills {
+                let catalog = agmag::skills::catalog(&cfg()?.skills);
+                let restricted = mcp::restricted_role(&ctx).is_some();
+                ctx.skills_allow = Some(mcp::allowed_skills(&requested, restricted, &catalog)?);
+            }
             let stdin = std::io::stdin();
-            agmag::mcp::serve(&ctx, stdin.lock(), std::io::stdout().lock())
+            mcp::serve(&ctx, stdin.lock(), std::io::stdout().lock())
         }
         Cmd::Skills { cmd: SkillsCmd::Ls } => ops::skills_ls(&cfg()?, explicit_json),
         Cmd::Skills {

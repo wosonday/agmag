@@ -1,5 +1,6 @@
 //! Máy chủ MCP qua stdio: JSON-RPC 2.0, mỗi dòng một thông điệp. Đồng bộ, không tokio.
 //! Không in gì ra stdout ngoài writer của `serve`; log (nếu có) ra stderr.
+use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -22,6 +23,7 @@ pub struct McpCtx<'a> {
     pub caller_terminal: Option<String>,
     pub clock: fn() -> i64,
     pub role: Option<String>,
+    pub skills_allow: Option<BTreeSet<String>>,
 }
 
 /// Role bị hạn chế: chỉ thấy và gọi được `RESTRICTED_TOOLS`.
@@ -480,13 +482,42 @@ fn tools_call(ctx: &McpCtx, id: &Value, params: &Value) -> Value {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown skill: {0:?}")]
+pub struct UnknownSkill(String);
+
+/// Validates the requested skill names and includes the worker protocol for restricted roles.
+pub fn allowed_skills(
+    requested: &[String],
+    restricted: bool,
+    catalog: &skills::Catalog,
+) -> Result<BTreeSet<String>> {
+    let mut allowed = BTreeSet::new();
+    for name in requested {
+        if !catalog.skills.iter().any(|skill| &skill.name == name) {
+            return Err(UnknownSkill(name.clone()).into());
+        }
+        allowed.insert(name.clone());
+    }
+    if restricted {
+        allowed.insert("agm-worker-protocol".into());
+    }
+    Ok(allowed)
+}
+
 fn with_skill_catalog(
     ctx: &McpCtx,
     id: &Value,
     respond: impl FnOnce(&skills::Catalog) -> Value,
 ) -> Value {
     match Config::load(&ctx.cfg_path) {
-        Ok(cfg) => respond(&skills::catalog(&cfg.skills)),
+        Ok(cfg) => {
+            let mut catalog = skills::catalog(&cfg.skills);
+            if let Some(allowed) = &ctx.skills_allow {
+                catalog.skills.retain(|skill| allowed.contains(&skill.name));
+            }
+            respond(&catalog)
+        }
         Err(error) => err(id, -32603, &format!("{error:#}")),
     }
 }

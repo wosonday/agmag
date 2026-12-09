@@ -43,6 +43,7 @@ pub struct TaskRun {
     pub retire_pending: Option<String>,
     pub gate_sha: Option<String>,
     pub review_cap_extra: i64,
+    pub provider_wait_ms: Option<i64>,
 }
 
 const TASK_RUN_COLS: &str = "task_id, repo_cwd, task_file, worktree_path, branch, base_sha,
@@ -50,7 +51,7 @@ const TASK_RUN_COLS: &str = "task_id, repo_cwd, task_file, worktree_path, branch
     spawn_role, spawn_name, spawn_seq, manager, gate_cmd, review_tpl, docs_tpl, head_sha,
     last_error, brief_extra, msg_seen_id, stage_ms, created_ms, updated_ms,
     gate_shell, docs_done, review_ref, branch_entry, files_allowed,
-    retire_pending, gate_sha, review_cap_extra";
+    retire_pending, gate_sha, review_cap_extra, provider_wait_ms";
 
 fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
     Ok(TaskRun {
@@ -90,6 +91,7 @@ fn task_run_from(r: &Row) -> rusqlite::Result<TaskRun> {
         retire_pending: r.get(33)?,
         gate_sha: r.get(34)?,
         review_cap_extra: r.get(35)?,
+        provider_wait_ms: r.get(36)?,
     })
 }
 
@@ -207,7 +209,7 @@ impl Store {
                 "INSERT INTO task_runs ({TASK_RUN_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                         ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)"
+                         ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37)"
             ),
             params![
                 r.task_id,
@@ -246,6 +248,7 @@ impl Store {
                 r.retire_pending,
                 r.gate_sha,
                 r.review_cap_extra,
+                r.provider_wait_ms,
             ],
         )?;
         Ok(())
@@ -309,6 +312,11 @@ impl Store {
     /// Writes all mutable columns only if the stored state still matches.
     /// A losing writer returns false without changing the row.
     pub fn cas_task_run(&self, r: &TaskRun, expected_state: &str) -> Result<bool> {
+        let provider_wait_ms = if r.state == expected_state {
+            r.provider_wait_ms
+        } else {
+            None
+        };
         Ok(self.conn.execute(
             "UPDATE task_runs SET
                  repo_cwd = ?2, task_file = ?3, worktree_path = ?4, branch = ?5, base_sha = ?6,
@@ -318,8 +326,8 @@ impl Store {
                  review_tpl = ?20, docs_tpl = ?21, head_sha = ?22, last_error = ?23,
                  brief_extra = ?24, msg_seen_id = ?25, stage_ms = ?26, updated_ms = ?27,
                  gate_shell = ?28, docs_done = ?29, review_ref = ?30, branch_entry = ?31,
-                 retire_pending = ?32, gate_sha = ?33, review_cap_extra = ?34
-             WHERE task_id = ?1 AND state = ?35",
+                 retire_pending = ?32, gate_sha = ?33, review_cap_extra = ?34, provider_wait_ms = ?35
+             WHERE task_id = ?1 AND state = ?36",
             params![
                 r.task_id,
                 r.repo_cwd,
@@ -355,6 +363,7 @@ impl Store {
                 r.retire_pending,
                 r.gate_sha,
                 r.review_cap_extra,
+                provider_wait_ms,
                 expected_state,
             ],
         )? > 0)

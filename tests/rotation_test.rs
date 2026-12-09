@@ -763,6 +763,127 @@ fn managed_rotation_waits_while_successor_provider_blocked() -> Result<()> {
 }
 
 #[test]
+fn pending_provider_wait_past_deadline_needs_attention() -> Result<()> {
+    let (store, cfg, hc, _tmp) = pending_provider_wait(1)?;
+    store.set_terminal_status("t1", Some("working"), None, None, 5, 2_000)?;
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 2_000)?;
+    go_idle(&store, 5);
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 61_001)?;
+
+    assert_eq!(state(&store), "needs_attention");
+    let reason: String = store
+        .conn()
+        .query_row("SELECT detail FROM rotations", [], |r| r.get(0))?;
+    assert!(
+        reason.starts_with("provider blocked for more than 1 min: "),
+        "{reason}"
+    );
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].kind.as_deref(), Some("needs_attention"));
+    assert!(hc.calls.borrow().is_empty());
+    let source = store.terminal("t1")?.unwrap();
+    assert_eq!(source.state, "live");
+    assert_eq!(source.handoff_state, "active");
+    assert_eq!(provider_wait_clock(&store)?, None);
+    Ok(())
+}
+
+#[test]
+fn pending_provider_wait_at_deadline_keeps_waiting() -> Result<()> {
+    let (store, cfg, hc, _tmp) = pending_provider_wait(1)?;
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 61_000)?;
+    assert_eq!(state(&store), "pending");
+    assert_eq!(provider_wait_clock(&store)?, Some(1_000));
+    assert_one_rotation_wait(&store)?;
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn provider_wait_without_deadline_waits_forever() -> Result<()> {
+    let (store, cfg, hc, _tmp) = pending_provider_wait(0)?;
+    let now = 1_000 + 10 * 24 * 60 * MIN;
+    block_claude_successor(&store, now)?;
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), now)?;
+    assert_eq!(state(&store), "pending");
+    assert_eq!(provider_wait_clock(&store)?, Some(1_000));
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn block_lifted_at_deadline_proceeds() -> Result<()> {
+    let (store, cfg, hc, _tmp) = pending_provider_wait(1)?;
+    assert_eq!(provider_wait_clock(&store)?, Some(1_000));
+    assert!(store.rm_budget("provider:claude:300")?);
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 61_001)?;
+    assert_eq!(state(&store), "requested");
+    assert!(store.inbox(true)?.is_empty());
+    assert!(hc.calls.borrow()[0].starts_with("send t1 "));
+    Ok(())
+}
+
+#[test]
+fn handoff_ready_provider_precheck_past_deadline_needs_attention() -> Result<()> {
+    let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    go_idle(&store, 5);
+    let mut cfg = Config::builtin();
+    cfg.policy.provider_wait_max_min = 1;
+    let hc = interactive_hc("claude-code", "idle");
+    let git = FakeGit::default();
+    rotation::tick(&store, &cfg, &hc, &git, 1_000)?;
+    let rel: String = store
+        .conn()
+        .query_row("SELECT handoff_path FROM rotations", [], |r| r.get(0))?;
+    std::fs::write(
+        tmp.path().join(rel),
+        "rotation_id: 1\nCompleted work and next steps.\n<!-- agm:handoff-done -->\n",
+    )?;
+    go_idle(&store, 6);
+    block_claude_successor(&store, 2_000)?;
+    rotation::tick(&store, &cfg, &hc, &git, 2_000)?;
+    assert_eq!(state(&store), "handoff_ready");
+    rotation::tick(&store, &cfg, &hc, &git, 62_001)?;
+    assert_eq!(state(&store), "needs_attention");
+    assert_eq!(
+        hc.calls.borrow().len(),
+        1,
+        "only the handoff request was sent"
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_wait_clock_clears_on_state_change() -> Result<()> {
+    let (store, cfg, hc, _tmp) = pending_provider_wait(1)?;
+    assert_eq!(provider_wait_clock(&store)?, Some(1_000));
+    assert!(store.rm_budget("provider:claude:300")?);
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 2_000)?;
+    assert_eq!(state(&store), "requested");
+    assert_eq!(provider_wait_clock(&store)?, None);
+    Ok(())
+}
+
+fn pending_provider_wait(max_min: u64) -> Result<(Store, Config, FakeHc, tempfile::TempDir)> {
+    let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
+    go_idle(&store, 5);
+    let mut cfg = Config::builtin();
+    cfg.policy.provider_wait_max_min = max_min;
+    let hc = interactive_hc("claude-code", "idle");
+    block_claude_successor(&store, 1_000)?;
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 1_000)?;
+    assert_eq!(state(&store), "pending");
+    Ok((store, cfg, hc, tmp))
+}
+
+fn provider_wait_clock(store: &Store) -> Result<Option<i64>> {
+    Ok(store
+        .conn()
+        .query_row("SELECT provider_wait_ms FROM rotations", [], |r| r.get(0))?)
+}
+
+#[test]
 fn handoff_ready_waits_while_blocked() -> Result<()> {
     let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
     go_idle(&store, 5);

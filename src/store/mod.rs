@@ -20,7 +20,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -179,6 +179,11 @@ impl Store {
             if version < 13 {
                 conn.execute_batch(include_str!("schema_v13.sql"))?;
                 conn.execute_batch("PRAGMA user_version = 13;")?;
+            }
+            if version < 14 {
+                Self::add_column_if_missing(&conn, "rotations", "provider_wait_ms", "INTEGER")?;
+                Self::add_column_if_missing(&conn, "task_runs", "provider_wait_ms", "INTEGER")?;
+                conn.execute_batch("PRAGMA user_version = 14;")?;
             }
             Ok(())
         };

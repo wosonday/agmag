@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-09
+
+### Thêm mới
+
+- `agm mcp --skills a,b`: chỉ phục vụ đúng các skill được liệt kê trên mọi endpoint (`resources/list`, `skill://index.json`, `resources/read`, `prompts/list`, `prompts/get`); role bị hạn chế luôn có thêm `agm-worker-protocol`. Tên không có trong danh mục làm lệnh thoát 2; không có `--skills` thì hành vi giữ nguyên. Skill không được liệt kê trả lỗi y như skill không tồn tại (fail closed).
+- `[workflow].max_brief_skills` (mặc định `3`, tối thiểu `1`): `validate_brief` từ chối dòng `skills:` có nhiều mục hơn giới hạn; `skills: none` và dòng rỗng tính là 0. Giới hạn áp dụng cả khi bật lẫn tắt `strict_brief`.
+- `agm daemon --bg [--interval N]`, `agm daemon status` và `agm daemon stop [--timeout SECS]`: chạy daemon nền, xem trạng thái và dừng an toàn. Tệp trong `AGM_HOME`: `daemon.lock` (giữ suốt vòng đời daemon), `daemon.pid` JSON `{pid, start_time, started_ms, version}`, `daemon.stop` và `daemon.log` (stdout/stderr của `--bg`).
+- `scripts/agm-run.sh` gọi `gate_summary` một lần trước khi bắt đầu `tasks`/`retake`; gate lỗi thì in thông báo và thoát 1, không tạo run record.
+
+### Thay đổi
+
+- Quy tắc bypass chỉ còn một câu: `Do not add lint, type or test suppressions or edit lint, type, test or CI config; the gate rejects them.` `docs_brief` không còn câu này; skill worker trỏ về gate và skill reviewer trỏ về brief thay vì chép lại danh sách class.
+- `agm daemon stop` ghi `daemon.stop`; daemon kiểm tra ở mỗi ranh giới vòng lặp và trước mỗi lần ngủ, kết thúc tick hiện tại, xóa `daemon.pid` và `daemon.stop` rồi thoát 0. Hết `--timeout` (mặc định 30 giây) mà khóa vẫn bị giữ thì chỉ kill cây tiến trình khi `start_time` trong pid file khớp tiến trình đang sống và tên tệp thực thi là `agm`/`agm.exe`; ngược lại từ chối, thoát 1 và không kill gì. Gate đang chạy hành xử như sau Ctrl+C; engine workflow tự phục hồi ở lần khởi động sau.
+- Chỉ một daemon: `--bg` lần thứ hai bị từ chối; `agm daemon` foreground khi daemon nền đang chạy cũng bị từ chối; `--replay` không lấy khóa. `stop` và `--bg` chỉ dành cho người dùng tương tác (từ chối run headless có `AGM_RUN_ID` và terminal role `worker`); `status` chỉ đọc, ai cũng dùng được.
+- Gate lỗi sau khi gate đã commit hoặc làm bẩn cây: runner chạy `git reset -q --hard <runner-commit>` rồi `git reset -q --soft <head_before>` để model sau thấy đúng diff của worker; không bao giờ xóa tệp chưa track.
+
+### Nâng cấp
+
+- Công thức: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`.
+- Daemon 0.11.1 không có pid file và không giữ `daemon.lock`, nên 0.11.2 không thấy nó: dừng tay (Ctrl+C) trước khi cài 0.11.2.
+
 ## [0.11.1] - 2026-12-09
 
 ### Thêm mới

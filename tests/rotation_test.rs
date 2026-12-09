@@ -826,6 +826,28 @@ fn block_lifted_at_deadline_proceeds() -> Result<()> {
 
 #[test]
 fn handoff_ready_provider_precheck_past_deadline_needs_attention() -> Result<()> {
+    let (store, cfg, hc, _tmp) = handoff_ready_provider_wait()?;
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 62_001)?;
+    assert_eq!(state(&store), "needs_attention");
+    assert_eq!(
+        hc.calls.borrow().len(),
+        1,
+        "only the handoff request was sent"
+    );
+    Ok(())
+}
+
+#[test]
+fn handoff_ready_provider_precheck_at_deadline_keeps_waiting() -> Result<()> {
+    let (store, cfg, hc, _tmp) = handoff_ready_provider_wait()?;
+    rotation::tick(&store, &cfg, &hc, &FakeGit::default(), 2_000 + MIN)?;
+    assert_eq!(state(&store), "handoff_ready");
+    assert_eq!(provider_wait_clock(&store)?, Some(2_000));
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+fn handoff_ready_provider_wait() -> Result<(Store, Config, FakeHc, tempfile::TempDir)> {
     let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
     go_idle(&store, 5);
     let mut cfg = Config::builtin();
@@ -844,14 +866,8 @@ fn handoff_ready_provider_precheck_past_deadline_needs_attention() -> Result<()>
     block_claude_successor(&store, 2_000)?;
     rotation::tick(&store, &cfg, &hc, &git, 2_000)?;
     assert_eq!(state(&store), "handoff_ready");
-    rotation::tick(&store, &cfg, &hc, &git, 62_001)?;
-    assert_eq!(state(&store), "needs_attention");
-    assert_eq!(
-        hc.calls.borrow().len(),
-        1,
-        "only the handoff request was sent"
-    );
-    Ok(())
+    assert_eq!(provider_wait_clock(&store)?, Some(2_000));
+    Ok((store, cfg, hc, tmp))
 }
 
 #[test]

@@ -1182,7 +1182,7 @@ fn attempt_spawn(
     }
     let template = spawn_template(cfg, run, role)?;
     if let Some(reason) = policy::spawn_blocked_by_provider(store, cfg, template, now)? {
-        return wait_for_provider(store, cfg, run, &reason, now);
+        return wait_for_provider(store, cfg, hc, run, &reason, now);
     }
     let Ok(terminals) = hc.ls(false) else {
         return Ok(());
@@ -1221,7 +1221,7 @@ fn attempt_spawn(
         Ok(result) => adopt(store, cfg, run, &result.address, now),
         // The shared precheck can see a quota update that arrived after the first check.
         Err(ref err) if let Some(blocked) = err.downcast_ref::<actions::ProviderBlocked>() => {
-            wait_for_provider(store, cfg, run, &blocked.0, now)
+            wait_for_provider(store, cfg, hc, run, &blocked.0, now)
         }
         Err(err) => match classify_spawn_error(&err) {
             SpawnError::Undelivered { address, detail } => {
@@ -1241,6 +1241,7 @@ fn attempt_spawn(
 fn wait_for_provider(
     store: &Store,
     cfg: &Config,
+    hc: &dyn Hc,
     run: &mut TaskRun,
     reason: &str,
     now: i64,
@@ -1257,12 +1258,14 @@ fn wait_for_provider(
     if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
         return Ok(());
     }
-    if expired {
+    let attention = if expired {
         let max_min = cfg.policy.provider_wait_max_min;
         let reason = format!("provider blocked for more than {max_min} min: {reason}");
         mark_attention(run, "spawning", &reason);
         if save_stage(store, run, "spawning", now)? {
-            record_attention(store, run, &reason, now)?;
+            Some(record_attention(store, run, &reason, now)?)
+        } else {
+            None
         }
     } else {
         run.provider_wait_ms.get_or_insert(now);
@@ -1280,8 +1283,12 @@ fn wait_for_provider(
                 now,
             )?;
         }
-    }
+        None
+    };
     tx.commit()?;
+    if let Some(text) = attention {
+        notify_manager(store, hc, run, "ERROR", &text, now)?;
+    }
     Ok(())
 }
 

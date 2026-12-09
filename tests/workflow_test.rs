@@ -3805,7 +3805,10 @@ fn spawning_provider_wait_past_deadline_needs_attention() -> Result<()> {
     let inbox = store.inbox(true)?;
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].kind.as_deref(), Some("needs_attention"));
-    assert!(hc.calls.borrow().is_empty());
+    let calls = hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send manager [ERROR] [ID abc] "));
+    assert!(calls[0].ends_with(&inbox[0].text));
     assert!(hc.runs.borrow().is_empty());
     Ok(())
 }
@@ -3830,6 +3833,7 @@ fn spawning_provider_wait_at_deadline_keeps_waiting() -> Result<()> {
         1
     );
     assert!(store.inbox(true)?.is_empty());
+    assert!(hc.calls.borrow().is_empty());
     Ok(())
 }
 
@@ -3989,4 +3993,52 @@ fn provider_block_detected_by_spawn_precheck_also_waits() -> Result<()> {
             .any(|kind| kind == "workflow_wait")
     );
     Ok(())
+}
+
+#[test]
+fn provider_block_detected_by_spawn_precheck_past_deadline_needs_attention() -> Result<()> {
+    let store = provider_wait_during_spawn_precheck(60_011)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert_eq!(row.provider_wait_ms, None);
+    assert!(
+        row.last_error
+            .unwrap()
+            .starts_with("provider blocked for more than 1 min: ")
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_block_detected_by_spawn_precheck_at_deadline_keeps_waiting() -> Result<()> {
+    let store = provider_wait_during_spawn_precheck(60_010)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "spawning");
+    assert_eq!(row.provider_wait_ms, Some(10));
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+fn provider_wait_during_spawn_precheck(now: i64) -> Result<Rc<Store>> {
+    let root = tempfile::tempdir()?;
+    let (store, cfg, git) = provider_deadline_workflow(root.path())?;
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &WfHc::default(), &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().provider_wait_ms, Some(10));
+    common::insert_provider_quota(&store, 11, 10.0)?;
+    assert!(agmag::policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now)?.is_none());
+
+    let store = Rc::new(store);
+    let quota_store = Rc::clone(&store);
+    let hc = WfHc {
+        on_ls: Some(Box::new(move || {
+            common::insert_provider_quota(&quota_store, now, 97.0)
+        })),
+        ..Default::default()
+    };
+    engine.tick(&store, &cfg, &hc, &git, now)?;
+    assert!(agmag::policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now)?.is_some());
+    assert!(hc.runs.borrow().is_empty());
+    Ok(store)
 }

@@ -2156,6 +2156,37 @@ fn ratchet_report_cli_json_and_exit_codes() {
 }
 
 #[test]
+fn ratchet_counts_every_review_class() {
+    use agmag::branches::REVIEW_CLASSES;
+
+    let tmp = sandbox(None);
+    let reviews = tmp.path().join("reviews");
+    fs::create_dir_all(&reviews).unwrap();
+    let body: String = REVIEW_CLASSES
+        .iter()
+        .map(|tag| format!("class: {tag}\n"))
+        .collect();
+    fs::write(reviews.join("a-1.md"), body).unwrap();
+
+    let out = agm(
+        tmp.path(),
+        &["ratchet", "report", reviews.to_str().unwrap()],
+    );
+    let report = json(&out);
+    assert_eq!(report["reviews_scanned"], 1);
+    let classes = report["classes"].as_array().unwrap();
+    assert_eq!(classes.len(), REVIEW_CLASSES.len());
+    for tag in REVIEW_CLASSES {
+        assert!(
+            classes
+                .iter()
+                .any(|entry| entry["class"] == *tag && entry["count"] == 1),
+            "expected one count for {tag}: {report}"
+        );
+    }
+}
+
+#[test]
 fn ratchet_report_runs_without_agm_home() {
     let tmp = sandbox(None);
     let reviews = tmp.path().join("reviews");

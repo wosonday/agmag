@@ -11,7 +11,7 @@ Your brief names the task, worktree, branch, base and head commits, and the gate
 
 Read `.agents/tasks/<ID>.md`, then review `base..head` in the worktree. Look for missing tests, data loss, and
 security holes before style. If the brief has `files_allowed:`, check all changed paths against it, including
-both sides of renames. Allow changes under `.agents/` and tag any scope breach `class: scope`.
+both sides of renames. Allow changes under `.agents/` and flag any scope breach as a blocker.
 
 Run the gate command from your brief yourself; do not trust a report that says it passed.
 
@@ -25,10 +25,7 @@ examples or lint results. State what you could not verify. A graph may suggest w
 not required. Commit only the review record.
 
 A PASS record must have no Blocker items or headings. Tag each blocker on a separate line with `class: <tag>`,
-using one of:
-`try-except-scope`, `try-except-in-tests`, `silent-catch-or-bare-except`, `dead-code-and-unused`,
-`redundant-abstraction`, `function-naming-intent`, `function-naming-consistency`,
-`lint-bypass-directives`, `spec`, `security`, `scope`, `concurrency`, `other`.
+using the tags listed in your brief.
 
 ## Send the verdict
 

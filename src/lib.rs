@@ -9,6 +9,7 @@ pub mod config;
 pub mod correlate;
 pub mod daemon;
 pub mod dashboard;
+pub mod gate_cmd;
 pub mod git;
 pub mod hc;
 pub mod history;

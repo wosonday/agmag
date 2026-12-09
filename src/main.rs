@@ -10,6 +10,8 @@ use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_COND
 use serde::Serialize;
 
 use agmag::config::Config;
+use agmag::gate_cmd::{GatePrecondition, GateRunReq, run_gate};
+use agmag::git::GitCli;
 use agmag::ingest::{Roots, ingest_source};
 use agmag::model::Source;
 use agmag::report::{
@@ -18,6 +20,7 @@ use agmag::report::{
 };
 use agmag::runs::{FinishReq, StartReq};
 use agmag::store::{RunFilter, Store};
+use agmag::workflow::gate::ShellGate;
 
 mod ops;
 mod tui;
@@ -335,12 +338,46 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorkflowCmd,
     },
+    /// Run verification gates for a manual lane
+    Gate {
+        #[command(subcommand)]
+        cmd: GateCmd,
+    },
     /// Aggregate review class tags for the downward ratchet loop (no database needed)
     Ratchet {
         #[command(subcommand)]
         cmd: RatchetCmd,
     },
 }
+
+#[derive(Subcommand)]
+enum GateCmd {
+    /// Check a clean worktree and run the requested gate commands
+    Run {
+        /// Git worktree to verify
+        #[arg(long)]
+        worktree: String,
+        /// Base Git revision to compare against
+        #[arg(long)]
+        base: String,
+        /// Gate commands separated by semicolons
+        #[arg(long)]
+        gates: String,
+        /// Shell to run the gate commands
+        #[arg(long, value_parser = ["sh", "bash", "pwsh", "powershell", "cmd"])]
+        shell: Option<String>,
+        /// Branch entry (repo/slug) to save the receipt under
+        #[arg(long)]
+        entry: Option<String>,
+        /// Task ID for the receipt and commit-prefix check
+        #[arg(long)]
+        task: Option<String>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("gate failed")]
+struct GateFailed;
 
 #[derive(Subcommand)]
 enum RatchetCmd {
@@ -815,9 +852,14 @@ fn main() -> ExitCode {
     }
     match run(cli, &matches) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.is::<GateFailed>() => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("agm: error: {e:#}");
-            ExitCode::from(agmag::actions::exit_code(&e))
+            if e.is::<GatePrecondition>() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::from(agmag::actions::exit_code(&e))
+            }
         }
     }
 }
@@ -1562,6 +1604,37 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 now,
             ),
         },
+        Cmd::Gate {
+            cmd:
+                GateCmd::Run {
+                    worktree,
+                    base,
+                    gates,
+                    shell,
+                    entry,
+                    task,
+                },
+        } => {
+            let req = GateRunReq {
+                worktree,
+                base,
+                gates,
+                shell,
+                entry,
+                task,
+            };
+            let report = run_gate(&store, &cfg()?, &GitCli, &ShellGate, &req, now)?;
+            emit(json, &report, || {
+                if !report.output.is_empty() {
+                    println!("{}", report.output.trim_end());
+                }
+                let status = if report.ok { "PASS" } else { "FAIL" };
+                let head = report.head_sha.get(..12).unwrap_or(&report.head_sha);
+                println!("gate: {status} head={head}");
+            })?;
+            anyhow::ensure!(report.ok, GateFailed);
+            Ok(())
+        }
         Cmd::Log {
             session,
             limit,

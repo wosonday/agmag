@@ -1098,6 +1098,8 @@ fn cli_help_is_english_for_every_command() {
         &["workflow", "show"],
         &["workflow", "resume"],
         &["workflow", "cancel"],
+        &["gate"],
+        &["gate", "run"],
     ];
     for command in commands {
         let mut args = command.to_vec();
@@ -1696,6 +1698,92 @@ fn workflow_repo(tmp: &Path) -> String {
     git(&["add", "."]);
     git(&["commit", "-qm", "init"]);
     repo.to_string_lossy().into_owned()
+}
+
+#[test]
+fn gate_run_refused_in_headless_run() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let entry = "repo/lane";
+    let out = agm_env(
+        tmp.path(),
+        &[
+            "gate",
+            "run",
+            "--worktree",
+            &repo,
+            "--base",
+            "HEAD",
+            "--gates",
+            "git --version",
+            "--entry",
+            entry,
+        ],
+        &[("AGM_RUN_ID", "run:1")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("may not use 'gate run'"));
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    assert!(store.lane_receipt(entry).unwrap().is_none());
+}
+
+#[test]
+fn gate_run_cli_exit_codes() {
+    let tmp = sandbox(None);
+    let repo = workflow_repo(tmp.path());
+    let run = |base, gates, entry| {
+        agm_env(
+            tmp.path(),
+            &[
+                "gate",
+                "run",
+                "--worktree",
+                &repo,
+                "--base",
+                base,
+                "--gates",
+                gates,
+                "--entry",
+                entry,
+            ],
+            &[],
+        )
+    };
+    let entry = "repo/lane";
+    let pass = run("HEAD", "git --version", entry);
+    assert_eq!(pass.status.code(), Some(0), "{pass:?}");
+    let report = json(&pass);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["receipt_saved"], true);
+    assert!(report["output"].as_str().unwrap().contains("git version"));
+
+    let fail = run("HEAD", "exit 1", entry);
+    assert_eq!(fail.status.code(), Some(1), "{fail:?}");
+    let report: Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["gate_exit"], 1);
+    assert_eq!(report["receipt_saved"], true);
+
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    let failed_receipt = store.lane_receipt(entry).unwrap().unwrap();
+    for (base, gates, entry, message) in [
+        ("HEAD", "git --version", "invalid", "invalid entry"),
+        ("HEAD", "", entry, "--gates"),
+        ("HEAD", " ; ; ", entry, "--gates"),
+        ("missing-base", "git --version", entry, "--base"),
+    ] {
+        let out = run(base, gates, entry);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+        assert!(out.stdout.is_empty());
+    }
+
+    fs::write(Path::new(&repo).join("a.txt"), "dirty").unwrap();
+    let dirty = run("HEAD", "git --version", entry);
+    assert_eq!(dirty.status.code(), Some(2), "{dirty:?}");
+    assert!(String::from_utf8_lossy(&dirty.stderr).contains("worktree is dirty"));
+    assert!(dirty.stdout.is_empty());
+    assert_eq!(store.lane_receipt(entry).unwrap(), Some(failed_receipt));
 }
 
 #[test]

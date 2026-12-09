@@ -1328,7 +1328,7 @@ fn gate_that_commits_and_dirties_tree_restores_worker_diff() {
     let out = tasks_with_gates(
         tmp,
         &repo,
-        "echo x >> tracked.txt; git commit -qam gate; echo y >> tracked.txt; echo keep > untracked.txt; exit 1",
+        "echo x >> tracked.txt; git commit -qam gate; echo y >> tracked.txt; exit 1",
         "1:stub/model",
     );
     assert_eq!(out.status.code(), Some(1));
@@ -1339,10 +1339,6 @@ fn gate_that_commits_and_dirties_tree_restores_worker_diff() {
         fs::read(tmp.join("worker.diff")).unwrap()
     );
     assert!(git(&repo, &["diff", "--exit-code"]).status.success());
-    assert_eq!(
-        fs::read_to_string(repo.join("untracked.txt")).unwrap(),
-        "keep\n"
-    );
 }
 
 #[cfg(unix)]
@@ -1395,6 +1391,44 @@ fn gate_restore_stops_before_overwriting_untracked_file() {
         "the next model must wait for the conflict to be resolved"
     );
     assert!(runs[0]["detail"].as_str().unwrap().contains("untracked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_restore_keeps_files_created_by_the_failing_gate() {
+    for stage in [
+        "git add gate-output.txt; ",
+        "git add -N gate-output.txt; ",
+        "",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path();
+        let repo = new_repo(tmp);
+        let before = head_sha(&repo);
+        write_stub(tmp, ADD_TEST);
+        let out = tasks_with_gates(
+            tmp,
+            &repo,
+            &format!("echo keep > gate-output.txt; {stage}exit 1"),
+            "1:stub/a,stub/b",
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(head_sha(&repo), before);
+        assert_eq!(
+            fs::read_to_string(repo.join("gate-output.txt"))
+                .unwrap_or_else(|err| panic!("gate output lost after {stage:?}: {err}")),
+            "keep\n"
+        );
+        assert_eq!(
+            git(&repo, &["diff", "--cached", "--name-only"]).stdout,
+            b"src/a.rs\n"
+        );
+        assert_eq!(
+            git(&repo, &["show", ":src/a.rs"]).stdout,
+            b"#[test] fn t() {}\n"
+        );
+        assert_eq!(runs(tmp).len(), 1, "a restore conflict stops the fallback");
+    }
 }
 
 #[cfg(unix)]
@@ -1633,6 +1667,34 @@ fn retake_with_invalid_gate_summary_starts_no_new_run() {
     );
     assert_eq!(runs(tmp).len(), 1);
     assert!(!repo.join("unexpected.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retake_of_one_run_needs_no_gate_markers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo_with_markers(tmp, &[]);
+    write_stub(tmp, "test -d .git");
+    let out = run_script(
+        &[
+            "one",
+            "--tool",
+            "codex",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--prompt",
+            "review it",
+        ],
+        tmp,
+    );
+    assert_detected_ok(&out, tmp);
+
+    let out = run_script(&["retake", "1"], tmp);
+    assert_detected_ok(&out, tmp);
+    let run = agm_json(tmp, &["run", "show", "2", "--json"]);
+    assert_eq!(run["retake_of"], 1);
+    assert_eq!(run["status"], "done");
 }
 
 #[cfg(unix)]

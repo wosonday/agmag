@@ -274,32 +274,28 @@ fail_run() { # $1 = run id, $2 = is last (0/1), rest = finish args
   CURRENT_RUN=""
 }
 
-# A hard reset can remove untracked paths in the way of the worker's tree.
-check_untracked_paths() (
-  set -o pipefail
-  local path parent
-  git -C "$WT" ls-files --others -z | while IFS= read -r -d '' path; do
-    parent="${path%/}"
-    if git -C "$WT" cat-file -e "$1:$parent" 2>/dev/null; then
-      printf 'untracked path blocks restore: %s\n' "$path" >&2
-      exit 1
-    fi
-    while [[ "$parent" == */* ]]; do
-      parent="${parent%/*}"
-      case "$(git -C "$WT" cat-file -t "$1:$parent" 2>/dev/null)" in
-        tree) break ;;
-        blob|commit) printf 'untracked path blocks restore: %s\n' "$path" >&2; exit 1 ;;
-      esac
-    done
-  done
-)
+# A hard reset can delete gate-created paths, including paths added to the index.
+check_restore_paths() {
+  local paths
+  paths=$(git -C "$WT" diff --cached --ita-visible-in-index --name-only \
+    --no-renames --diff-filter=AU --ignore-submodules=none "$1" --) || return 1
+  if [ -n "$paths" ]; then
+    printf 'added or unmerged index path blocks restore: %s\n' "${paths%%$'\n'*}" >&2
+    return 1
+  fi
+  paths=$(git -C "$WT" ls-files --others --directory --no-empty-directory) || return 1
+  if [ -n "$paths" ]; then
+    printf 'untracked path blocks restore: %s\n' "${paths%%$'\n'*}" >&2
+    return 1
+  fi
+}
 
 restore_worker_diff() { # $1 = runner commit, $2 = pre-commit HEAD
   local head status
   head=$(git -C "$WT" rev-parse HEAD) || return 1
   status=$(git -C "$WT" status --porcelain --untracked-files=normal) || return 1
   if [ "$head" != "$1" ] || [ -n "$status" ]; then
-    if ! check_untracked_paths "$1"; then
+    if ! check_restore_paths "$1"; then
       # Restore the staged diff even when the worktree needs manual resolution.
       git -C "$WT" reset -q --mixed "$1" && git -C "$WT" reset -q --soft "$2"
       return 1
@@ -569,8 +565,8 @@ cmd_retake() {
     echo "scripts/agm-run.sh retake: run:${old} has no model; pass --models" >&2
     exit 2
   fi
-  summary=$(gate_summary) || exit 1
   if [ -n "$PLAN" ] && [ -n "$task" ]; then
+    summary=$(gate_summary) || exit 1
     PREFIX="feat($(basename "$PLAN" .md))"
     task_loop "$task" "$models" "$summary" || exit 1
     return 0

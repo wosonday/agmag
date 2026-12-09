@@ -25,6 +25,7 @@ pub mod policy;
 pub mod proc;
 pub mod project;
 pub mod project_render;
+pub mod ratchet;
 pub mod report;
 pub mod rotation;
 pub mod runs;

@@ -335,6 +335,27 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorkflowCmd,
     },
+    /// Aggregate review class tags for the downward ratchet loop (no database needed)
+    Ratchet {
+        #[command(subcommand)]
+        cmd: RatchetCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RatchetCmd {
+    /// Scan review files and report pushdown candidates
+    Report {
+        /// Reviews directory (default `.agents/reviews`)
+        dir: Option<PathBuf>,
+        /// Occurrences before proposing pushdown (at least 1)
+        #[arg(
+            long,
+            default_value_t = 2,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        threshold: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -699,6 +720,37 @@ fn main() -> ExitCode {
         println!("{}", ops::hook_statusline(&agm_home(), now_ms()));
         return ExitCode::SUCCESS;
     }
+    // No database needed: `agm ratchet report` only reads review files.
+    if let Cmd::Ratchet {
+        cmd: RatchetCmd::Report { dir, threshold },
+    } = &cli.cmd
+    {
+        let dir = dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".agents/reviews"));
+        let json = cli.json || !std::io::stdout().is_terminal();
+        return match agmag::ratchet::scan_reviews(&dir, *threshold) {
+            Ok(report) => match emit(json, &report, || {
+                print!("{}", agmag::ratchet::report_text(&report))
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("agm: error: {e:#}");
+                    ExitCode::from(1)
+                }
+            },
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if json {
+                    let line = serde_json::json!({ "error": msg }).to_string();
+                    let _ = writeln!(std::io::stdout().lock(), "{line}");
+                } else {
+                    eprintln!("Error scanning reviews: {msg}");
+                }
+                ExitCode::from(2)
+            }
+        };
+    }
     // No database needed: `agm sys` still works when ~/.agmag is missing or locked.
     if let Cmd::Sys { check, samples } = cli.cmd {
         let json = cli.json || (!check && !std::io::stdout().is_terminal());
@@ -873,7 +925,8 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
         Cmd::Hook {
             cmd: HookCmd::Statusline,
         }
-        | Cmd::Sys { .. } => unreachable!("xử lý trong main"),
+        | Cmd::Sys { .. }
+        | Cmd::Ratchet { .. } => unreachable!("xử lý trong main"),
         Cmd::Hook {
             cmd: HookCmd::Install,
         } => ops::hook_install(&std::env::current_exe()?),

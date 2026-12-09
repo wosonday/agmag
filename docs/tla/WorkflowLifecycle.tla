@@ -4,6 +4,8 @@ EXTENDS Integers, FiniteSets, TLC
 CONSTANTS Runs, MaxReviewRounds, AutoResume, RegateDocs, Mutation
 VARIABLES db, host, pc, pending, result, retiring, crashes, autoOK
 
+\* retiring is the durable task_runs.retire_pending outbox, not daemon memory.
+
 vars == <<db, host, pc, pending, result, retiring, crashes, autoOK>>
 Roles == {"worker", "reviewer", "docs"}
 Stages == {"working", "reviewing", "docs_updating"}
@@ -19,11 +21,12 @@ Spawn(d, role) == [WithState(d, "spawning") EXCEPT !.role = role,
                    !.seq = @ + 1, !.event = ""]
 Attention(d, from) == [WithState(d, "needs_attention") EXCEPT
                        !.pausedFrom = from, !.event = ""]
-Done(d) == WithState(d, "ready")
+Done(d) == [WithState(d, "ready") EXCEPT !.head_sha = d.head]
 
 Init ==
     /\ db = [r \in Runs |-> [state |-> "queued", role |-> "worker",
-         rounds |-> 0, head |-> 0, gated |-> -1, docsDone |-> FALSE,
+         rounds |-> 0, extra |-> 0, capStop |-> FALSE,
+         head |-> 0, head_sha |-> -1, gated |-> -1, docsDone |-> FALSE,
          docsMoved |-> FALSE, outside |-> FALSE, event |-> "",
          pausedFrom |-> "working", answered |-> FALSE,
          resumed |-> FALSE, terminal |-> "", seq |-> 0, stageId |-> 0]]
@@ -80,15 +83,16 @@ StageTick(r) ==
                     [WithState(d, "gate_checking") EXCEPT !.event = ""]
                [] d.state = "reviewing" /\ d.event = "fail" ->
                     LET n == d.rounds + 1 IN
-                    [IF n >= MaxReviewRounds /\ Mutation # "round_cap"
-                     THEN Attention(d, "queued")
-                     ELSE WithState(d, "queued") EXCEPT
-                     !.rounds = n, !.event = ""]
+                     [IF n >= MaxReviewRounds + d.extra /\ Mutation # "round_cap"
+                      THEN Attention(d, "queued")
+                      ELSE WithState(d, "queued") EXCEPT
+                      !.rounds = n, !.event = "",
+                      !.capStop = n >= MaxReviewRounds + d.extra]
                [] d.state = "reviewing" ->
                     IF d.head # d.gated /\ d.outside
                     THEN WithState(d, "gate_checking") ELSE Spawn(d, "docs")
                [] OTHER ->
-                    IF RegateDocs /\ d.head # d.gated /\ d.outside
+                     IF d.head # d.gated /\ d.outside
                        /\ Mutation # "skip_regate"
                     THEN [WithState(d, "gate_checking") EXCEPT
                           !.docsDone = TRUE, !.event = ""]
@@ -112,7 +116,8 @@ GateTick(r) ==
        /\ db' = [db EXCEPT ![r] =
             CASE result[r] = "pass" ->
                    [IF d.docsDone THEN Done(d) ELSE Spawn(d, "reviewer")
-                    EXCEPT !.gated = d.head, !.event = ""]
+                     EXCEPT !.gated = d.head, !.head_sha = d.head,
+                            !.outside = FALSE, !.event = ""]
               [] result[r] = "fail" -> Attention(d, "gate_checking")
               [] pending[r] -> Attention(d, "gate_checking")
               [] OTHER -> d]
@@ -160,7 +165,7 @@ HeadCommit(r, outside) ==
        ELSE ~db[r].docsMoved
     /\ db' = [db EXCEPT ![r].head = @ + 1,
                         ![r].docsMoved = @ \/ db[r].state = "docs_updating",
-                        ![r].outside = outside]
+                         ![r].outside = @ \/ outside]
     /\ UNCHANGED <<host, pc, pending, result, retiring, crashes, autoOK>>
 
 Answer(r) ==
@@ -173,8 +178,18 @@ Answer(r) ==
 Resume(r) ==
     /\ db[r].state \in {"paused", "needs_attention"}
     /\ ~db[r].resumed
+    /\ ~db[r].capStop \/ Mutation = "resume_cap"
     /\ db' = [db EXCEPT ![r] = WithState(@, @.pausedFrom),
                         ![r].resumed = TRUE]
+    /\ UNCHANGED <<host, pc, pending, result, retiring, crashes, autoOK>>
+
+ResumeExtra(r) ==
+    /\ db[r].state = "needs_attention"
+    /\ db[r].capStop
+    /\ ~db[r].resumed
+    /\ db' = [db EXCEPT ![r] = WithState(@, @.pausedFrom),
+                         ![r].extra = @ + 1, ![r].capStop = FALSE,
+                         ![r].resumed = TRUE]
     /\ UNCHANGED <<host, pc, pending, result, retiring, crashes, autoOK>>
 
 Cancel(r) ==
@@ -188,7 +203,8 @@ Crash ==
     /\ pc' = [r \in Runs |-> "scan"]
     /\ pending' = [r \in Runs |-> FALSE]
     /\ result' = [r \in Runs |-> ""]
-    /\ retiring' = [r \in Runs |-> <<>>]
+    /\ retiring' = IF Mutation = "volatile_retire"
+                   THEN [r \in Runs |-> <<>>] ELSE retiring
     /\ UNCHANGED <<db, host, autoOK>>
 
 \* Models a perpetually unavailable provider/worker slot, not a crash loop.
@@ -203,7 +219,7 @@ Next == Crash \/ \E r \in Runs:
     \/ (\E event \in {"report", "pass", "fail", "question"}: Report(r, event))
     \/ (\E outcome \in {"pass", "fail"}: GateResult(r, outcome))
     \/ (\E outside \in BOOLEAN: HeadCommit(r, outside))
-    \/ Answer(r) \/ Resume(r) \/ Cancel(r)
+    \/ Answer(r) \/ Resume(r) \/ ResumeExtra(r) \/ Cancel(r)
 Spec == Init /\ [][Next]_vars
         /\ \A r \in Runs:
              WF_vars(IF Mutation = "stall" THEN Stall(r) ELSE Tick(r))
@@ -218,9 +234,12 @@ TypeOK ==
     /\ \A r \in Runs:
          /\ db[r].state \in States
          /\ db[r].role \in Roles
-         /\ db[r].rounds \in 0..(MaxReviewRounds + 1)
+          /\ db[r].rounds \in 0..(MaxReviewRounds + 1)
+          /\ db[r].extra \in 0..1
+          /\ db[r].capStop \in BOOLEAN
          /\ db[r].head \in 0..2
-         /\ db[r].gated \in -1..2
+          /\ db[r].gated \in -1..2
+          /\ db[r].head_sha \in -1..2
          /\ host[r] \subseteq (Roles \X (0..12) \X (0..1))
          /\ retiring[r] \in (Roles \X (0..12) \X {0}) \cup {<<>>}
          /\ db[r].seq \in 0..12
@@ -244,18 +263,21 @@ NoDoubleSpawn == \A r \in Runs: \A role \in Roles:
     Cardinality({t \in host[r]: t[1] = role}) <= 1
 AutoResumeOnlyWhenAnswered == autoOK
 RegateAfterDocs == \A r \in Runs:
-    RegateDocs /\ db[r].docsMoved /\ db[r].state = "ready"
+    db[r].docsMoved /\ db[r].outside /\ db[r].state = "ready"
     => db[r].gated = db[r].head
-ReviewRoundsBounded == \A r \in Runs: db[r].rounds <= MaxReviewRounds
+ReviewRoundsBounded == \A r \in Runs:
+    db[r].rounds <= MaxReviewRounds + db[r].extra
 RunsProgress == \A r \in Runs:
     (db[r].state \notin Finals \cup {"paused"})
     ~> (db[r].state \in Finals \cup {"paused"})
 RunsProgressOrAttention == \A r \in Runs:
-    (db[r].state \notin Finals \cup {"paused", "needs_attention"})
-    ~> (db[r].state \in Finals \cup {"paused", "needs_attention"})
+    LET stops == Finals \cup {"paused"} \cup
+                 (IF Mutation = "attention_not_stop" THEN {} ELSE {"needs_attention"})
+    IN (db[r].state \notin stops) ~> (db[r].state \in stops)
 RegateOutsideAgents == \A r \in Runs:
-    db[r].outside => (RegateDocs /\ db[r].docsMoved /\ db[r].state = "ready"
-                     => db[r].gated = db[r].head)
+    db[r].state = "ready" =>
+        /\ db[r].head_sha = db[r].head
+        /\ db[r].gated = db[r].head \/ ~db[r].outside
 NoManualResume == \A r \in Runs: ~db[r].resumed
 OutsideDocsOnly == \A r \in Runs: db[r].docsMoved => db[r].outside
 NoRetirementCrash == crashes' = crashes \/ \A r \in Runs: retiring[r] = <<>>

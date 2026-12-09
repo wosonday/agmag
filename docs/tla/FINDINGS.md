@@ -262,6 +262,9 @@ Existing LF endings are preserved. WSL gates were not run in this lane.
 
 ## Managed rotation
 
+Historical **0.10.2** diagnosis. The checked-in model now represents 0.10.3;
+the fixes, updated contract and current commands/results are recorded below.
+
 Task 4 models `src/rotation.rs` without changing production code. The
 checked-in default configuration intentionally fails `OneRotationPerTerminal`.
 The requested properties are not all true of today's implementation.
@@ -409,6 +412,9 @@ Existing LF endings were preserved. WSL was not run in this lane.
 
 ## Workflow lifecycle
 
+Historical **0.10.2** diagnosis. The 0.10.3 re-check below supersedes the
+old characterization assertions and diagnostic configurations.
+
 Task 3, 2026-12-08. **No `src/` changes; CEO decision required before fixes.**
 The literal plan properties expose three policy/contract mismatches and
 one crash-recovery defect, not newly fixed bugs. The model uses Rust's `ready`
@@ -430,8 +436,10 @@ states**, depth **66**. `TypeOK`, `TerminalAbsorbing`,
 weaker `RunsProgressOrAttention` all pass over that graph. A worker and a
 reviewer can coexist; the spawn property counts terminals per run **and role**.
 `auto_resume = off` also passes these checks (27,167 generated / 17,512 distinct,
-depth 62). With `regate_after_docs = false`, the conditional regate check is
-vacuous as intended; the other checks pass (39,937 / 25,039, depth 63).
+depth 62). In the historical 0.10.2 model, `regate_after_docs = false`
+disabled the conditional regate check (39,937 / 25,039, depth 63).
+This no longer describes the protocol: since Task 2 of 0.10.3 the
+`gate_sha` rule regates changes outside `.agents/` regardless of this knob.
 
 | Literal property, isolated | Result | Trace states (including Init) | Distinct visited |
 | --- | --- | ---: | ---: |
@@ -570,3 +578,127 @@ Windows gates passed: `cargo fmt --check`,
 `cargo test --offline --no-fail-fast` (**1,381 passed**, zero failed, one
 pre-existing ignored fixture). Workflow test count is 119 → 123.
 WSL gates were not run in this lane.
+
+## 0.10.3: fixes re-checked
+
+Task 7, 2026-12-09. The models now describe the merged Tasks 1–6 protocol;
+no production Rust, dependencies, schema or release metadata changed here.
+The old 0.10.2 traces above remain historical evidence, not current results.
+
+### Contracts, bounds and environment
+
+- L1: `gated` represents durable `gate_sha`, never the receipt's `head_sha`.
+  A ready receipt records current HEAD and requires a gate at HEAD or an
+  `.agents/`-only diff **since the last gate**. Changes outside `.agents/`
+  accumulate across commits until a gate passes, irrespective of
+  `regate_after_docs`. This knob no longer makes the check vacuous.
+- L2: the cap is `MaxReviewRounds + extra`; only user `ResumeExtra` grants
+  extra at a review-cap stop. Ordinary resume of other stops is unchanged.
+- L3: `RunsProgressOrAttention` is the approved liveness contract.
+  `needs_attention` is a durable user stop, not a promise of automatic progress.
+- L4: `retiring` is the durable `retire_pending` outbox, saved in the same
+  action as the stage transition and drained before advancing after restart.
+  The host/DB boundary remains split; no crash-excluding constraint is used.
+- R1: start checks/inserts atomically. R2: `cancelled` is a finishing outcome.
+  R3: a busy pending row gets one warning without sending/killing/spawning.
+  R4/R5: machine-blocked successor spawns reach `needs_attention` at the
+  spawn-wait deadline, leaving the source untouched.
+- Environment assumptions, explicitly under weak fairness: **a busy agent
+  eventually becomes idle** (`AgentIdle`), and **a provider block is
+  eventually lifted** (`ProviderUnblock`). Quota windows reset at `resets_at`;
+  a budget block is lifted by the user. An idle interactive pending row can
+  wait indefinitely while `successor_blocked` holds; it has no spawn-wait
+  deadline, by design. Provider prechecks at `handoff_ready` can wait too.
+  Provider and machine pressure are separate variables; machine pressure
+  needs no eventual-unblock assumption because its waits have deadlines.
+
+Bounds: one workflow run, review cap 2 plus one explicit extra grant, HEAD
+0..2, one crash; one rotation source across OpenCode/Claude/Codex, two
+one-shot rows, deadline 2, one crash. Rotation permits one busy episode and
+one provider-block episode per behavior, with arbitrary finite duration;
+this excludes adversarial endless reblocking that per-action weak fairness
+alone cannot cure. These are bounded protocol checks, not an unbounded proof.
+Workflow retirement models successful OpenCode retirement; manual interactive
+retirement, legacy NULL gate metadata and Git/DB/host errors remain covered
+by Rust regressions rather than additional model state.
+
+Tool: Temurin 21.0.13.1, Windows, TLC **2026.12.06.053005 (ee917f6)**,
+same jar/hash as above. One worker, seed 1, fingerprint polynomial 0.
+The [README recipe](README.md#isolated-checks-and-mutations) asserts exact
+property diagnostics and exit codes. All configs, logs and TLC state files
+are outside the repo at `%LOCALAPPDATA%/Temp/opencode/agm-task7`.
+
+### Red → green and sensitivity
+
+The corrected default contracts were written first and checked against the
+old models: workflow failed `NoDoubleSpawn` (exit 12, 3,145 generated /
+1,972 distinct); atomic rotation still failed `RotationsFinish` (exit 13,
+48,224 / 11,284). After updating the protocols, workflow passes all default
+invariants and `RunsProgressOrAttention`: **26,271 generated / 14,276 distinct,
+depth 66**, queue exhausted. `AutoResume = "off"` also passes all checks
+(15,728 / 8,718, depth 62); `RegateDocs = FALSE` passes with the identical
+default graph (26,271 / 14,276, depth 66), non-vacuously.
+
+Rotation passes all six default invariants (`NeverKillInteractive`,
+`OneRotationPerTerminal`, `SuccessorAfterHandoff`, `NoOrphanAfterCrash`,
+`BusyPendingWarns`, `SpawnTimeoutKeepsSource`) and all six temporal
+properties (`CrashRecoveryCompletes`, `RotationsFinish`, `CancelledFinishes`,
+`PendingAdvances`, `InteractiveReadyAdvances`, `OpenCodeRequestAdvances`):
+**4,224,318 generated / 721,344 distinct, depth 39**, queue exhausted.
+TLC completed all 12 temporal branches (8,656,128 product states), exit 0.
+The one-worker full run took 21 minutes 15 seconds.
+
+Every mutation below was checked independently against a property that
+passes in its unmutated default model. Counts include Init and use the
+final TLC summary, not an intermediate progress line. Safety witnesses are
+breadth-first; temporal witnesses/counts can vary with checking timing.
+
+| Finding | Fixed rule / passing property | Mutation restoring the defect | Exit | Generated / distinct visited |
+| --- | --- | --- | ---: | ---: |
+| L1 | gated HEAD or `.agents/`-only diff / `RegateOutsideAgents` | `skip_regate` | 12 | 2,694 / 1,561 |
+| L2 | user-only extra grant / `ReviewRoundsBounded` | `resume_cap` (ordinary resume bypasses grant) | 12 | 19,450 / 10,500 |
+| L2 | cap stop / `ReviewRoundsBounded` | `round_cap` | 12 | 19,473 / 10,716 |
+| L3 | attention is a user stop / `RunsProgressOrAttention` | `attention_not_stop` | 13 | 26,271 / 14,276 |
+| L4 | durable retirement / `NoDoubleSpawn` | `volatile_retire` (crash loses outbox) | 12 | 3,145 / 1,972 |
+| R1 | atomic start / `OneRotationPerTerminal` | `StartMode = "current"` | 12 | 2,085 / 713 |
+| R2 | cancellation finishes / `CancelledFinishes` | `exclude_cancelled` | 13 | 59,172 / 14,518 |
+| R3 | one warning / `BusyPendingWarns` | `no_warning` | 12 | 4,341 / 1,477 |
+| R3 | eventual idle / `RotationsFinish` | `no_idle_fairness` | 13 | 63,948 / 15,539 |
+| R4 | interactive spawn deadline / `InteractiveReadyAdvances` | `no_interactive_deadline` | 13 | 1,670,510 / 311,729 |
+| R5 | OpenCode spawn deadline / `OpenCodeRequestAdvances` | `no_opencode_deadline` | 13 | 1,075,882 / 212,104 |
+| Provider backpressure | eventual provider unblock / `RotationsFinish` | `no_provider_fairness` | 13 | 51,333 / 12,825 |
+
+The provider fairness mutation specifically allows a provider block to
+persist forever with fair ticks and clock. TLC reports **`RotationsFinish`
+violated**, recording the environmental dependency rather than adding an
+unapproved code deadline.
+
+Existing defenses were also re-checked for mutation sensitivity:
+
+| Mutation | Property violated | Exit | Generated / distinct visited |
+| --- | --- | ---: | ---: |
+| workflow `terminal_escape` | `TerminalAbsorbing` | 12 | 11 / 9 |
+| workflow `double_spawn` | `NoDoubleSpawn` | 12 | 37 / 31 |
+| workflow `unanswered` | `AutoResumeOnlyWhenAnswered` | 12 | 59 / 43 |
+| workflow `stall` | `RunsProgressOrAttention` | 13 | 11 / 8 |
+| rotation `MUT_KILL_INTERACTIVE` | `NeverKillInteractive` | 12 | 14,779 / 4,377 |
+| rotation `MUT_SKIP_HANDOFF` | `SuccessorAfterHandoff` | 12 | 14,590 / 4,429 |
+| rotation `MUT_REOPEN_ON_RECOVERY` | `NoOrphanAfterCrash` | 12 | 195,739 / 41,627 |
+| rotation `MUT_NO_LINK_TIMEOUT` | `RotationsFinish` | 13 | 1,253,128 / 244,093 |
+
+### Rust regressions and gates
+
+- Renamed `lifecycle_cex_attention_does_not_progress_reproduces` to
+  `attention_is_a_user_stop_with_inbox_item`; added assertions that exactly
+  one workflow `needs_attention` inbox item names the task after repeated
+  restarts/ticks.
+- Renamed `rotation_cex_cancelled_outcome_reproduces` to
+  `cancelled_is_a_terminal_outcome`; stable cancellation makes no external calls.
+- These contract-only regressions already pass against the fixed runtime;
+  the red checks above are at the model seam, not invented runtime defects.
+  No `#[test]` was removed or ignored: workflow **131**, rotation **54**.
+- Windows gates passed: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`,
+  `cargo test --offline --no-fail-fast`: **1,410 passed**, zero failed,
+  one pre-existing ignored fixture. Existing LF endings are preserved.
+  WSL gates were not run in this lane.

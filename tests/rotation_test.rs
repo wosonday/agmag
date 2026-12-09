@@ -1700,7 +1700,7 @@ fn start_rolls_back_on_insert_error() -> Result<()> {
 }
 
 #[test]
-fn rotation_cex_cancelled_outcome_reproduces() -> Result<()> {
+fn cancelled_is_a_terminal_outcome() -> Result<()> {
     let (store, sid, _tmp) = managed_at("codex", Source::Codex, 55)?;
     let cfg = Config::builtin();
     let hc = FakeHc::default();
@@ -1719,7 +1719,7 @@ fn rotation_cex_cancelled_outcome_reproduces() -> Result<()> {
     for now in [2_000, 3_000] {
         rotation::tick(&store, &cfg, &hc, &git, now)?;
     }
-    // R2: cancellation is terminal, but outside the plan's three outcomes.
+    // R2: cancellation is an accepted terminal outcome, never automatically resumed.
     assert_eq!(state(&store), "cancelled");
     assert!(hc.calls.borrow().is_empty());
     Ok(())

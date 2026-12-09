@@ -1645,6 +1645,75 @@ fn non_ascii_deleted_path_without_collision_restores() {
 
 #[cfg(unix)]
 #[test]
+fn git_failure_in_restore_check_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let repo = new_repo(tmp);
+    fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    commit_all(&repo, "ignore logs");
+    let before = head_sha(&repo);
+    // Fail only the restore check's DT diff: git status, reset and the worktree
+    // stay healthy, so a hidden git failure is the only way the reset can run.
+    let shim = tmp.join("gitshim");
+    fs::create_dir_all(&shim).unwrap();
+    let real = std::env::split_paths(&std::env::var("PATH").unwrap())
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .expect("git must be on PATH");
+    let shim_git = shim.join("git");
+    fs::write(
+        &shim_git,
+        format!(
+            "#!/usr/bin/env bash\n\
+             for a in \"$@\"; do\n\
+               [ \"$a\" = \"--diff-filter=DT\" ] && {{ echo 'fatal: injected git diff failure' >&2; exit 1; }}\n\
+             done\n\
+             exec {} \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&shim_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap());
+    write_stub(tmp, ADD_TEST);
+    let out = run_script_env(
+        &[
+            "tasks",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--plan",
+            tmp.join("plan.md").to_str().unwrap(),
+            "--batch",
+            "b1",
+            "--gates",
+            "git rm -q -f src/a.rs; mkdir -p src/a.rs; echo keep > src/a.rs/ignored.log; exit 1",
+            "1:stub/a,stub/b",
+        ],
+        tmp,
+        &[("PATH", &path)],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(head_sha(&repo), before);
+    assert_eq!(
+        fs::read_to_string(repo.join("src/a.rs/ignored.log")).unwrap(),
+        "keep\n",
+        "a failed git list must not let the restore reset over the ignored file"
+    );
+    let runs = runs(tmp);
+    assert_eq!(runs.len(), 1, "a failed restore check stops the fallback");
+    assert!(
+        runs[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not restore worker worktree"),
+        "{}",
+        runs[0]["detail"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn commit_prefix_config_does_not_break_runner() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();

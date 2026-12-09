@@ -1826,6 +1826,60 @@ fn daemon_stop_refused_for_worker_terminal() {
 }
 
 #[test]
+fn interval_zero_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["daemon", "--interval", "0"],
+        vec!["daemon", "--bg", "--interval", "0"],
+        vec!["daemon", "restart", "--interval", "0"],
+    ] {
+        let out = agm_env(tmp.path(), &args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--interval must be >= 1"),
+            "{out:?}"
+        );
+    }
+    assert!(!tmp.path().join("home").exists());
+}
+
+#[test]
+fn daemon_restart_refused_for_worker_terminal() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "worker");
+    let out = agm_env(
+        tmp.path(),
+        &["daemon", "restart"],
+        &[("HC_TERMINAL_ID", "t5")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("worker terminals may not run agm daemon restart"),
+        "{out:?}"
+    );
+    assert!(!tmp.path().join("home/daemon.stop").exists());
+    assert!(!tmp.path().join("home/daemon.log").exists());
+}
+
+#[test]
+fn daemon_restart_refused_in_headless_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = agm_env(
+        tmp.path(),
+        &["daemon", "restart"],
+        &[("AGM_RUN_ID", "run:999")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("headless run"),
+        "{out:?}"
+    );
+    assert!(!tmp.path().join("home").exists());
+}
+
+#[test]
 fn daemon_bg_refused_for_worker_terminal() {
     let tmp = sandbox(None);
     let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();

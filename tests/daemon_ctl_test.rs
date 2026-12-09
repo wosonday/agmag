@@ -41,17 +41,154 @@ fn output_json(output: Output) -> anyhow::Result<Value> {
 const PID_JSON: &str = r#"{"pid":123,"start_time":456,"started_ms":789,"version":"0.11.1"}"#;
 
 #[test]
+fn acquire_writes_settings_file() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    let _guard = acquire(&paths, 3)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&paths.settings)?)?,
+        json!({"interval": 3})
+    );
+    let DaemonState::Running(record) = status(&paths)? else {
+        panic!("daemon not running");
+    };
+    assert_eq!(record.interval, Some(3));
+    Ok(())
+}
+
+#[test]
+fn stop_keeps_settings_file() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let guard = acquire(&paths, 3)?;
+        let paths = &paths;
+        scope.spawn(move || {
+            while !stop_requested(paths) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(guard);
+        });
+        assert!(matches!(
+            stop(paths, Duration::from_secs(5), &|_, _| panic!("called kill"))?,
+            StopOutcome::Graceful
+        ));
+        Ok(())
+    })?;
+    assert_eq!(
+        agmag::daemon_ctl::remembered_settings(&paths)?
+            .unwrap()
+            .interval,
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn old_pid_file_without_interval_parses() -> anyhow::Result<()> {
+    let record: PidRecord = serde_json::from_str(PID_JSON)?;
+    assert_eq!(record.interval, None);
+    Ok(())
+}
+
+#[test]
+fn resolve_interval_prefers_explicit() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    fs::write(&paths.settings, r#"{"interval":3}"#)?;
+    assert_eq!(agmag::daemon_ctl::resolve_interval(Some(7), &paths)?, 7);
+    fs::write(&paths.settings, "invalid")?;
+    assert_eq!(agmag::daemon_ctl::resolve_interval(Some(7), &paths)?, 7);
+    Ok(())
+}
+
+#[test]
+fn resolve_interval_uses_remembered() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    fs::write(&paths.settings, r#"{"interval":1}"#)?;
+    assert_eq!(agmag::daemon_ctl::resolve_interval(None, &paths)?, 1);
+    Ok(())
+}
+
+#[test]
+fn resolve_interval_defaults_to_10_without_file() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    assert!(agmag::daemon_ctl::remembered_settings(&paths)?.is_none());
+    assert_eq!(agmag::daemon_ctl::resolve_interval(None, &paths)?, 10);
+    assert!(!paths.settings.exists());
+    Ok(())
+}
+
+#[test]
+fn invalid_or_unreadable_settings_are_reported() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    for invalid in ["invalid", "{}", r#"{"interval":0}"#, r#"{"interval":-1}"#] {
+        fs::write(&paths.settings, invalid)?;
+        assert!(agmag::daemon_ctl::remembered_settings(&paths).is_err());
+        assert_eq!(agmag::daemon_ctl::resolve_interval(None, &paths)?, 10);
+    }
+    fs::remove_file(&paths.settings)?;
+    fs::create_dir(&paths.settings)?;
+    assert!(agmag::daemon_ctl::remembered_settings(&paths).is_err());
+    assert_eq!(agmag::daemon_ctl::resolve_interval(None, &paths)?, 10);
+    assert!(agmag::daemon_ctl::resolve_interval(Some(0), &paths).is_err());
+    Ok(())
+}
+
+#[test]
+fn restart_refused_starts_nothing() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    let _guard = acquire(&paths, 3)?;
+    let mut record: PidRecord = serde_json::from_slice(&fs::read(&paths.pid)?)?;
+    record.start_time += 1;
+    fs::write(&paths.pid, serde_json::to_vec(&record)?)?;
+    let (outcome, record) = agmag::daemon_ctl::restart(
+        &paths,
+        Duration::ZERO,
+        &|_, _| panic!("called kill"),
+        &|| panic!("called start"),
+    )?;
+    assert!(matches!(outcome, StopOutcome::Refused(reason) if reason.contains("start time")));
+    assert!(record.is_none());
+    Ok(())
+}
+
+#[test]
+fn restart_when_not_running_starts() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = DaemonPaths::new(tmp.path());
+    let calls = std::cell::Cell::new(0);
+    let (outcome, record) = agmag::daemon_ctl::restart(
+        &paths,
+        Duration::ZERO,
+        &|_, _| panic!("called kill"),
+        &|| {
+            calls.set(calls.get() + 1);
+            Ok(serde_json::from_str(PID_JSON)?)
+        },
+    )?;
+    assert!(matches!(outcome, StopOutcome::NotRunning));
+    assert_eq!(record.unwrap().interval, None);
+    assert_eq!(calls.get(), 1);
+    Ok(())
+}
+
+#[test]
 fn acquire_writes_pid_and_blocks_second_acquire() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = DaemonPaths::new(&tmp.path().join("new-home"));
-    let guard = acquire(&paths)?;
+    let guard = acquire(&paths, 10)?;
     let bytes = fs::read(&paths.pid)?;
     let pid: PidRecord = serde_json::from_slice(&bytes)?;
     assert_eq!(pid.pid, std::process::id());
     assert!(pid.start_time > 0);
     assert!(pid.started_ms / 1000 >= pid.start_time as i64);
     assert_eq!(pid.version, env!("CARGO_PKG_VERSION"));
-    let Err(err) = acquire(&paths) else {
+    let Err(err) = acquire(&paths, 10) else {
         panic!("second acquire succeeded while the guard was live");
     };
     assert_eq!(
@@ -68,14 +205,14 @@ fn acquire_writes_pid_and_blocks_second_acquire() -> anyhow::Result<()> {
 fn acquire_after_guard_drop_succeeds() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = DaemonPaths::new(tmp.path());
-    drop(acquire(&paths)?);
+    drop(acquire(&paths, 10)?);
     assert!(paths.lock.exists(), "the lock file must keep its identity");
     // On Linux a child that another test forks keeps a copy of the flock descriptor until its exec
     // finishes (O_CLOEXEC closes it only then). A slow exec, such as a binary on a WSL /mnt drive,
     // can hold the released lock briefly, so retry for a short, bounded time.
     let deadline = Instant::now() + Duration::from_secs(2);
     let _guard = loop {
-        match acquire(&paths) {
+        match acquire(&paths, 10) {
             Ok(guard) => break guard,
             Err(_) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -91,7 +228,7 @@ fn acquire_after_guard_drop_succeeds() -> anyhow::Result<()> {
 fn status_running_reports_pid() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = DaemonPaths::new(tmp.path());
-    let _guard = acquire(&paths)?;
+    let _guard = acquire(&paths, 10)?;
     let DaemonState::Running(record) = status(&paths)? else {
         panic!("status did not see the held lock");
     };
@@ -119,7 +256,7 @@ fn stale_pid_without_lock_is_not_running() -> anyhow::Result<()> {
     assert_eq!(stale.pid, std::process::id());
     assert_eq!(stale.start_time, 1);
     assert!(!paths.lock.exists());
-    let _guard = acquire(&paths)?;
+    let _guard = acquire(&paths, 10)?;
     assert!(matches!(status(&paths)?, DaemonState::Running(record) if record.start_time > 1));
     Ok(())
 }
@@ -130,12 +267,12 @@ fn stop_file_is_cleared_on_acquire() -> anyhow::Result<()> {
     let paths = DaemonPaths::new(tmp.path());
     fs::write(&paths.stop, "")?;
     assert!(stop_requested(&paths));
-    let _guard = acquire(&paths)?;
+    let _guard = acquire(&paths, 10)?;
     assert!(!stop_requested(&paths));
     assert!(!paths.stop.exists());
     fs::write(&paths.stop, "")?;
     assert!(stop_requested(&paths));
-    assert!(acquire(&paths).is_err());
+    assert!(acquire(&paths, 10).is_err());
     assert!(
         stop_requested(&paths),
         "a competing daemon must leave the request intact"
@@ -147,7 +284,7 @@ fn stop_file_is_cleared_on_acquire() -> anyhow::Result<()> {
 fn stop_request_for_an_earlier_daemon_is_ignored() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = DaemonPaths::new(tmp.path());
-    let _guard = acquire(&paths)?;
+    let _guard = acquire(&paths, 10)?;
     fs::write(&paths.stop, PID_JSON)?;
     assert!(!stop_requested(&paths));
     Ok(())
@@ -198,7 +335,7 @@ fn daemon_status_json_shape() -> anyhow::Result<()> {
     assert_eq!(
         output_json(cmd.output()?)?,
         json!({"running": true, "pid": 123, "start_time": 456,
-            "started_ms": 789, "version": "0.11.1"})
+            "started_ms": 789, "version": "0.11.1", "interval": null})
     );
     drop(lock);
 
@@ -288,7 +425,7 @@ fn bg_start_status_stop_round_trip() -> anyhow::Result<()> {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!(
-            "agm daemon started (pid {}, log {})",
+            "agm daemon started (pid {}, interval 1s, log {})",
             payload["pid"],
             bg.0.log.display()
         )
@@ -309,6 +446,97 @@ fn bg_start_status_stop_round_trip() -> anyhow::Result<()> {
         log.starts_with("previous run\n") && log.contains("watching (every 1s)"),
         "{log}"
     );
+    Ok(())
+}
+
+#[test]
+fn bg_without_interval_reuses_remembered_interval() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let bg = setup_background(tmp.path())?;
+    let out = agm(tmp.path())
+        .args(["daemon", "--bg", "--interval", "3"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let out = agm(tmp.path()).args(["daemon", "stop"]).output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(bg.0.settings.is_file());
+    let out = agm(tmp.path()).args(["daemon", "--bg"]).output()?;
+    assert!(out.status.success(), "{out:?}");
+    let payload = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    assert_eq!(payload["interval"], 3);
+    Ok(())
+}
+
+#[test]
+fn restart_keeps_interval_and_changes_pid() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let bg = setup_background(tmp.path())?;
+    let out = agm(tmp.path())
+        .args(["daemon", "--bg", "--interval", "3"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let before = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    let out = agm(tmp.path()).args(["daemon", "restart"]).output()?;
+    assert!(out.status.success(), "{out:?}");
+    let after = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    assert_ne!(before["pid"], after["pid"]);
+    assert_eq!(after["interval"], 3);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!(
+            "stopped\nagm daemon started (pid {}, interval 3s, log {})",
+            after["pid"],
+            bg.0.log.display()
+        )
+    );
+    let out = agm(tmp.path())
+        .args(["daemon", "restart", "--interval", "1", "--timeout", "10"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let after = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    assert_eq!(after["interval"], 1);
+    Ok(())
+}
+
+#[test]
+fn restart_old_pid_without_settings_defaults_to_10() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let bg = setup_background(tmp.path())?;
+    assert!(
+        launcher_output(launch_background(tmp.path())?)?
+            .status
+            .success()
+    );
+    let mut old: Value = serde_json::from_slice(&fs::read(&bg.0.pid)?)?;
+    old.as_object_mut().unwrap().remove("interval");
+    fs::write(&bg.0.pid, serde_json::to_vec(&old)?)?;
+    fs::remove_file(&bg.0.settings)?;
+    let payload = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    assert_eq!(payload["interval"], Value::Null);
+    let out = agm(tmp.path())
+        .args(["daemon", "restart", "--timeout", "2"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let payload = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    assert_eq!(payload["interval"], 10);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("stopped\n"),
+        "{out:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_settings_file_warns_and_uses_default() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let bg = setup_background(tmp.path())?;
+    fs::write(&bg.0.settings, "invalid")?;
+    let out = agm(tmp.path()).args(["daemon", "--bg"]).output()?;
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("daemon.json").count(), 1, "{stderr}");
+    let payload = output_json(agm(tmp.path()).args(["daemon", "status"]).output()?)?;
+    assert_eq!(payload["interval"], 10);
     Ok(())
 }
 
@@ -414,6 +642,7 @@ fn with_stop_target(
             start_time,
             started_ms: 0,
             version: env!("CARGO_PKG_VERSION").into(),
+            interval: Some(10),
         };
         fs::write(&paths.pid, serde_json::to_vec(&record)?)?;
         test(&paths, lock, record)
@@ -520,7 +749,7 @@ fn stop_checks_executable_case_according_to_platform() -> anyhow::Result<()> {
 fn stop_refuses_on_start_time_mismatch() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = DaemonPaths::new(tmp.path());
-    let _guard = acquire(&paths)?;
+    let _guard = acquire(&paths, 10)?;
     let mut record: PidRecord = serde_json::from_slice(&fs::read(&paths.pid)?)?;
     record.start_time += 1;
     fs::write(&paths.pid, serde_json::to_vec(&record)?)?;
@@ -533,7 +762,7 @@ fn stop_refuses_on_start_time_mismatch() -> anyhow::Result<()> {
 fn stop_refuses_when_exe_is_not_agm() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = DaemonPaths::new(tmp.path());
-    let _guard = acquire(&paths)?;
+    let _guard = acquire(&paths, 10)?;
     let outcome = stop(&paths, Duration::ZERO, &|_, _| panic!("called kill"))?;
     assert!(matches!(outcome, StopOutcome::Refused(reason) if reason.contains("executable")));
     Ok(())

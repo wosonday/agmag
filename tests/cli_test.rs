@@ -84,7 +84,7 @@ fn release_version_is_consistent_across_version_files() {
         "Cargo.lock agmag entry must be {version}"
     );
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
-    let heading = format!("## [{version}] - 2026-12-09");
+    let heading = format!("## [{version}] - 2026-12-10");
     assert!(
         changelog.lines().any(|line| line == heading),
         "CHANGELOG.md must have the heading {heading}"
@@ -176,15 +176,30 @@ fn release_docs_cover_daemon_bg_and_stop() {
 #[test]
 fn release_docs_cover_restart_and_provider_deadline() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in [
-        "CHANGELOG.md",
-        "README.md",
-        "README_vi.md",
-        "docs/AGM-0.4.0-GUIDE.md",
+    // The CHANGELOG and the guide must carry the claims in their 0.11.3 section,
+    // not anywhere in the file; the READMEs have no per-release sections.
+    for (name, start, next) in [
+        ("CHANGELOG.md", Some("## [0.11.3]"), "\n## ["),
+        ("README.md", None, ""),
+        ("README_vi.md", None, ""),
+        (
+            "docs/AGM-0.4.0-GUIDE.md",
+            Some("### 12.9. agm 0.11.3"),
+            "\n#",
+        ),
     ] {
-        let doc = fs::read_to_string(root.join(name)).unwrap();
+        let full = fs::read_to_string(root.join(name)).unwrap();
+        let doc = match start {
+            Some(start) => {
+                let at = full
+                    .find(start)
+                    .unwrap_or_else(|| panic!("{name} must have a section {start}"));
+                let rest = &full[at + start.len()..];
+                &rest[..rest.find(next).unwrap_or(rest.len())]
+            }
+            None => full.as_str(),
+        };
         for token in [
-            "0.11.3",
             "daemon.json",
             "agm daemon restart",
             "--interval 0",

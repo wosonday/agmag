@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{Transaction, TransactionBehavior};
 use serde_json::Value;
 
 use crate::model::{QuotaSnapshot, QuotaWindow, parse_rfc3339_ms};
@@ -118,33 +119,43 @@ pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsagePar
     if parsed.snapshots.is_empty() && parsed.unknown_ids.is_empty() {
         return Ok(parsed);
     }
-    // Quota rows and their warnings commit together: a failed warning leaves no rows. A savepoint
-    // (not BEGIN) also works when the caller already holds a transaction.
-    store.with_savepoint(|_| {
-        for snap in &parsed.snapshots {
-            store.insert_quota(snap)?;
-        }
-        for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
-            let key = format!("agy_bucket_seen:{id}");
-            // Mark the id only when an item was really opened: an identical open item must not
-            // swallow the next id. JSON quoting keeps distinct (id, window) pairs distinct texts.
-            if store.setting(&key)?.is_none()
-                && store
-                    .open_inbox(
-                        None,
-                        "quota",
-                        Some("agy_bucket"),
-                        &bucket_text(id, window),
-                        now_ms,
-                    )?
-                    .is_some()
-            {
-                store.set_setting(&key, "1")?;
-            }
-        }
-        Ok(())
-    })?;
+    // Quota rows and their warnings commit together: a failed warning leaves no rows.
+    // On its own, take the write lock before the first read (BEGIN IMMEDIATE): a deferred
+    // read-then-write in WAL fails with SQLITE_BUSY_SNAPSHOT when the daemon commits in between.
+    // Inside a caller's transaction, nest as a savepoint (BEGIN would fail there).
+    if store.conn().is_autocommit() {
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+        write_usage(store, &parsed, now_ms)?;
+        tx.commit()?;
+    } else {
+        store.with_savepoint(|_| write_usage(store, &parsed, now_ms))?;
+    }
     Ok(parsed)
+}
+
+fn write_usage(store: &Store, parsed: &UsageParse, now_ms: i64) -> Result<()> {
+    for snap in &parsed.snapshots {
+        store.insert_quota(snap)?;
+    }
+    for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
+        let key = format!("agy_bucket_seen:{id}");
+        // Mark the id only when an item was really opened: an identical open item must not
+        // swallow the next id. JSON quoting keeps distinct (id, window) pairs distinct texts.
+        if store.setting(&key)?.is_none()
+            && store
+                .open_inbox(
+                    None,
+                    "quota",
+                    Some("agy_bucket"),
+                    &bucket_text(id, window),
+                    now_ms,
+                )?
+                .is_some()
+        {
+            store.set_setting(&key, "1")?;
+        }
+    }
+    Ok(())
 }
 
 /// Inbox text for an unrecognised bucket. `id` and `window` are JSON-quoted, so two different pairs never

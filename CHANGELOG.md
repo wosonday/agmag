@@ -7,7 +7,7 @@
 ### Thêm mới
 
 - `agm quota forget <provider>`: xóa mọi dòng hạn mức của provider và các khóa `quota_limited:<provider>:*`, `quota_retired_warned:provider:<provider>:*` trong một savepoint; in `forgot quota provider <p> (<n> rows)`, `--json` trả `{"provider": p, "rows": n}`. Từ chối thoát 1 khi provider còn budget (`provider <p> still has budgets: <scopes>; remove them with agm budget rm <scope> first`) hoặc không có dữ liệu (`no quota data for provider <p>`). Chỉ CLI, từ chối run headless và terminal role `worker`.
-- `[policy].quota_retire_days` (mặc định `14`, `0` = không bao giờ ẩn): cặp `(provider, cửa sổ)` có dòng mới nhất cũ hơn N ngày bị ẩn khỏi `agm quota`, TUI, board và MCP; `agm quota` thêm dòng `hidden (no data for more than N days): …`. Dữ liệu mới làm cặp hiện lại ngay. Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp đã ẩn mở một mục hộp thư `retired_budget` cho mỗi trạng thái, kể cả sau khi người dùng đã đóng mục.
+- `[policy].quota_retire_days` (mặc định `14`, `0` = không bao giờ ẩn): cặp `(provider, cửa sổ)` có dòng mới nhất cũ hơn N ngày bị ẩn khỏi `agm quota`, TUI, board và MCP; `agm quota` thêm dòng `hidden (no data for more than N days): …`. Dữ liệu mới làm cặp hiện lại ngay. Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp đã ẩn mở một mục hộp thư `retired_budget`: không mở trùng khi mục cũ còn mở, và sau khi đóng chỉ mở lại khi có dòng mới hơn.
 
 ### Thay đổi
 

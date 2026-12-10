@@ -8,7 +8,7 @@
 //! Lỗi/không đăng nhập/timeout → không ghi gì, cảnh báo một lần, không bao giờ ghi 0% hay 100%.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::model::{QuotaSnapshot, QuotaWindow};
+use crate::proc::quiet_command;
 use crate::store::Store;
 
 #[derive(Debug, Default)]
@@ -106,7 +107,7 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 pub fn fetch_usage() -> Result<String> {
     let bin = std::env::var("AGM_CODEX_BIN").unwrap_or_else(|_| "codex".into());
     let deadline = Instant::now() + FETCH_TIMEOUT;
-    let mut child = Command::new(&bin)
+    let mut child = quiet_command(&bin)
         .args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

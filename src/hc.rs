@@ -2,11 +2,11 @@
 //! `HcCli` chạy `hc <lệnh> --json`: đầu ra là đúng các đối tượng của API (`hc schema`), không phải văn bản.
 
 use std::collections::BTreeMap;
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::proc::quiet_command;
 use crate::store::TerminalRow;
 
 #[derive(Debug, thiserror::Error)]
@@ -130,7 +130,7 @@ impl Default for HcCli {
 impl HcCli {
     /// `args` đã gồm `--json` ngay sau tên lệnh con. hc báo lỗi bằng `{"error": …}` kể cả khi mã thoát 0.
     fn call(&self, args: &[String]) -> Result<Value> {
-        let out = Command::new(&self.bin)
+        let out = quiet_command(&self.bin)
             .args(args)
             .output()
             .with_context(|| format!("chạy {} {}", self.bin, args.join(" ")))?;

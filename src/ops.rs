@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::sync::{
     Arc, Mutex,
@@ -23,6 +23,7 @@ use agmag::hc::{Hc, HcCli, effective_cwd, terminal_row_from};
 use agmag::launch::{
     check_claude_hook_installed, extract_launch_argv, parse_cmd_tokens, parse_launch_spec,
 };
+use agmag::proc::quiet_command;
 use agmag::store::{BudgetRow, HeadlessRun, MessageRow, RunFilter, Store};
 use agmag::{correlate, daemon, policy, report, rotation, runs};
 
@@ -418,7 +419,7 @@ pub fn daemon_loop(
         let child_slot = Arc::clone(&child_slot);
         std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
-                match Command::new(&hc_bin)
+                match quiet_command(&hc_bin)
                     .args(["events", "--json"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -526,7 +527,7 @@ mod daemon_tests {
         const CHILD: &str = "AGM_DAEMON_LOOP_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let tmp = tempfile::tempdir()?;
-            let out = Command::new(std::env::current_exe()?)
+            let out = quiet_command(std::env::current_exe()?)
                 .args([
                     "--exact",
                     "ops::daemon_tests::daemon_loop_exits_when_stop_requested",
@@ -588,7 +589,7 @@ fn main() {
 }
 "#,
         )?;
-        let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        let built = quiet_command(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .arg(source)
             .arg("-o")
             .arg(&exe)
@@ -598,7 +599,7 @@ fn main() {
     }
 
     fn run_isolated(test: &str, tmp: &tempfile::TempDir, pid_file: &std::path::Path) -> Result<()> {
-        let out = Command::new(std::env::current_exe()?)
+        let out = quiet_command(std::env::current_exe()?)
             .args(["--exact", test])
             .env(HC_PID_FILE, pid_file)
             .env("AGM_HC_BIN", hc_fixture(tmp)?)

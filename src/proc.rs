@@ -1,10 +1,10 @@
 //! Plan and terminate process trees while protecting Claude Code and Codex.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::Child;
+use std::process::{Child, Command};
 
 use anyhow::{Context, Result, ensure};
 use sysinfo::{
@@ -12,6 +12,21 @@ use sysinfo::{
 };
 
 use crate::sysmon::agent_of;
+
+/// Build a child command without opening a console window on Windows.
+pub fn quiet_command(program: impl AsRef<OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
 
 #[derive(Debug)]
 pub struct ProcNode {

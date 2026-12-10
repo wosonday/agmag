@@ -4,13 +4,15 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
+
+use crate::proc::quiet_command;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelCatalog {
@@ -98,7 +100,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Public để test có thể chỉ định binary giả lập.
 pub fn load_with(bin: &str) -> Result<ModelCatalog> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
-    let mut child = Command::new(bin)
+    let mut child = quiet_command(bin)
         .args(["api", "GET", "/api/model"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

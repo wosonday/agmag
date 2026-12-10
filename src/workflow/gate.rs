@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::iter::Peekable;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::str::Lines;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -59,7 +59,7 @@ fn run_gate(job: &GateJob) -> Result<GateOutcome> {
     };
     for segment in split_gate(&job.cmd) {
         let invocation = shell_invocation(shell, program.clone(), &segment);
-        let mut command = Command::new(invocation.program);
+        let mut command = proc::quiet_command(invocation.program);
         command.args(invocation.args);
         if let Some(raw_arg) = invocation.raw_arg {
             #[cfg(windows)]

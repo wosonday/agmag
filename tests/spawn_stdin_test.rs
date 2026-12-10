@@ -14,16 +14,19 @@ fn spawned_children_never_inherit_stdin() -> anyhow::Result<()> {
         if !entry.file_type().is_file() || path.extension().is_none_or(|ext| ext != "rs") {
             continue;
         }
-        // The command factory in proc.rs returns a builder without spawning it.
-        if path == proc_source {
-            continue;
-        }
         let source = fs::read_to_string(path)?;
         let lines: Vec<_> = source
             .lines()
             .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
             .collect();
         for (index, line) in lines.iter().enumerate() {
+            // Only the factory itself is exempt: it returns a builder without spawning it.
+            if path == proc_source
+                && (line.trim_start().starts_with("pub fn quiet_command(")
+                    || line.trim() == "let command = Command::new(program);")
+            {
+                continue;
+            }
             let constructors = line
                 .match_indices("quiet_command(")
                 .chain(line.match_indices("Command::new("));

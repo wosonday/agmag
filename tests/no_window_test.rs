@@ -13,11 +13,19 @@ fn raw_spawns(src_root: &Path) -> Vec<String> {
             continue;
         }
         let relative = path.strip_prefix(src_root).expect("path under source root");
-        if relative == Path::new("proc.rs") || relative == Path::new("daemon_ctl.rs") {
+        if relative == Path::new("daemon_ctl.rs") {
             continue;
         }
+        let in_proc = relative == Path::new("proc.rs");
         let source = fs::read_to_string(path).expect("read Rust source file");
         for (index, line) in source.lines().enumerate() {
+            // In proc.rs only the factory line and its test modules may build a raw Command.
+            if in_proc && line.trim_start().starts_with("#[cfg(test)]") {
+                break;
+            }
+            if in_proc && line.trim() == "let command = Command::new(program);" {
+                continue;
+            }
             if line.contains("Command::new(") {
                 hits.push(format!("{}:{}", relative.display(), index + 1));
             }
@@ -52,10 +60,25 @@ fn scan_allows_proc_and_daemon_ctl() -> std::io::Result<()> {
     let temp = tempfile::tempdir()?;
     let src = temp.path().join("src");
     fs::create_dir(&src)?;
-    for file in ["proc.rs", "daemon_ctl.rs"] {
-        fs::write(src.join(file), r#"Command::new("git")"#)?;
-    }
+    fs::write(src.join("daemon_ctl.rs"), r#"Command::new("git")"#)?;
+    fs::write(
+        src.join("proc.rs"),
+        "pub fn quiet_command() {\n    let command = Command::new(program);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { Command::new(\"ping\"); }\n}\n",
+    )?;
     assert!(raw_spawns(&src).is_empty());
+    Ok(())
+}
+
+#[test]
+fn scan_flags_a_raw_spawn_in_proc_production_code() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("proc.rs"),
+        "pub fn kill() {\n    Command::new(\"taskkill\");\n}\n#[cfg(test)]\nmod tests {}\n",
+    )?;
+    assert_eq!(raw_spawns(&src), ["proc.rs:2"]);
     Ok(())
 }
 

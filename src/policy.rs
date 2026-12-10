@@ -302,7 +302,9 @@ fn warn_retired_budget(store: &Store, cfg: &Config, scope: &str, now: i64) -> Re
     let Some((provider, window)) = provider_budget_scope(scope) else {
         return Ok(());
     };
-    let Some(cutoff_ms) = crate::report::quota_retire_cutoff_ms(cfg, now) else {
+    // The views retire on whole seconds; reuse that same instant here.
+    let now_s = now - now.rem_euclid(1000);
+    let Some(cutoff_ms) = crate::report::quota_retire_cutoff_ms(cfg, now_s) else {
         return Ok(());
     };
     store.with_savepoint(|tx| {
@@ -326,8 +328,15 @@ fn warn_retired_budget(store: &Store, cfg: &Config, scope: &str, now: i64) -> Re
         let text = format!(
             "budget {scope} points at quota {provider} ({window} min) with no data for more than {days} days; remove it with agm budget rm {scope}"
         );
-        store.open_inbox(None, "quota", Some("retired_budget"), &text, now)?;
-        store.set_setting(&key, &observed)
+        // Mark the state only when the item is really open: a dismissed item must not
+        // swallow the next newer row.
+        if store
+            .open_inbox(None, "quota", Some("retired_budget"), &text, now)?
+            .is_some()
+        {
+            store.set_setting(&key, &observed)?;
+        }
+        Ok(())
     })
 }
 

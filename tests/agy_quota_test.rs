@@ -204,6 +204,48 @@ fn unknown_bucket_warns_once_after_dismiss() -> anyhow::Result<()> {
 }
 
 #[test]
+fn colliding_unknown_bucket_texts_each_get_an_item() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"x","window":"a (window b","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"x (window a","window":"b","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    let p = record_usage(&store, usage, NOW_MS)?;
+    assert_eq!(p.unknown_ids, ["x", "x (window a"]);
+
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1, "the two ids share one warning text");
+    store.resolve_inbox(items[0].id, None, NOW_MS + 1)?;
+
+    record_usage(&store, usage, NOW_MS + 2)?;
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1, "the second colliding id still warns");
+    assert_eq!(items[0].kind.as_deref(), Some("agy_bucket"));
+    store.resolve_inbox(items[0].id, None, NOW_MS + 3)?;
+
+    record_usage(&store, usage, NOW_MS + 4)?;
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn record_usage_failure_keeps_no_quota_rows() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    store.conn().execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON settings WHEN NEW.key = 'agy_bucket_seen:mystery-weekly' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"mystery-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+
+    assert!(record_usage(&store, usage, NOW_MS).is_err());
+    assert!(
+        report::quota(&store, NOW_MS / 1_000)?.is_empty(),
+        "quota rows and warnings must commit together"
+    );
+    Ok(())
+}
+
+#[test]
 fn mixed_buckets_store_known_windows_and_warn_once_for_unknown() -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;
     let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[

@@ -3,6 +3,7 @@ mod common;
 use agmag::config::{Config, TemplateCfg};
 use agmag::model::{ContextSnapshot, QuotaSnapshot, QuotaWindow, Source, Usage, UsageRecord};
 use agmag::policy::{self, spawn_blocked_by_budget, task_tokens, validate_budget};
+use agmag::report;
 use agmag::store::{BudgetRow, Store, TerminalRow};
 use anyhow::Result;
 use common::{
@@ -719,10 +720,66 @@ fn fresh_budget_does_not_warn() -> Result<()> {
     policy::tick(&store, &cfg, &hc, QUOTA_NOW)?;
     assert!(store.inbox(true)?.is_empty());
 
-    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 1)?;
+    // The views retire on whole seconds: the pair becomes retired one second later.
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 1_000)?;
     let inbox = store.inbox(true)?;
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].kind.as_deref(), Some("retired_budget"));
+    Ok(())
+}
+
+#[test]
+fn retired_budget_uses_the_view_second_boundary() -> Result<()> {
+    let now = 1_800_000_000_500;
+    let now_s = now / 1_000;
+    // 14 days + 1 ms old: past the millisecond cutoff but inside the whole-second
+    // window the views use.
+    let row = now - 14 * DAY - 1;
+    for (observed, hidden) in [(row, false), (row - 1_000, true)] {
+        let (store, cfg) = codex_quota_fixture()?;
+        let hc = FakeHc::default();
+        insert_codex_quota(&store, observed, 95.0, now_s + 3_600)?;
+
+        policy::tick(&store, &cfg, &hc, now)?;
+        let inbox = store.inbox(true)?;
+        let rows = report::quota_with_config(&store, &cfg, now_s)?;
+        assert_eq!(inbox.len(), usize::from(hidden), "observed {observed}");
+        assert_eq!(rows.is_empty(), hidden, "observed {observed}");
+        if hidden {
+            assert_eq!(inbox[0].kind.as_deref(), Some("retired_budget"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn newer_retired_row_warns_after_first_item_is_dismissed() -> Result<()> {
+    let (store, cfg) = codex_quota_fixture()?;
+    let hc = FakeHc::default();
+    let observed = QUOTA_NOW - 15 * DAY;
+    insert_codex_quota(&store, observed, 95.0, QUOTA_NOW / 1_000 + 3_600)?;
+
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW)?;
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    let first = inbox[0].id;
+
+    // A newer (still retired) row arrives while the first item stays open.
+    insert_codex_quota(&store, observed + 1, 95.0, QUOTA_NOW / 1_000 + 3_600)?;
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 1)?;
+    assert_eq!(store.inbox(true)?.len(), 1, "the open item is reused");
+    assert_eq!(
+        store.setting("quota_retired_warned:provider:codex:10080")?,
+        Some(observed.to_string()),
+        "the key must not advance while the item is still open"
+    );
+
+    store.resolve_inbox(first, None, QUOTA_NOW + 2)?;
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 3)?;
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].kind.as_deref(), Some("retired_budget"));
+    assert_ne!(inbox[0].id, first);
     Ok(())
 }
 

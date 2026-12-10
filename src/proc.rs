@@ -630,8 +630,7 @@ pub(crate) fn kill_owned_codex_app_server(child: &mut Child) -> Option<KillRepor
 
 #[cfg(test)]
 mod wait_bounded_tests {
-    use super::wait_bounded;
-    use std::process::Command;
+    use super::{quiet_command, wait_bounded};
     #[cfg(windows)]
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -639,12 +638,12 @@ mod wait_bounded_tests {
     #[test]
     fn wait_bounded_gives_up_on_a_running_child() -> std::io::Result<()> {
         #[cfg(windows)]
-        let mut child = Command::new("ping")
+        let mut child = quiet_command("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(Stdio::null())
             .spawn()?;
         #[cfg(unix)]
-        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let mut child = quiet_command("sleep").arg("30").spawn()?;
         let started = Instant::now();
         assert!(!wait_bounded(&mut child, Duration::from_millis(200)));
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -768,10 +767,10 @@ mod owned_app_server_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod pidfd_tests {
-    use super::{PidFd, gate_shell_exited, kill_tree};
+    use super::{PidFd, gate_shell_exited, kill_tree, quiet_command};
     use std::io;
     use std::os::unix::process::ExitStatusExt;
-    use std::process::Command;
+    use std::process::Stdio;
     use std::time::Duration;
 
     #[test]
@@ -782,7 +781,7 @@ mod pidfd_tests {
 
     #[test]
     fn pidfd_open_reaped_child_is_esrch() -> io::Result<()> {
-        let mut child = Command::new("true").spawn()?;
+        let mut child = quiet_command("true").stdin(Stdio::null()).spawn()?;
         let pid = child.id();
         assert!(child.wait()?.success());
         assert_eq!(
@@ -796,7 +795,10 @@ mod pidfd_tests {
 
     #[test]
     fn kill_tree_uses_pidfd_for_own_child() -> anyhow::Result<()> {
-        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let mut child = quiet_command("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()?;
         let pid = child.id();
         let report = kill_tree(pid, None);
         let status = child.wait()?;
@@ -809,7 +811,7 @@ mod pidfd_tests {
 
     #[test]
     fn pidfd_kill_after_exit_is_esrch() -> io::Result<()> {
-        let mut child = Command::new("true").spawn()?;
+        let mut child = quiet_command("true").stdin(Stdio::null()).spawn()?;
         while !gate_shell_exited(&mut child)? {
             std::thread::sleep(Duration::from_millis(1));
         }

@@ -19,10 +19,7 @@ fn raw_spawns(src_root: &Path) -> Vec<String> {
         let in_proc = relative == Path::new("proc.rs");
         let source = fs::read_to_string(path).expect("read Rust source file");
         for (index, line) in source.lines().enumerate() {
-            // In proc.rs only the factory line and its test modules may build a raw Command.
-            if in_proc && line.trim_start().starts_with("#[cfg(test)]") {
-                break;
-            }
+            // In proc.rs only the factory line may build a raw Command.
             if in_proc && line.trim() == "let command = Command::new(program);" {
                 continue;
             }
@@ -63,9 +60,22 @@ fn scan_allows_proc_and_daemon_ctl() -> std::io::Result<()> {
     fs::write(src.join("daemon_ctl.rs"), r#"Command::new("git")"#)?;
     fs::write(
         src.join("proc.rs"),
-        "pub fn quiet_command() {\n    let command = Command::new(program);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { Command::new(\"ping\"); }\n}\n",
+        "pub fn quiet_command() {\n    let command = Command::new(program);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { quiet_command(\"ping\"); }\n}\n",
     )?;
     assert!(raw_spawns(&src).is_empty());
+    Ok(())
+}
+
+#[test]
+fn scan_flags_a_raw_spawn_after_proc_test_module() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("proc.rs"),
+        "pub fn quiet_command() {\n    let command = Command::new(program);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { quiet_command(\"ping\"); }\n}\npub fn kill() {\n    Command::new(\"git\");\n}\n",
+    )?;
+    assert_eq!(raw_spawns(&src), ["proc.rs:9"]);
     Ok(())
 }
 

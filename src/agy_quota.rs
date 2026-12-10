@@ -116,15 +116,21 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
 /// Đọc rồi ghi vào bảng `quota` (dùng chung với Codex/Claude: `agm quota`, TUI, ngân sách `provider:`).
 pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsageParse> {
     let parsed = parse_usage(stdout, now_ms)?;
+    if parsed.snapshots.is_empty() && parsed.unknown_ids.is_empty() {
+        return Ok(parsed);
+    }
+    // Quota rows and their warnings commit together: a failed warning leaves no rows.
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
     for snap in &parsed.snapshots {
         store.insert_quota(snap)?;
     }
-    if !parsed.unknown_ids.is_empty() {
-        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
-        for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
-            let key = format!("agy_bucket_seen:{id}");
-            if store.setting(&key)?.is_none() {
-                store.open_inbox(
+    for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
+        let key = format!("agy_bucket_seen:{id}");
+        // Mark the id only when an item was really opened: an identical open item
+        // (a colliding warning text) must not swallow the next id.
+        if store.setting(&key)?.is_none()
+            && store
+                .open_inbox(
                     None,
                     "quota",
                     Some("agy_bucket"),
@@ -132,12 +138,13 @@ pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsagePar
                         "agy quota bucket {id} (window {window}) is not recognised; agm ignores it until a release maps it"
                     ),
                     now_ms,
-                )?;
-                store.set_setting(&key, "1")?;
-            }
+                )?
+                .is_some()
+        {
+            store.set_setting(&key, "1")?;
         }
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(parsed)
 }
 

@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.3");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.4");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.11.3";
+    let version = "0.11.4";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -210,6 +210,33 @@ fn release_docs_cover_restart_and_provider_deadline() {
             "schema v14",
             "provider blocked for more than",
             "tracked path under a symlink at",
+        ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+}
+
+#[test]
+fn release_docs_cover_no_window_and_quota_retire() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Only the 0.11.4 sections carry these claims, not anywhere in the files.
+    for (name, start, next) in [
+        ("CHANGELOG.md", "## [0.11.4]", "\n## ["),
+        ("docs/AGM-0.4.0-GUIDE.md", "### 12.10. agm 0.11.4", "\n#"),
+    ] {
+        let full = fs::read_to_string(root.join(name)).unwrap();
+        let at = full
+            .find(start)
+            .unwrap_or_else(|| panic!("{name} must have a section {start}"));
+        let rest = &full[at + start.len()..];
+        let doc = &rest[..rest.find(next).unwrap_or(rest.len())];
+        for token in [
+            "0.11.4",
+            "CREATE_NO_WINDOW",
+            "quota_retire_days",
+            "agm quota forget",
+            "agm budget rm",
+            "not recognised",
         ] {
             assert!(doc.contains(token), "{name} must document {token}");
         }

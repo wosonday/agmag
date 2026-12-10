@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agmag::agy_quota::{AgyQuotaPoller, parse_usage, record_usage};
+use agmag::agy_quota::{AgyQuotaPoller, bucket_text, parse_usage, record_usage};
 use agmag::config::Config;
 use agmag::dashboard::{render, snapshot};
 use agmag::model::parse_rfc3339_ms;
@@ -171,9 +171,9 @@ fn unknown_ids_keep_first_occurrence_and_include_missing_id() -> anyhow::Result<
     assert!(
         items[0]
             .text
-            .contains("gemini-argon-wtu-5h (window weekly)")
+            .contains(r#""gemini-argon-wtu-5h" (window "weekly")"#)
     );
-    assert!(items[1].text.contains("<no id> (window 5h)"));
+    assert!(items[1].text.contains(r#""<no id>" (window "5h")"#));
     Ok(())
 }
 
@@ -193,13 +193,82 @@ fn unknown_bucket_warns_once_after_dismiss() -> anyhow::Result<()> {
     assert_eq!(item.kind.as_deref(), Some("agy_bucket"));
     assert_eq!(
         item.text,
-        "agy quota bucket mystery-weekly (window weekly) is not recognised; agm ignores it until a release maps it"
+        r#"agy quota bucket "mystery-weekly" (window "weekly") is not recognised; agm ignores it until a release maps it"#
     );
     store.resolve_inbox(item.id, None, NOW_MS + 2)?;
 
     record_usage(&store, usage, NOW_MS + 3)?;
     assert!(store.inbox(true)?.is_empty());
     assert!(store.setting("agy_bucket_seen:mystery-weekly")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn colliding_unknown_bucket_texts_each_get_an_item() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"x","window":"a (window b","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"x (window a","window":"b","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    let p = record_usage(&store, usage, NOW_MS)?;
+    assert_eq!(p.unknown_ids, ["x", "x (window a"]);
+
+    let items = store.inbox(true)?;
+    assert_eq!(
+        items.len(),
+        2,
+        "each unseen id gets its own item in the same response: {items:?}"
+    );
+    assert_ne!(items[0].text, items[1].text);
+    for item in &items {
+        store.resolve_inbox(item.id, None, NOW_MS + 1)?;
+    }
+
+    record_usage(&store, usage, NOW_MS + 2)?;
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn bucket_text_quotes_id_and_window() {
+    assert_eq!(
+        bucket_text("x", "a (window b"),
+        r#"agy quota bucket "x" (window "a (window b") is not recognised; agm ignores it until a release maps it"#
+    );
+    assert_ne!(
+        bucket_text("x", "a (window b"),
+        bucket_text("x (window a", "b")
+    );
+}
+
+#[test]
+fn record_usage_works_inside_a_caller_transaction() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"mystery-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    store.conn().execute_batch("BEGIN IMMEDIATE")?;
+    record_usage(&store, usage, NOW_MS)?;
+    store.conn().execute_batch("COMMIT")?;
+    assert_eq!(report::quota(&store, NOW_MS / 1000)?.len(), 1);
+    assert_eq!(store.inbox(true)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn record_usage_failure_keeps_no_quota_rows() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    store.conn().execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON settings WHEN NEW.key = 'agy_bucket_seen:mystery-weekly' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"mystery-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+
+    assert!(record_usage(&store, usage, NOW_MS).is_err());
+    assert!(
+        report::quota(&store, NOW_MS / 1_000)?.is_empty(),
+        "quota rows and warnings must commit together"
+    );
     Ok(())
 }
 

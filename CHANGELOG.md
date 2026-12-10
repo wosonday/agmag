@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-10
+
+### Thêm mới
+
+- `agm quota forget <provider>`: xóa mọi dòng hạn mức của provider và các khóa `quota_limited:<provider>:*`, `quota_retired_warned:provider:<provider>:*` trong một savepoint; in `forgot quota provider <p> (<n> rows)`, `--json` trả `{"provider": p, "rows": n}`. Từ chối thoát 1 khi provider còn budget (`provider <p> still has budgets: <scopes>; remove them with agm budget rm <scope> first`) hoặc không có dữ liệu (`no quota data for provider <p>`). Chỉ CLI, từ chối run headless và terminal role `worker`.
+- `[policy].quota_retire_days` (mặc định `14`, `0` = không bao giờ ẩn): cặp `(provider, cửa sổ)` có dòng mới nhất cũ hơn N ngày bị ẩn khỏi `agm quota`, TUI, board và MCP; `agm quota` thêm dòng `hidden (no data for more than N days): …`. Dữ liệu mới làm cặp hiện lại ngay. Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp đã ẩn mở một mục hộp thư `retired_budget`: không mở trùng khi mục cũ còn mở, và sau khi đóng chỉ mở lại khi có dòng mới hơn.
+
+### Thay đổi
+
+- Tiến trình con trên Windows chạy với `CREATE_NO_WINDOW`: mọi lệnh `git`, `hc`, `codex`, `opencode`, `agy` do `agm` và daemon nền (`--bg`) mở đều không tạo cửa sổ console mới. Đầu ra vẫn được đọc như trước; timeout gate vẫn kill cả cây tiến trình.
+- `agy /usage`: bucket chỉ được nhận khi id là `gemini-<window>`, `3p-<window>` hoặc `gemini-argon-…-<window>`; id lạ (ví dụ `gemini-flash-weekly`) không còn bị gộp vào `agy-gemini`. Bucket lạ mở một mục hộp thư `agy_bucket` (mỗi id một lần) với câu `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`; `agm quota --refresh` liệt kê các id đã bỏ qua.
+
+### Nâng cấp
+
+- Công thức cho 0.11.4: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. Schema vẫn là v14.
+
 ## [0.11.3] - 2026-12-10
 
 ### Thêm mới

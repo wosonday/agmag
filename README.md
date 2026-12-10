@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.3** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.4** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.11.3
+agm --version                   # agm 0.11.4
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -54,11 +54,11 @@ agm --version                   # agm 0.11.3
 
 > Before upgrading to 0.10.2 with `cargo install`, stop the daemon, TUI, board and every `agm mcp`. The directory locks in agm 0.9/0.10.1 do not interlock with the new file lock; do not run old and new writers together.
 
-> Upgrading to 0.11.3: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` reloads configuration but does not replace the installed binary. On Windows, `cargo install --path .` fails with os error 5 while the daemon runs, so stop it first. The interval is remembered in `daemon.json` and survives the upgrade; a 0.11.2 daemon has no such file and falls back to 10 s.
+> Upgrading to 0.11.4: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` reloads configuration but does not replace the installed binary. On Windows, `cargo install --path .` fails with os error 5 while the daemon runs, so stop it first. The interval is remembered in `daemon.json` and survives the upgrade; a 0.11.2 daemon has no such file and falls back to 10 s.
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> The database migrates automatically on first run (rolled back on error). Version 0.11.3 uses schema v14: nullable `provider_wait_ms` on `rotations` and `task_runs` (the provider-wait clock). Version 0.11.2 still opens a v14 database because it accepts `user_version >= 13`. Schema v13 (0.11.1) added the `lane_receipts` table for `agm gate run` receipts on manual lanes; schema v12 (0.10.3) added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
+> The database migrates automatically on first run (rolled back on error). Version 0.11.4 uses schema v14: nullable `provider_wait_ms` on `rotations` and `task_runs` (the provider-wait clock). Version 0.11.2 still opens a v14 database because it accepts `user_version >= 13`. Schema v13 (0.11.1) added the `lane_receipts` table for `agm gate run` receipts on manual lanes; schema v12 (0.10.3) added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
 
 ## 2. Up and running in 1 minute
 
@@ -138,6 +138,8 @@ agm daemon restart [--timeout 30] [--interval N] # stop, then start --bg with th
 `daemon.json` in `AGM_HOME` holds `{"interval": N}`. The daemon writes it atomically right after taking the lock (foreground and `--bg` alike); `stop` never removes it. Resolution order is an explicit `--interval`, then `daemon.json`, then 10. An unreadable or invalid file prints one warning to stderr and uses 10; `--interval 0` is rejected with exit 2. `daemon.pid` also records the interval (a 0.11.2 pid file without it still parses) and `agm daemon status` shows it.
 
 `restart` runs the `stop` logic first: a refused stop exits 1 and starts nothing; otherwise it prints the stop line and then `agm daemon started (pid N, interval Ns, log <path>)`. Like `stop`, it is refused for worker terminals and headless runs (`AGM_RUN_ID`). It starts the current executable, so it does not replace the installed binary.
+
+Since 0.11.4 every child process on Windows starts with `CREATE_NO_WINDOW` (`git`, `hc`, `codex app-server`, `opencode`, `agy`). A `--bg` daemon has no console, so without the flag each `hc.exe` or `git.exe` call opened a new console window. Output is still captured through pipes, and a gate timeout still ends the whole process tree.
 
 Then open the dashboard in a herdr pane:
 
@@ -315,7 +317,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 
 | Command | Purpose |
 |---|---|
-| `agm quota [--refresh]` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`) |
+| `agm quota [--refresh]` · `agm quota forget <provider>` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`). `forget` deletes every quota row of the provider plus its `quota_limited` and retired-warning flags, and is refused while a `provider:<p>:<minutes>` budget exists (run `agm budget rm` first) or when the provider has no rows (`no quota data for provider <p>`); user-only |
 | `agm ls [--days N]` | Sessions: source, model, tokens, % context, warnings |
 | `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits). `--grep` patterns of 3+ characters use the FTS5 trigram index and match case-insensitively across Unicode; shorter patterns use `LIKE` as before |
@@ -407,6 +409,8 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # har
 - `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). A managed Claude/Codex rotation also waits (`rotation_wait`) instead of requesting a hand-off, because the successor session could not start. Map a template with `[templates."worker-mid"].provider = "codex"`. By default stale or missing quota data does not block; since 0.11.0, set `[policy].block_on_stale_quota = true` to block template spawns (`agm spawn`, workflow stage spawns and OpenCode rotation successors) when a `block` budget's reading is stale or missing. The block reason is fixed text with no age or timestamp, so a waiting workflow does not rewrite `last_error` on every tick. Managed Claude Code/Codex successors stay exempt: their waits have no deadline, so blocking them on stale quota could stall a rotation forever. To unblock, refresh the quota or turn the key off. Inbox text says spawns are blocked. No Codex/Claude session is killed.
 - Each level fires **once**; dismissing the inbox item doesn't re-trigger it. Codex/Claude are never stopped automatically — only a suggestion in the inbox.
 
+**Retired quota rows (0.11.4).** `[policy].quota_retire_days` (default `14`, `0` = never hide) hides every `(provider, window)` pair whose newest row is older than N days from `agm quota`, the TUI, the board and MCP status; `--json` simply drops the rows. Text output adds one footer line: `hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>`. New data brings the pair back at once. On every daemon tick, a `provider:<p>:<w>` budget that points at a hidden pair opens one `retired_budget` inbox item (no duplicate while one is open; after dismissal it reopens only when a newer row arrives), and an unrecognised agy bucket id opens one `agy_bucket` item: `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`. `agm quota --refresh` also lists the skipped ids.
+
 **OpenCode worker rotation** (worker = spawned with `agm spawn` using `--role worker`):
 
 1. Context ≥ `ctx_warn` (50%) → warning in the inbox.
@@ -468,6 +472,7 @@ stats_months = 4                # number of recent calendar months for statistic
 agy_quota_poll_min = 15         # minutes between agy quota reads (`agy --print /usage`); 0 = off
 codex_quota_poll_min = 15       # minutes between Codex quota reads (`codex app-server`); 0 = off
 quota_stale_min = 60            # minutes before quota data is treated as stale (also stale if newer package usage exists)
+quota_retire_days = 14          # hide a (provider, window) pair with no data for more than N days; 0 = never hide
 block_on_stale_quota = false    # 0.11.0+: also block template spawns on stale/missing quota for a `block` provider budget
 spawn_max_ram_pct = 95          # RAM used % that blocks spawn; omit (None) to disable (1..=100)
 spawn_warn_cpu_pct = 95         # average CPU % that only warns, never blocks; omit (None) to disable

@@ -116,29 +116,57 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
 /// Đọc rồi ghi vào bảng `quota` (dùng chung với Codex/Claude: `agm quota`, TUI, ngân sách `provider:`).
 pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsageParse> {
     let parsed = parse_usage(stdout, now_ms)?;
+    if parsed.snapshots.is_empty() && parsed.unknown_ids.is_empty() {
+        return Ok(parsed);
+    }
+    // Quota rows and their warnings commit together: a failed warning leaves no rows.
+    // On its own, take the write lock before the first read (BEGIN IMMEDIATE): a deferred
+    // read-then-write in WAL fails with SQLITE_BUSY_SNAPSHOT when the daemon commits in between.
+    // Inside a caller's transaction, nest as a savepoint (BEGIN would fail there).
+    if store.conn().is_autocommit() {
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+        write_usage(store, &parsed, now_ms)?;
+        tx.commit()?;
+    } else {
+        store.with_savepoint(|_| write_usage(store, &parsed, now_ms))?;
+    }
+    Ok(parsed)
+}
+
+fn write_usage(store: &Store, parsed: &UsageParse, now_ms: i64) -> Result<()> {
     for snap in &parsed.snapshots {
         store.insert_quota(snap)?;
     }
-    if !parsed.unknown_ids.is_empty() {
-        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
-        for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
-            let key = format!("agy_bucket_seen:{id}");
-            if store.setting(&key)?.is_none() {
-                store.open_inbox(
+    for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
+        let key = format!("agy_bucket_seen:{id}");
+        // Mark the id only when an item was really opened: an identical open item must not
+        // swallow the next id. JSON quoting keeps distinct (id, window) pairs distinct texts.
+        if store.setting(&key)?.is_none()
+            && store
+                .open_inbox(
                     None,
                     "quota",
                     Some("agy_bucket"),
-                    &format!(
-                        "agy quota bucket {id} (window {window}) is not recognised; agm ignores it until a release maps it"
-                    ),
+                    &bucket_text(id, window),
                     now_ms,
-                )?;
-                store.set_setting(&key, "1")?;
-            }
+                )?
+                .is_some()
+        {
+            store.set_setting(&key, "1")?;
         }
-        tx.commit()?;
     }
-    Ok(parsed)
+    Ok(())
+}
+
+/// Inbox text for an unrecognised bucket. `id` and `window` are JSON-quoted, so two different pairs never
+/// render the same text (the inbox de-duplicates open items by text).
+pub fn bucket_text(id: &str, window: &str) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
+    format!(
+        "agy quota bucket {} (window {}) is not recognised; agm ignores it until a release maps it",
+        quote(id),
+        quote(window)
+    )
 }
 
 /// Chạy `agy --print /usage` một lần trong thư mục tạm ngoài repo; trả stdout (kể cả JSON lỗi).

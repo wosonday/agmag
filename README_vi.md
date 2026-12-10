@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.3** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.4** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.11.3
+agm --version                   # agm 0.11.4
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -52,11 +52,11 @@ agm --version                   # agm 0.11.3
 
 > Trước khi nâng cấp lên 0.10.2 bằng `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`. Khóa thư mục của agm 0.9/0.10.1 không chặn lẫn với khóa tệp mới; không chạy đồng thời bản cũ và mới để ghi.
 
-> Nâng cấp lên 0.11.3: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` nạp lại cấu hình nhưng không thay binary đang cài. Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy, nên dừng daemon trước. Interval được nhớ trong `daemon.json` và sống qua lần nâng cấp; daemon 0.11.2 không có tệp này nên dùng 10 giây.
+> Nâng cấp lên 0.11.4: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` nạp lại cấu hình nhưng không thay binary đang cài. Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy, nên dừng daemon trước. Interval được nhớ trong `daemon.json` và sống qua lần nâng cấp; daemon 0.11.2 không có tệp này nên dùng 10 giây.
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.3 dùng schema v14: `provider_wait_ms` (INTEGER, mặc định NULL) trên `rotations` và `task_runs`, tức đồng hồ chờ provider. Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`. Schema v13 (0.11.1) thêm bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; schema v12 (0.10.3) đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.4 dùng schema v14: `provider_wait_ms` (INTEGER, mặc định NULL) trên `rotations` và `task_runs`, tức đồng hồ chờ provider. Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`. Schema v13 (0.11.1) thêm bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; schema v12 (0.10.3) đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
 
 ## 2. Dùng ngay trong 1 phút
 
@@ -136,6 +136,8 @@ agm daemon restart [--timeout 30] [--interval N] # stop rồi start --bg với i
 `daemon.json` trong `AGM_HOME` chứa `{"interval": N}`. Daemon ghi tệp nguyên tử ngay sau khi lấy khóa (cả foreground lẫn `--bg`); `stop` không bao giờ xóa nó. Thứ tự phân giải: `--interval` → `daemon.json` → 10. Tệp hỏng hoặc không đọc được in một cảnh báo ra stderr và dùng 10; `--interval 0` bị từ chối, thoát 2. `daemon.pid` cũng ghi interval (pid file 0.11.2 thiếu trường này vẫn đọc được) và `agm daemon status` hiện nó.
 
 `restart` chạy logic `stop` trước: stop bị từ chối thì thoát 1 và không khởi động gì; còn lại in dòng stop rồi `agm daemon started (pid N, interval Ns, log <path>)`. Như `stop`, lệnh bị từ chối cho terminal role `worker` và run headless (`AGM_RUN_ID`). Nó khởi động tệp thực thi hiện tại nên không thay binary đang cài.
+
+Từ 0.11.4, mọi tiến trình con trên Windows chạy với `CREATE_NO_WINDOW` (`git`, `hc`, `codex app-server`, `opencode`, `agy`). Daemon `--bg` không có console, nên trước đây mỗi lần gọi `hc.exe` hay `git.exe` lại mở một cửa sổ console mới. Đầu ra vẫn được đọc qua pipe, và timeout của gate vẫn kết thúc cả cây tiến trình.
 
 Rồi mở bảng điều khiển trong một pane của herdr:
 
@@ -306,7 +308,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 
 | Lệnh | Việc |
 |---|---|
-| `agm quota [--refresh]` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`) |
+| `agm quota [--refresh]` · `agm quota forget <provider>` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`). `forget` xóa mọi dòng hạn mức của provider cùng cờ `quota_limited` và cờ cảnh báo quota nghỉ, bị từ chối khi còn budget `provider:<p>:<phút>` (chạy `agm budget rm` trước) hoặc khi provider không có dòng nào (`no quota data for provider <p>`); chỉ người dùng tương tác |
 | `agm ls [--days N]` | Các phiên: nguồn, model, token, % ngữ cảnh, cảnh báo |
 | `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Tổng token, có hàng **SUM** in đậm; tóm tắt 24h/hôm nay/tháng này + bar chart 4 tháng theo giờ máy. **USD** = token × giá API niêm yết của từng model, tính cho mọi model (kể cả gói tháng, như số tiền nếu dùng qua API); `≥ $x` khi có token chưa biết giá, `?` khi không token nào có giá. Cột `billed (API)` trong `--summary` là tiền thực trả của model tính theo API |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude); hoặc tìm nhanh qua actions, tin nhắn và lỗi workflow (`--json`: mảng kết quả). Mẫu `--grep` từ 3 ký tự dùng chỉ mục FTS5 trigram và không phân biệt hoa thường theo Unicode; mẫu ngắn hơn vẫn dùng `LIKE` như trước |
@@ -398,6 +400,8 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block    # vư�
 - `--action block` **chỉ cho phạm vi provider**: khi vượt ngưỡng cứng, mọi spawn của template ánh xạ tới provider đó bị từ chối từ CLI, MCP, xoay vòng và engine workflow (workflow đứng yên chờ thay vì báo lỗi). Xoay vòng phiên Claude/Codex đã `manage` cũng đứng yên chờ (`rotation_wait`) thay vì gửi yêu cầu bàn giao, vì phiên kế nhiệm chưa thể khởi động. Ánh xạ bằng `[templates."worker-mid"].provider = "codex"`. Mặc định hạn mức cũ/thiếu dữ liệu thì không chặn; từ 0.11.0, bật `[policy].block_on_stale_quota = true` để chặn cả spawn template (`agm spawn`, bước workflow và kế nhiệm xoay vòng OpenCode) khi số liệu của budget `block` stale hoặc thiếu. Lý do chặn là chuỗi cố định, không có tuổi hay mốc thời gian, nên lượt workflow đang chờ không ghi lại `workflow_wait` mỗi tick. Phiên kế nhiệm Claude Code/Codex đã `manage` vẫn được miễn: các lượt chờ này không có hạn, nên chặn vì quota stale có thể kẹt vĩnh viễn. Muốn mở lại thì làm tươi hạn mức hoặc tắt khóa. Hộp thư ghi rõ spawn đang bị chặn. Không phiên Codex/Claude nào bị dừng.
 - Mỗi mức chỉ kích hoạt **một lần**; đóng mục hộp thư không làm nó báo lại. Codex/Claude không bao giờ bị dừng tự động — chỉ có đề nghị trong hộp thư.
 
+**Quota đã nghỉ (0.11.4).** `[policy].quota_retire_days` (mặc định `14`, `0` = không bao giờ ẩn) ẩn khỏi `agm quota`, TUI, board và MCP mọi cặp `(provider, cửa sổ)` có dòng mới nhất cũ hơn N ngày; `--json` chỉ bỏ các dòng. Đầu ra text thêm dòng `hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>`. Dữ liệu mới làm cặp hiện lại ngay. Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp đã ẩn mở một mục `retired_budget` (không mở trùng khi mục cũ còn mở; sau khi đóng chỉ mở lại khi có dòng mới hơn), và một id bucket agy lạ mở một mục `agy_bucket`: `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`. `agm quota --refresh` cũng liệt kê các id đã bỏ qua.
+
 **Xoay vòng thợ OpenCode** (thợ = sinh bằng `agm spawn` với `--role worker`):
 
 1. Ngữ cảnh ≥ `ctx_warn` (50%) → cảnh báo trong hộp thư.
@@ -459,6 +463,7 @@ stats_months = 4                # số tháng dương lịch gần nhất cho th
 agy_quota_poll_min = 15         # phút giữa hai lần đọc hạn mức agy (`agy --print /usage`); 0 = tắt
 codex_quota_poll_min = 15       # phút giữa hai lần đọc hạn mức Codex (`codex app-server`); 0 = tắt
 quota_stale_min = 60            # phút coi dữ liệu hạn mức là cũ/stale (cũng stale nếu có usage mới cùng gói sau đó)
+quota_retire_days = 14          # ẩn cặp (provider, cửa sổ) không có dữ liệu quá N ngày; 0 = không bao giờ ẩn
 block_on_stale_quota = false    # 0.11.0+: cũng chặn spawn template khi quota stale/thiếu với budget provider `block`
 spawn_max_ram_pct = 95          # % RAM đã dùng thì chặn spawn; bỏ dòng này (None) = tắt (1..=100)
 spawn_warn_cpu_pct = 95         # % CPU trung bình thì chỉ cảnh báo, không chặn; bỏ dòng này (None) = tắt

@@ -59,7 +59,7 @@ fn parses_three_quota_groups_as_used_percent() -> anyhow::Result<()> {
     assert!(close(window(&p, "agy-gemini", 300).0, 80.59));
     assert!(close(window(&p, "agy-3p", 10080).0, 94.37));
     assert!(close(window(&p, "agy-3p", 300).0, 87.05));
-    // `gemini-argon-` must win over the shorter `gemini-` prefix; Argon has a weekly bucket only.
+    // Argon has a weekly bucket only.
     assert!(close(window(&p, "agy-argon", 10080).0, 51.65));
     assert_eq!(
         p.snapshots
@@ -91,6 +91,30 @@ fn error_status_is_an_error_not_a_zero_or_full_quota() {
 }
 
 #[test]
+fn new_gemini_bucket_is_not_merged_into_agy_gemini() -> anyhow::Result<()> {
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"gemini-flash-weekly","window":"weekly","remaining_fraction":0.1,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    let p = parse_usage(usage, NOW_MS)?;
+    assert_eq!(p.snapshots.len(), 1);
+    assert_eq!(p.snapshots[0].windows.len(), 1);
+    assert_eq!(window(&p, "agy-gemini", 10080).0, 50.0);
+    assert_eq!(p.unknown, 1);
+    assert_eq!(p.unknown_ids, ["gemini-flash-weekly"]);
+    Ok(())
+}
+
+#[test]
+fn known_bucket_ids_are_recognised() -> anyhow::Result<()> {
+    let p = parse_usage(PROBE, NOW_MS)?;
+    let providers: Vec<_> = p.snapshots.iter().map(|s| s.provider.as_str()).collect();
+    assert_eq!(providers, ["agy-3p", "agy-argon", "agy-gemini"]);
+    assert_eq!(p.unknown, 0);
+    assert!(p.unknown_ids.is_empty());
+    Ok(())
+}
+
+#[test]
 fn unknown_buckets_are_counted_and_skipped() -> anyhow::Result<()> {
     let odd = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
       {"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2026-11-19T14:13:05Z"},
@@ -100,6 +124,7 @@ fn unknown_buckets_are_counted_and_skipped() -> anyhow::Result<()> {
       {"id":"3p-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"soon"}]}]}}}"#;
     let p = parse_usage(odd, NOW_MS)?;
     assert_eq!(p.unknown, 4);
+    assert_eq!(p.unknown_ids, ["mystery-weekly", "gemini-daily"]);
     assert_eq!(p.snapshots.len(), 1);
     assert_eq!(window(&p, "agy-gemini", 300).0, 50.0);
     Ok(())
@@ -126,6 +151,96 @@ fn disabled_five_hour_bucket_is_skipped_quietly_when_weekly_limit_is_hit() -> an
         .unwrap();
     assert_eq!(gem.windows.len(), 1, "only the weekly window is stored");
     assert_eq!(window(&p, "agy-gemini", 10080).0, 100.0);
+    Ok(())
+}
+
+#[test]
+fn unknown_ids_keep_first_occurrence_and_include_missing_id() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-argon-wtu-5h","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"},
+      {"window":"5h"},
+      {"id":"gemini-argon-wtu-5h","window":"daily"}]}]}}}"#;
+    let p = record_usage(&store, usage, NOW_MS)?;
+    assert!(p.snapshots.is_empty());
+    assert_eq!(p.unknown, 3);
+    assert_eq!(p.unknown_ids, ["gemini-argon-wtu-5h", "<no id>"]);
+
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 2);
+    assert!(
+        items[0]
+            .text
+            .contains("gemini-argon-wtu-5h (window weekly)")
+    );
+    assert!(items[1].text.contains("<no id> (window 5h)"));
+    Ok(())
+}
+
+#[test]
+fn unknown_bucket_warns_once_after_dismiss() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"mystery-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    record_usage(&store, usage, NOW_MS)?;
+    record_usage(&store, usage, NOW_MS + 1)?;
+
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.terminal, None);
+    assert_eq!(item.source, "quota");
+    assert_eq!(item.kind.as_deref(), Some("agy_bucket"));
+    assert_eq!(
+        item.text,
+        "agy quota bucket mystery-weekly (window weekly) is not recognised; agm ignores it until a release maps it"
+    );
+    store.resolve_inbox(item.id, None, NOW_MS + 2)?;
+
+    record_usage(&store, usage, NOW_MS + 3)?;
+    assert!(store.inbox(true)?.is_empty());
+    assert!(store.setting("agy_bucket_seen:mystery-weekly")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn mixed_buckets_store_known_windows_and_warn_once_for_unknown() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"mystery-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    let p = record_usage(&store, usage, NOW_MS)?;
+    assert_eq!(p.unknown_ids, ["mystery-weekly"]);
+
+    let rows = report::quota(&store, NOW_MS / 1000)?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "only the recognised bucket is stored: {rows:?}"
+    );
+    assert_eq!(
+        (rows[0].provider.as_str(), rows[0].window_minutes),
+        ("agy-gemini", 10080)
+    );
+    assert_eq!(rows[0].used_percent, 75.0);
+
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind.as_deref(), Some("agy_bucket"));
+    Ok(())
+}
+
+#[test]
+fn disabled_bucket_opens_no_inbox_item() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"mystery-5h","window":"5h","disabled":true}]}]}}}"#;
+    let p = record_usage(&store, usage, NOW_MS)?;
+    assert_eq!(p.disabled, 1);
+    assert_eq!(p.unknown, 0);
+    assert!(p.unknown_ids.is_empty());
+    assert!(store.inbox(false)?.is_empty());
+    assert!(store.setting("agy_bucket_seen:mystery-5h")?.is_none());
     Ok(())
 }
 

@@ -1474,10 +1474,17 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 match agmag::agy_quota::fetch_usage()
                     .and_then(|out| agmag::agy_quota::record_usage(&store, &out, now))
                 {
-                    Ok(p) if p.unknown > 0 => eprintln!(
-                        "agm: skipped {} unrecognized agy quota bucket(s)",
-                        p.unknown
-                    ),
+                    Ok(p) if p.unknown > 0 => {
+                        let ids = if p.unknown_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", p.unknown_ids.join(", "))
+                        };
+                        eprintln!(
+                            "agm: skipped {} unrecognized agy quota bucket(s){ids}",
+                            p.unknown
+                        );
+                    }
                     Ok(_) => {}
                     Err(e) => eprintln!("agm: could not read agy quota: {e:#}"),
                 }

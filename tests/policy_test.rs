@@ -671,6 +671,61 @@ fn dismissed_budget_alert_does_not_fire_again() -> Result<()> {
     Ok(())
 }
 
+const DAY: i64 = 86_400_000;
+
+#[test]
+fn retired_budget_warns_once_after_dismiss() -> Result<()> {
+    let (store, cfg) = codex_quota_fixture()?;
+    let hc = FakeHc::default();
+    let observed = QUOTA_NOW - 15 * DAY;
+    insert_codex_quota(&store, observed, 95.0, QUOTA_NOW / 1_000 + 3_600)?;
+
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW)?;
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 1)?;
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    let warning = &inbox[0];
+    assert_eq!(warning.kind.as_deref(), Some("retired_budget"));
+    assert!(warning.terminal.is_none());
+    assert_eq!(warning.source, "quota");
+    assert_eq!(
+        warning.text,
+        "budget provider:codex:10080 points at quota codex (10080 min) with no data for more than 14 days; remove it with agm budget rm provider:codex:10080"
+    );
+    let key = "quota_retired_warned:provider:codex:10080";
+    assert_eq!(store.setting(key)?, Some(observed.to_string()));
+
+    store.resolve_inbox(warning.id, None, QUOTA_NOW + 2)?;
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 3)?;
+    assert!(store.inbox(true)?.is_empty());
+
+    insert_codex_quota(&store, observed + 1, 95.0, QUOTA_NOW / 1_000 + 3_600)?;
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 4)?;
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].kind.as_deref(), Some("retired_budget"));
+    assert_ne!(inbox[0].id, warning.id);
+    assert_eq!(store.setting(key)?, Some((observed + 1).to_string()));
+    Ok(())
+}
+
+#[test]
+fn fresh_budget_does_not_warn() -> Result<()> {
+    let (store, cfg) = codex_quota_fixture()?;
+    let hc = FakeHc::default();
+    let observed = QUOTA_NOW - 14 * DAY;
+    insert_codex_quota(&store, observed, 95.0, QUOTA_NOW / 1_000 + 3_600)?;
+
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW)?;
+    assert!(store.inbox(true)?.is_empty());
+
+    policy::tick(&store, &cfg, &hc, QUOTA_NOW + 1)?;
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].kind.as_deref(), Some("retired_budget"));
+    Ok(())
+}
+
 /// 45% ngữ cảnh: Claude Code cảnh báo (ngưỡng riêng 40%), thợ OpenCode thì chưa (ngưỡng chung 50%).
 #[test]
 fn ctx_warn_uses_interactive_threshold_for_claude_and_codex() -> Result<()> {

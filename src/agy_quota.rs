@@ -7,23 +7,17 @@
 //! - Ba nhóm hạn mức độc lập → ba provider: `agy-gemini`, `agy-3p` (Claude/GPT qua agy, KHÁC hạn mức
 //!   Claude Code), `agy-argon`. Tên không chứa `:` vì phạm vi ngân sách tách bằng `:`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{Transaction, TransactionBehavior};
 use serde_json::Value;
 
 use crate::model::{QuotaSnapshot, QuotaWindow, parse_rfc3339_ms};
 use crate::store::Store;
-
-/// Tiền tố `bucket.id` → provider. Tiền tố dài trước (`gemini-argon-` trước `gemini-`).
-const PROVIDERS: [(&str, &str); 3] = [
-    ("gemini-argon-", "agy-argon"),
-    ("gemini-", "agy-gemini"),
-    ("3p-", "agy-3p"),
-];
 
 /// Kết quả đọc một lần `/usage`.
 #[derive(Debug, Default)]
@@ -31,16 +25,22 @@ pub struct UsageParse {
     pub snapshots: Vec<QuotaSnapshot>,
     /// Bucket bỏ qua vì id, cửa sổ, tỷ lệ hoặc thời điểm reset không nhận ra.
     pub unknown: usize,
+    /// Distinct unrecognised bucket IDs in input order.
+    pub unknown_ids: Vec<String>,
     /// Bucket agy đánh dấu `disabled` (vd hết hạn mức tuần → "the 5-hour limit does not currently apply";
     /// không có `reset_time`). Bỏ qua có chủ đích, không cảnh báo.
     pub disabled: usize,
+    // Raw window of the first occurrence of each entry in unknown_ids.
+    unknown_windows: Vec<String>,
 }
 
-fn provider_for(id: &str) -> Option<&'static str> {
-    PROVIDERS
-        .iter()
-        .find(|(prefix, _)| id.starts_with(prefix))
-        .map(|(_, p)| *p)
+fn provider_for(id: &str, window: &str) -> Option<&'static str> {
+    match id.strip_suffix(window)?.strip_suffix('-')? {
+        "gemini" => Some("agy-gemini"),
+        "3p" => Some("agy-3p"),
+        _ if id.starts_with("gemini-argon-") => Some("agy-argon"),
+        _ => None,
+    }
 }
 
 fn window_minutes(window: &str) -> Option<u32> {
@@ -65,26 +65,35 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
         bail!("agy /usage thiếu command.data.groups");
     };
     let mut by_provider: BTreeMap<&str, Vec<QuotaWindow>> = BTreeMap::new();
-    let (mut unknown, mut disabled) = (0, 0);
+    let mut parsed = UsageParse::default();
+    let mut seen_unknown = HashSet::new();
     for bucket in groups
         .iter()
         .filter_map(|g| g["buckets"].as_array())
         .flatten()
     {
         if bucket["disabled"].as_bool() == Some(true) {
-            disabled += 1;
+            parsed.disabled += 1;
             continue;
         }
-        let provider = bucket["id"].as_str().and_then(provider_for);
-        let minutes = bucket["window"].as_str().and_then(window_minutes);
+        let id = bucket["id"].as_str().unwrap_or("<no id>");
+        let window = bucket["window"].as_str().unwrap_or("<no window>");
+        let (Some(provider), Some(window_minutes)) =
+            (provider_for(id, window), window_minutes(window))
+        else {
+            parsed.unknown += 1;
+            if seen_unknown.insert(id) {
+                parsed.unknown_ids.push(id.into());
+                parsed.unknown_windows.push(window.into());
+            }
+            continue;
+        };
         let remaining = bucket["remaining_fraction"]
             .as_f64()
             .filter(|r| r.is_finite() && (0.0..=1.0).contains(r));
         let reset_ms = bucket["reset_time"].as_str().and_then(parse_rfc3339_ms);
-        let (Some(provider), Some(window_minutes), Some(remaining), Some(reset_ms)) =
-            (provider, minutes, remaining, reset_ms)
-        else {
-            unknown += 1;
+        let (Some(remaining), Some(reset_ms)) = (remaining, reset_ms) else {
+            parsed.unknown += 1;
             continue;
         };
         by_provider.entry(provider).or_default().push(QuotaWindow {
@@ -93,7 +102,7 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
             resets_at_s: reset_ms / 1000,
         });
     }
-    let snapshots = by_provider
+    parsed.snapshots = by_provider
         .into_iter()
         .map(|(provider, windows)| QuotaSnapshot {
             provider: provider.into(),
@@ -101,11 +110,7 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
             windows,
         })
         .collect();
-    Ok(UsageParse {
-        snapshots,
-        unknown,
-        disabled,
-    })
+    Ok(parsed)
 }
 
 /// Đọc rồi ghi vào bảng `quota` (dùng chung với Codex/Claude: `agm quota`, TUI, ngân sách `provider:`).
@@ -113,6 +118,25 @@ pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsagePar
     let parsed = parse_usage(stdout, now_ms)?;
     for snap in &parsed.snapshots {
         store.insert_quota(snap)?;
+    }
+    if !parsed.unknown_ids.is_empty() {
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+        for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
+            let key = format!("agy_bucket_seen:{id}");
+            if store.setting(&key)?.is_none() {
+                store.open_inbox(
+                    None,
+                    "quota",
+                    Some("agy_bucket"),
+                    &format!(
+                        "agy quota bucket {id} (window {window}) is not recognised; agm ignores it until a release maps it"
+                    ),
+                    now_ms,
+                )?;
+                store.set_setting(&key, "1")?;
+            }
+        }
+        tx.commit()?;
     }
     Ok(parsed)
 }

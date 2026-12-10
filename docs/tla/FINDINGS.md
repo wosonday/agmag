@@ -702,3 +702,69 @@ Existing defenses were also re-checked for mutation sensitivity:
   `cargo test --offline --no-fail-fast`: **1,410 passed**, zero failed,
   one pre-existing ignored fixture. Existing LF endings are preserved.
   WSL gates were not run in this lane.
+
+## 0.11.3: provider-wait deadline
+
+Task 4, 2026-12-09. `ManagedRotation.tla` extends the rotation model with
+`ProviderDeadline`, per-row provider-wait age `pwait`, and the historical
+`providerTimedOut` flag. The default remains FALSE, matching
+`[policy].provider_wait_max_min = 0`. The enabled configuration removes
+`ProviderUnblock` fairness, not clock, per-row Tick or eventual-idle fairness.
+An idle interactive pending row or a handoff-ready row can then stop at
+`needs_attention` when provider wait reaches the abstract deadline.
+The stop leaves the source untouched and opens no successor, checked by
+`ProviderTimeoutKeepsSource` in both configurations.
+
+The deadline removes the eventual-provider-unblock assumption **only when
+enabled**. With it disabled, the isolated `no_provider_fairness` mutation
+still violates `RotationsFinish` (exit 13); this is expected, not a fixed
+default-policy guarantee. `Deadline = 2` abstracts being past the runtime's
+strict `>` threshold, not a change to that boundary. Provider unblock before
+the tick still takes the ordinary path, even if the wait age is expired.
+The existing finite-episode/crash bounds and other model exclusions remain;
+workflow provider waits are not added to `WorkflowLifecycle.tla` in this task.
+
+### Red → green
+
+The deadline model was written first and checked against the pre-deadline
+actions: with `ProviderDeadline = TRUE` and `Mutation = "no_provider_fairness"`,
+`RotationsFinish` was violated (exit 13, 107,663 generated / 25,495 distinct
+visited, depth 11). Adding the `Pending` and `BeginInteractive` timeout
+branches made the enabled configuration pass.
+
+`ProviderWaitClearedOutsideWaits` guards the state-change reset rule:
+provider-wait age must be zero outside `pending` and `handoff_ready`.
+Before clearing `pwait` in the two direct machine-timeout updates, TLC found
+a 13-state counterexample (exit 12; 211,746 generated / 46,227 distinct
+visited): a provider-blocked handoff-ready row ages, unblocks, then reaches
+`needs_attention` under machine pressure with stale `pwait = 1`. The
+regression invariant is checked in both configurations.
+
+### Results
+
+Tool: Temurin **21.0.13.1**, Windows 11, TLC
+**2026.12.06.053005 (revision ee917f6)**, the same SHA-256 identified above.
+One worker per check, seed 1, fingerprint polynomial 0, `-difftrace`; no
+state or action constraints. Logs and state directories are outside the
+repository under `%LOCALAPPDATA%/Temp/opencode/agm-0113-d`.
+
+| Configuration / check | Result | Generated / distinct visited | Depth |
+| --- | --- | ---: | ---: |
+| `ManagedRotation.cfg`, deadline FALSE, all eight invariants and six temporal properties | pass, exit 0 | 4,827,326 / 847,296 | 39 |
+| `ManagedRotationProviderDeadline.cfg`, deadline TRUE, no provider fairness, same checks | pass, exit 0 | 5,096,326 / 896,688 | 39 |
+| Deadline FALSE, `no_provider_fairness`, isolated `RotationsFinish` | expected violation, exit 13 | 815,279 / 171,360 | 17 |
+
+Both passing runs exhausted their queues and completed all 12 temporal
+branches (10,167,552 and 10,760,256 product states respectively), including
+`RotationsFinish`, `PendingAdvances` and `InteractiveReadyAdvances`.
+The default state count remains in the same order as 0.10.3's 721,344
+distinct states; the new clock adds distinctions even with the deadline off.
+The expected counterexample leaves 39,176 states queued; temporal witness
+selection and early-check counts can vary with TLC timing.
+
+Windows gates passed after the final model edits: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, and
+`cargo test --offline --no-fail-fast` (**1,515 passed**, zero failed, one
+pre-existing ignored fixture; 62 test-result groups). No Rust tests were
+added, removed or changed. Existing LF endings are preserved.
+WSL gates were not run in this lane.

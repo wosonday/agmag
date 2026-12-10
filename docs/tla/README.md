@@ -252,14 +252,19 @@ for name, timeouts, mutation, invariants, properties, expected in checks:
 
 ## Managed rotation
 
-`ManagedRotation.tla` checks the fixed 0.10.3 `src/rotation.rs` protocol.
-The default configuration checks all safety and liveness properties.
+`ManagedRotation.tla` checks the fixed 0.10.3 `src/rotation.rs` protocol
+with the optional 0.11.3 provider-wait deadline.
+The default configuration keeps the deadline off and checks all safety and
+liveness properties; the deadline configuration removes provider fairness.
 Run it with the Java/TLC setup above:
 
 ```bash
 java -Xmx2g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers 1 \
   -noGenerateSpecTE -metadir "$LOCALAPPDATA/Temp/opencode/rotation-base-states" \
   -config ManagedRotation.cfg ManagedRotation.tla
+java -Xmx2g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers 1 \
+  -noGenerateSpecTE -metadir "$LOCALAPPDATA/Temp/opencode/rotation-deadline-states" \
+  -config ManagedRotationProviderDeadline.cfg ManagedRotation.tla
 cargo test --offline --test rotation_test
 ```
 
@@ -288,10 +293,18 @@ cargo test --offline --test rotation_test
 - `newTurn`, idle/busy and source closure follow the requested-state
   guards. `blocked` is machine-health pressure; `providerBlocked` separately
   models `successor_blocked` / `ProviderBlocked`. An idle interactive row
-  can stay `pending` (or `handoff_ready`) on provider quota/budget. No
-  spawn-wait deadline applies before the machine-health check. Arbitrary DB/I/O errors,
-  misclassified/reused terminal addresses, multiple simultaneous daemon
-  ticks and full launch/correlation internals are outside this model.
+  can stay `pending` (or `handoff_ready`) on provider quota/budget.
+  `ProviderDeadline` models `[policy].provider_wait_max_min` (default FALSE =
+  no deadline, today's behaviour): `pwait` is the provider-wait age, advanced
+  by `Clock` only while an interactive row is `pending` or `handoff_ready`
+  and `providerBlocked`, and cleared by any state change (`SetState`). With
+  `ProviderDeadline = TRUE`, `Pending` (idle, interactive) and
+  `BeginInteractive` move the row to `needs_attention` at
+  `pwait >= Deadline` with `providerTimedOut = TRUE`, leaving the source
+  untouched. No spawn-wait deadline applies before the machine-health check.
+  Arbitrary DB/I/O errors, misclassified/reused terminal addresses, multiple
+  simultaneous daemon ticks and full launch/correlation internals are outside
+  this model.
 - `Deadline = 2` abstracts elapsed time *past* each strict `>` timeout,
   not wall-clock duration. Pending age triggers one durable busy warning,
   not a state change. Interactive machine-pressure waits use handoff age;
@@ -308,6 +321,13 @@ cargo test --offline --test rotation_test
   `ProviderUnblock`. The two environment assumptions are **a busy agent
   eventually becomes idle** and **a provider block is eventually lifted**:
   quota windows reset at `resets_at`; a budget block is lifted by the user.
+  `ProviderDeadline = TRUE` removes the second assumption for interactive
+  waits: `ManagedRotationProviderDeadline.cfg` checks the same properties
+  with `Mutation = "no_provider_fairness"` and passes, because the deadline
+  ends the wait at `needs_attention`. `ProviderTimeoutKeepsSource` checks that
+  this stop never kills or interrupts the source and opens no successor.
+  `ProviderWaitClearedOutsideWaits` checks that no provider-wait age survives
+  into another stage, including a machine-pressure timeout after unblock.
   One busy episode and one provider-block episode are allowed per bounded
   behavior, excluding adversarial endless reblocking that weak fairness
   alone cannot cure. Machine pressure may change indefinitely; the
@@ -334,6 +354,8 @@ checks = [
     ("WorkflowLifecycle", "auto-off", "", "", {"AutoResume": '"off"'}, 0),
     ("WorkflowLifecycle", "regate-off", "", "", {"RegateDocs": "FALSE"}, 0),
     ("ManagedRotation", "rotation", "", "", {}, 0),
+    ("ManagedRotation", "provider-deadline", "", "",
+     {"ProviderDeadline": "TRUE", "Mutation": '"no_provider_fairness"'}, 0),
 ]
 for mutation, invariant, prop in [
     ("volatile_retire", "NoDoubleSpawn", ""),
@@ -353,7 +375,8 @@ for name, invariant, prop, overrides in [
     ("exclude_cancelled", "", "CancelledFinishes", {}),
     ("no_warning", "BusyPendingWarns", "", {}),
     ("no_idle_fairness", "", "RotationsFinish", {}),
-    ("no_provider_fairness", "", "RotationsFinish", {}),
+    ("no_provider_fairness", "", "RotationsFinish",
+     {"ProviderDeadline": "FALSE", "Mutation": '"no_provider_fairness"'}),
     ("no_interactive_deadline", "", "InteractiveReadyAdvances", {}),
     ("no_opencode_deadline", "", "OpenCodeRequestAdvances", {}),
     ("kill", "NeverKillInteractive", "", {"MUT_KILL_INTERACTIVE": "TRUE"}),
@@ -366,7 +389,8 @@ for name, invariant, prop, overrides in [
     checks.append(("ManagedRotation", name, invariant, prop, overrides,
                    13 if prop else 12))
 for model, name, invariant, prop, overrides, expected in checks:
-    base = Path(f"{model}.cfg").read_text()
+    base = Path("ManagedRotationProviderDeadline.cfg" if name == "provider-deadline"
+                else f"{model}.cfg").read_text()
     cfg = base
     for key, value in overrides.items():
         import re
@@ -402,7 +426,8 @@ for model, name, invariant, prop, overrides, expected in checks:
 ```
 
 Synthetic mutation failures are sensitivity checks, not production findings.
-See [0.10.3 results](FINDINGS.md#0103-fixes-re-checked) for state counts.
+See [0.10.3 results](FINDINGS.md#0103-fixes-re-checked) and
+[0.11.3 results](FINDINGS.md#0113-provider-wait-deadline) for state counts.
 
 ## Workflow lifecycle
 

@@ -8,7 +8,6 @@
 //!   Claude Code), `agy-argon`. Tên không chứa `:` vì phạm vi ngân sách tách bằng `:`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -17,6 +16,7 @@ use rusqlite::{Transaction, TransactionBehavior};
 use serde_json::Value;
 
 use crate::model::{QuotaSnapshot, QuotaWindow, parse_rfc3339_ms};
+use crate::proc::quiet_command;
 use crate::store::Store;
 
 /// Kết quả đọc một lần `/usage`.
@@ -145,7 +145,7 @@ pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsagePar
 pub fn fetch_usage() -> Result<String> {
     let dir = crate::ask::ask_workdir();
     std::fs::create_dir_all(&dir)?;
-    let out = Command::new(std::env::var("AGM_AGY_BIN").unwrap_or_else(|_| "agy".into()))
+    let out = quiet_command(std::env::var("AGM_AGY_BIN").unwrap_or_else(|_| "agy".into()))
         .current_dir(&dir)
         .args([
             "--print",

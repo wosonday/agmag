@@ -228,6 +228,8 @@ pub struct Policy {
     /// Phút coi dữ liệu hạn mức gói là cũ (quota stale); 0 → mặc định 60.
     #[serde(default = "default_quota_stale_min")]
     pub quota_stale_min: u64,
+    /// Days after which a quota pair is hidden. Zero keeps all pairs visible.
+    pub quota_retire_days: u64,
     /// Block template spawns when a mapped provider's block budget has stale or missing quota.
     pub block_on_stale_quota: bool,
     /// Phút giữa hai lần daemon đọc hạn mức Codex (`codex app-server`); 0 = tắt.
@@ -265,6 +267,7 @@ impl Default for Policy {
             stats_months: 4,
             agy_quota_poll_min: 15,
             quota_stale_min: 60,
+            quota_retire_days: 14,
             block_on_stale_quota: false,
             codex_quota_poll_min: 15,
             opencode_quota_poll_min: 15,

@@ -7,7 +7,7 @@
 //!   **không ghi 0% hay 100%** thay dữ liệu thiếu. JSON hỏng → lỗi.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::model::{QuotaSnapshot, QuotaWindow};
+use crate::proc::quiet_command;
 use crate::store::Store;
 
 #[derive(Debug, Default)]
@@ -133,7 +134,7 @@ pub fn fetch_usage() -> Result<String> {
 }
 
 fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
-    let mut child = Command::new(bin)
+    let mut child = quiet_command(bin)
         .args(["api", "GET", "/api/experimental/usage/limits"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

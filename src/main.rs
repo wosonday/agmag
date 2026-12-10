@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
+use rusqlite::{Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use agmag::config::Config;
@@ -89,6 +90,8 @@ enum Cmd {
         /// Refresh agy, Codex, and OpenCode quota data before printing (agy read can take ~3s)
         #[arg(long)]
         refresh: bool,
+        #[command(subcommand)]
+        cmd: Option<QuotaCmd>,
     },
     /// Show conversation turns for a session ID prefix, or search actions, messages and workflow errors
     Log {
@@ -693,6 +696,15 @@ enum SkillsCmd {
 }
 
 #[derive(Subcommand)]
+enum QuotaCmd {
+    /// Remove a provider's quota history and flags
+    Forget {
+        /// Exact quota provider name
+        provider: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum BudgetCmd {
     /// Set a soft/hard budget for a scope
     Set {
@@ -912,7 +924,7 @@ fn run_caller_allowed(cmd: &Cmd) -> bool {
         Cmd::Send { .. }
             | Cmd::Inbox { .. }
             | Cmd::Ps { .. }
-            | Cmd::Quota { .. }
+            | Cmd::Quota { cmd: None, .. }
             | Cmd::Log { .. }
             | Cmd::Ls { .. }
             | Cmd::Cost { .. }
@@ -1000,7 +1012,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 default_since
             })
         }
-        Cmd::Quota { .. }
+        Cmd::Quota { cmd: None, .. }
         | Cmd::Log {
             session: Some(_), ..
         } => Some(now - SCAN_DAYS * DAY_MS),
@@ -1444,7 +1456,19 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 emit(json, &rows, || print_cost(&rows, by))
             }
         }
-        Cmd::Quota { refresh } => {
+        Cmd::Quota {
+            cmd: Some(QuotaCmd::Forget { provider }),
+            ..
+        } => {
+            require_operator(&home, "quota forget")?;
+            let rows = forget_quota(&store, &provider)?;
+            emit(
+                explicit_json,
+                &serde_json::json!({"provider": provider, "rows": rows}),
+                || println!("forgot quota provider {provider} ({rows} rows)"),
+            )
+        }
+        Cmd::Quota { refresh, cmd: None } => {
             if refresh {
                 // Lỗi agy (chưa cài, mất mạng, chưa đăng nhập) không chặn việc in hạn mức Codex/Claude.
                 match agmag::agy_quota::fetch_usage()
@@ -1482,8 +1506,22 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 }
             }
             let cfg_loaded = cfg()?;
-            let rows = report::quota_with_config(&store, &cfg_loaded, now / 1000)?;
-            emit(json, &rows, || print_quota(&rows, now / 1000))
+            let now_s = now / 1000;
+            // Read the visible and hidden lists from the same SQLite snapshot.
+            let snapshot = store.conn().unchecked_transaction()?;
+            let rows = report::quota_with_config(&store, &cfg_loaded, now_s)?;
+            let footer = if json {
+                None
+            } else {
+                quota_footer(&store, &cfg_loaded, now_s)?
+            };
+            snapshot.commit()?;
+            emit(json, &rows, || {
+                println!("{}", quota_table(&rows, now_s));
+                if let Some(footer) = footer {
+                    println!("{footer}");
+                }
+            })
         }
         // Only ls and show use implicit JSON so runner scripts can keep parsing text.
         Cmd::Run { cmd } => match cmd {
@@ -1833,7 +1871,14 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         Some(DaemonCmd::Status) => return daemon_status(&paths, json),
         Some(DaemonCmd::Stop { timeout } | DaemonCmd::Restart { timeout, .. }) => {
             let restarting = matches!(args.cmd, Some(DaemonCmd::Restart { .. }));
-            require_daemon_operator(home, if restarting { "restart" } else { "stop" })?;
+            require_operator(
+                home,
+                if restarting {
+                    "daemon restart"
+                } else {
+                    "daemon stop"
+                },
+            )?;
             let kill = |pid, start_time| {
                 // TerminateProcess is asynchronous; stop() decides success by the released lock.
                 agmag::proc::kill_tree(pid, Some(start_time))?;
@@ -1868,7 +1913,7 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
             return Ok(());
         }
         None if args.bg => {
-            require_daemon_operator(home, "--bg")?;
+            require_operator(home, "daemon --bg")?;
             let interval = daemon_ctl::resolve_interval(args.interval, &paths)?;
             let record = daemon_ctl::spawn_background(&std::env::current_exe()?, interval, &paths)?;
             println!(
@@ -1925,14 +1970,14 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
     )
 }
 
-fn require_daemon_operator(home: &Path, command: &str) -> Result<()> {
+fn require_operator(home: &Path, what: &str) -> Result<()> {
     if let Some(terminal) = ops::hc_terminal() {
         let db = home.join("agm.db");
         if db.try_exists()?
             && let Some(row) = Store::open(&db)?.terminal(&terminal)?
             && row.role.as_deref() == Some("worker")
         {
-            anyhow::bail!("worker terminals may not run agm daemon {command}");
+            anyhow::bail!("worker terminals may not run agm {what}");
         }
     }
     Ok(())
@@ -2284,8 +2329,50 @@ fn quota_table(rows: &[report::QuotaRow], now_s: i64) -> Table {
     t
 }
 
-fn print_quota(rows: &[report::QuotaRow], now_s: i64) {
-    println!("{}", quota_table(rows, now_s));
+fn quota_footer(store: &Store, cfg: &Config, now_s: i64) -> Result<Option<String>> {
+    let hidden = report::retired_quota(store, cfg, now_s)?;
+    if hidden.is_empty() {
+        return Ok(None);
+    }
+    let now_ms = now_s.saturating_mul(1000);
+    let pairs = hidden
+        .iter()
+        .map(|row| {
+            let days = now_ms.saturating_sub(row.observed_ms) / DAY_MS;
+            format!(
+                "{} {}m (seen {days}d ago)",
+                row.provider, row.window_minutes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(Some(format!(
+        "hidden (no data for more than {} days): {pairs}. Remove with: agm quota forget <provider>",
+        cfg.policy.quota_retire_days
+    )))
+}
+
+fn forget_quota(store: &Store, provider: &str) -> Result<usize> {
+    // Hold the write lock across the budget check and deletion.
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+    let scopes: Vec<_> = store
+        .budgets()?
+        .into_iter()
+        .map(|budget| budget.scope)
+        .filter(|scope| {
+            agmag::policy::provider_budget_scope(scope).is_some_and(|(p, _)| p == provider)
+        })
+        .collect();
+    if !scopes.is_empty() {
+        anyhow::bail!(
+            "provider {provider} still has budgets: {}; remove them with agm budget rm <scope> first",
+            scopes.join(", ")
+        );
+    }
+    let rows = store.forget_quota_provider(provider)?;
+    anyhow::ensure!(rows > 0, "no quota data for provider {provider}");
+    tx.commit()?;
+    Ok(rows)
 }
 
 /// Removes ANSI SGR sequences (`ESC [ ... m`) for `NO_COLOR` output.
@@ -2357,6 +2444,29 @@ mod tests {
             !fresh.contains("stale"),
             "hàng tươi không có nhãn stale: {fresh}"
         );
+    }
+
+    #[test]
+    fn quota_footer_lists_hidden_pairs() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let cfg = Config::builtin();
+        let now_s = 1_800_000_000;
+        store.insert_quota(&agmag::model::QuotaSnapshot {
+            provider: "agy-argon".into(),
+            ts_ms: now_s * 1_000 - 16 * DAY_MS,
+            windows: vec![agmag::model::QuotaWindow {
+                window_minutes: 10080,
+                used_percent: 20.0,
+                resets_at_s: now_s + 3_600,
+            }],
+        })?;
+        assert_eq!(
+            quota_footer(&store, &cfg, now_s)?.as_deref(),
+            Some(
+                "hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>"
+            )
+        );
+        Ok(())
     }
 
     #[test]

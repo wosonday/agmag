@@ -1,12 +1,11 @@
 //! `agm ask`: gọi agy (Gemini) một lần ở chế độ chỉ đọc và ghi lại token.
 //! Phiên agy tương tác được quét riêng từ `~/.gemini/antigravity-cli/brain/` (`src/agy.rs`).
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::model::{Role, SessionMeta, Source, TurnSummary, Usage, UsageRecord, summarize};
+use crate::proc::quiet_command;
 use crate::store::Store;
 
 /// Ghi kết quả `agy --output-format json` vào CSDL; trả câu trả lời.
@@ -116,7 +115,7 @@ pub fn ask_workdir() -> std::path::PathBuf {
 pub fn run_agy(question: &str, model: Option<&str>, timeout_s: u64) -> Result<Value> {
     let dir = ask_workdir();
     std::fs::create_dir_all(&dir)?;
-    let mut cmd = Command::new(std::env::var("AGM_AGY_BIN").unwrap_or_else(|_| "agy".into()));
+    let mut cmd = quiet_command(std::env::var("AGM_AGY_BIN").unwrap_or_else(|_| "agy".into()));
     cmd.current_dir(&dir)
         .args(["--mode", "plan", "--sandbox", "--output-format", "json"])
         .arg("--print-timeout")

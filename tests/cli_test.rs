@@ -296,6 +296,11 @@ fn cost_json_unknown_model_null_usd() {
 #[test]
 fn cli_quota_json() {
     let tmp = sandbox(None);
+    fs::write(
+        tmp.path().join("home/providers.toml"),
+        "[policy]\nquota_retire_days = 0\n",
+    )
+    .unwrap();
     let v = json(&agm(tmp.path(), &["quota", "--json"]));
     let row = v
         .as_array()
@@ -313,6 +318,193 @@ fn cli_quota_json() {
     assert_eq!(row["stale"], true, "quota fixture 2 ngày tuổi phải stale");
     let age = row["observed_age_s"].as_i64().expect("observed_age_s");
     assert!(age > 3_600, "observed_age_s = {age}");
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+fn seed_cli_quota(store: &agmag::store::Store, provider: &str, window_minutes: u32, age_ms: i64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    store
+        .insert_quota(&agmag::model::QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: now - age_ms,
+            windows: vec![agmag::model::QuotaWindow {
+                window_minutes,
+                used_percent: 20.0,
+                resets_at_s: now / 1_000 + 3_600,
+            }],
+        })
+        .unwrap();
+}
+
+fn quota_count(store: &agmag::store::Store, provider: &str) -> i64 {
+    store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM quota WHERE provider = ?1",
+            [provider],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn forget_removes_rows_and_limited_flags() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    seed_cli_quota(&store, "agy-argon", 10080, 0);
+    seed_cli_quota(&store, "agy-argon-next", 10080, 0);
+    let removed = [
+        "quota_limited:agy-argon:10080",
+        "quota_limited:agy-argon:300",
+        "quota_retired_warned:provider:agy-argon:10080",
+    ];
+    let kept = [
+        "quota_limited:agy-argon-next:10080",
+        "quota_retired_warned:provider:agy-argon-next:10080",
+    ];
+    for key in removed.into_iter().chain(kept) {
+        store.set_setting(key, "1").unwrap();
+    }
+
+    let out = agm_env(tmp.path(), &["quota", "forget", "agy-argon"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "forgot quota provider agy-argon (2 rows)"
+    );
+    assert_eq!(quota_count(&store, "agy-argon"), 0);
+    assert_eq!(quota_count(&store, "agy-argon-next"), 1);
+    for key in removed {
+        assert!(store.setting(key).unwrap().is_none(), "{key}");
+    }
+    for key in kept {
+        assert_eq!(store.setting(key).unwrap().as_deref(), Some("1"), "{key}");
+    }
+}
+
+#[test]
+fn forget_rolls_back_if_flag_cleanup_fails() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    store
+        .set_setting("quota_limited:agy-argon:10080", "1")
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER reject_quota_flag_cleanup BEFORE DELETE ON settings
+             WHEN OLD.key = 'quota_limited:agy-argon:10080'
+             BEGIN SELECT RAISE(ABORT, 'quota flag cleanup failed'); END;",
+        )
+        .unwrap();
+
+    let out = agm_env(tmp.path(), &["quota", "forget", "agy-argon"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quota flag cleanup failed"));
+    assert_eq!(quota_count(&store, "agy-argon"), 1);
+}
+
+#[test]
+fn quota_forget_json_reports_removed_row_count() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    let out = agm_env(tmp.path(), &["quota", "forget", "agy-argon", "--json"], &[]);
+    assert_eq!(
+        json(&out),
+        serde_json::json!({"provider": "agy-argon", "rows": 1})
+    );
+}
+
+#[test]
+fn forget_refused_while_budget_exists() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    store
+        .set_budget(&agmag::store::BudgetRow {
+            scope: "provider:agy-argon:10080".into(),
+            unit: "percent".into(),
+            soft: 80.0,
+            hard: 95.0,
+            action: "block".into(),
+        })
+        .unwrap();
+
+    let out = agm_env(tmp.path(), &["quota", "forget", "agy-argon"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(
+            "provider agy-argon still has budgets: provider:agy-argon:10080; remove them with agm budget rm <scope> first"
+        )
+    );
+    assert_eq!(quota_count(&store, "agy-argon"), 1);
+}
+
+#[test]
+fn forget_unknown_provider_fails() {
+    let tmp = sandbox(None);
+    let out = agm_env(tmp.path(), &["quota", "forget", "nope"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no quota data for provider nope"));
+}
+
+#[test]
+fn quota_forget_refused_in_headless_run() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    let out = agm_env(
+        tmp.path(),
+        &["quota", "forget", "agy-argon"],
+        &[("AGM_RUN_ID", "run:1")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("may not use 'quota forget'"));
+    assert_eq!(quota_count(&store, "agy-argon"), 1);
+}
+
+#[test]
+fn quota_forget_refused_for_worker_terminal() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    register_gate_terminal(&store, "worker");
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    let out = agm_env(
+        tmp.path(),
+        &["quota", "forget", "agy-argon"],
+        &[("HC_TERMINAL_ID", "t5")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("worker terminals may not run agm quota forget")
+    );
+    assert_eq!(quota_count(&store, "agy-argon"), 1);
+}
+
+#[test]
+fn quota_list_allowed_in_headless_run() {
+    let tmp = sandbox(None);
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "agy-argon", 10080, 16 * DAY_MS);
+    seed_cli_quota(&store, "agy-argon", 300, 0);
+    let out = agm_env(tmp.path(), &["quota"], &[("AGM_RUN_ID", "run:1")]);
+    let rows = json(&out);
+    let argon: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["provider"] == "agy-argon")
+        .collect();
+    assert_eq!(argon.len(), 1);
+    assert_eq!(argon[0]["window_minutes"], 300);
 }
 
 #[test]

@@ -344,6 +344,23 @@ impl Store {
         })
     }
 
+    /// Delete a provider's quota history and associated flags, returning the row count.
+    pub fn forget_quota_provider(&self, provider: &str) -> Result<usize> {
+        self.with_savepoint(|tx| {
+            let rows = tx.execute("DELETE FROM quota WHERE provider = ?1", [provider])?;
+            if rows > 0 {
+                tx.execute(
+                    "DELETE FROM settings WHERE instr(key, ?1) = 1 OR instr(key, ?2) = 1",
+                    params![
+                        format!("quota_limited:{provider}:"),
+                        format!("quota_retired_warned:provider:{provider}:"),
+                    ],
+                )?;
+            }
+            Ok(rows)
+        })
+    }
+
     pub fn set_context(&self, sid: i64, ctx: &ContextSnapshot) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET ctx_ts_ms=?2, ctx_used=?3, ctx_window=COALESCE(?4, ctx_window)
@@ -377,12 +394,15 @@ impl Store {
         })
     }
 
-    fn with_savepoint(&self, write: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+    pub(crate) fn with_savepoint<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         self.conn.execute_batch("SAVEPOINT agm_w")?;
         match write(&self.conn) {
-            Ok(()) => {
+            Ok(result) => {
                 self.conn.execute_batch("RELEASE agm_w")?;
-                Ok(())
+                Ok(result)
             }
             Err(error) => {
                 self.conn

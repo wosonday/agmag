@@ -695,6 +695,86 @@ fn quota_rows_carry_stale_and_age() -> anyhow::Result<()> {
     Ok(())
 }
 
+const DAY: i64 = 86_400_000;
+const RETIRE_NOW_S: i64 = 1_800_000_000;
+
+fn insert_argon_quota(store: &Store, window_minutes: u32, age_ms: i64) -> anyhow::Result<()> {
+    store.insert_quota(&QuotaSnapshot {
+        provider: "agy-argon".into(),
+        ts_ms: RETIRE_NOW_S * 1_000 - age_ms,
+        windows: vec![QuotaWindow {
+            window_minutes,
+            used_percent: 20.0,
+            resets_at_s: RETIRE_NOW_S + 3_600,
+        }],
+    })
+}
+
+#[test]
+fn retired_pair_is_hidden_after_retire_days() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    insert_argon_quota(&store, 10080, 14 * DAY + 1)?;
+    insert_argon_quota(&store, 300, 8 * 3_600_000)?;
+
+    let rows = report::quota_with_config(&store, &cfg, RETIRE_NOW_S)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].window_minutes, 300);
+    let retired = report::retired_quota(&store, &cfg, RETIRE_NOW_S)?;
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].provider, "agy-argon");
+    assert_eq!(retired[0].window_minutes, 10080);
+    assert_eq!(retired[0].observed_ms, RETIRE_NOW_S * 1_000 - 14 * DAY - 1);
+    assert_eq!(
+        agmag::policy::provider_quota(&store, &cfg, "agy-argon", 10080, RETIRE_NOW_S * 1_000)?,
+        agmag::policy::ProviderQuota::Stale
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_pair_within_retire_days_is_shown() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    insert_argon_quota(&store, 10080, 14 * DAY)?;
+
+    let rows = report::quota_with_config(&store, &cfg, RETIRE_NOW_S)?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].stale);
+    assert!(report::retired_quota(&store, &cfg, RETIRE_NOW_S)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn retire_days_zero_never_hides() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.policy.quota_retire_days = 0;
+    insert_argon_quota(&store, 10080, 400 * DAY)?;
+
+    assert_eq!(
+        report::quota_with_config(&store, &cfg, RETIRE_NOW_S)?.len(),
+        1
+    );
+    assert!(report::retired_quota(&store, &cfg, RETIRE_NOW_S)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn retired_pair_reappears_with_new_data() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let cfg = Config::builtin();
+    insert_argon_quota(&store, 10080, 15 * DAY)?;
+    assert!(report::quota_with_config(&store, &cfg, RETIRE_NOW_S)?.is_empty());
+
+    insert_argon_quota(&store, 10080, 0)?;
+    let rows = report::quota_with_config(&store, &cfg, RETIRE_NOW_S)?;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].stale);
+    assert!(report::retired_quota(&store, &cfg, RETIRE_NOW_S)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn opencode_go_quota_stale_by_age_and_new_usage() -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;

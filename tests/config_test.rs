@@ -315,6 +315,19 @@ codex_quota_poll_min = 5
 }
 
 #[test]
+fn quota_retire_days_defaults_to_14() {
+    assert_eq!(Config::builtin().policy.quota_retire_days, 14);
+    let cfg: Config = toml::from_str("[policy]\nquota_stale_min = 90\n").unwrap();
+    assert_eq!(cfg.policy.quota_retire_days, 14);
+}
+
+#[test]
+fn quota_retire_days_parses() {
+    let cfg: Config = toml::from_str("[policy]\nquota_retire_days = 0\n").unwrap();
+    assert_eq!(cfg.policy.quota_retire_days, 0);
+}
+
+#[test]
 fn gpt_sol_has_window() {
     assert_eq!(
         Config::builtin()

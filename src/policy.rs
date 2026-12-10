@@ -139,7 +139,7 @@ pub fn spawn_blocked_by_budget(store: &Store, task: &str) -> Result<Option<Strin
     Ok(None)
 }
 
-fn provider_budget_scope(scope: &str) -> Option<(&str, u32)> {
+pub fn provider_budget_scope(scope: &str) -> Option<(&str, u32)> {
     let (provider, window) = scope.strip_prefix("provider:")?.split_once(':')?;
     Some((provider, window.parse().ok()?))
 }
@@ -298,8 +298,42 @@ fn level_rank(level: &str) -> u8 {
     }
 }
 
+fn warn_retired_budget(store: &Store, cfg: &Config, scope: &str, now: i64) -> Result<()> {
+    let Some((provider, window)) = provider_budget_scope(scope) else {
+        return Ok(());
+    };
+    let Some(cutoff_ms) = crate::report::quota_retire_cutoff_ms(cfg, now) else {
+        return Ok(());
+    };
+    store.with_savepoint(|tx| {
+        let observed_ms: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(ts_ms) FROM quota WHERE provider = ?1 AND window_minutes = ?2
+                 HAVING MAX(ts_ms) < ?3",
+                params![provider, window, cutoff_ms],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(observed_ms) = observed_ms else {
+            return Ok(());
+        };
+        let key = format!("quota_retired_warned:{scope}");
+        let observed = observed_ms.to_string();
+        if store.setting(&key)?.as_deref() == Some(observed.as_str()) {
+            return Ok(());
+        }
+        let days = cfg.policy.quota_retire_days;
+        let text = format!(
+            "budget {scope} points at quota {provider} ({window} min) with no data for more than {days} days; remove it with agm budget rm {scope}"
+        );
+        store.open_inbox(None, "quota", Some("retired_budget"), &text, now)?;
+        store.set_setting(&key, &observed)
+    })
+}
+
 fn budgets_tick(store: &Store, cfg: &Config, hc: &dyn Hc, now: i64) -> Result<()> {
     for b in store.budgets()? {
+        warn_retired_budget(store, cfg, &b.scope, now)?;
         let Some(v) = budget_value(store, cfg, &b, now)? else {
             continue;
         };

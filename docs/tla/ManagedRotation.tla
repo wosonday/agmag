@@ -5,7 +5,7 @@ EXTENDS Integers, FiniteSets
 CONSTANTS Deadline, StartMode, StableEnvironment,
           MUT_KILL_INTERACTIVE, MUT_SKIP_HANDOFF,
           MUT_REOPEN_ON_RECOVERY, MUT_NO_LINK_TIMEOUT,
-          Mutation
+          ProviderDeadline, Mutation
 
 Apps == {"opencode", "claude", "codex"}
 Ids == {1, 2}
@@ -18,7 +18,8 @@ NoIO == [id |-> 0, step |-> "idle"]
 EmptyRow == [state |-> "absent", age |-> 0, handoff |-> "missing",
              newTurn |-> FALSE, verified |-> FALSE, earlyOpen |-> FALSE,
              opens |-> 0, successor |-> "absent", linked |-> FALSE,
-             warnings |-> 0, missedWarning |-> FALSE, spawnTimedOut |-> FALSE]
+             warnings |-> 0, missedWarning |-> FALSE, spawnTimedOut |-> FALSE,
+             pwait |-> 0, providerTimedOut |-> FALSE]
 
 VARIABLES source, rows, approved, blocked, io, crashed, recover,
           providerBlocked, busySeen, providerSeen
@@ -62,7 +63,7 @@ CheckStart(r) ==
 
 InsertStart(r) ==
     /\ IF StartMode = "current" THEN r \in approved ELSE CanStart(r)
-    /\ rows' = [rows EXCEPT ![r].state = "pending"]
+    /\ rows' = [rows EXCEPT ![r].state = "pending", ![r].pwait = 0]
     /\ approved' = approved \ {r}
     /\ UNCHANGED <<source, blocked, io, crashed, recover,
                   providerBlocked, busySeen, providerSeen>>
@@ -140,12 +141,20 @@ LinkSuccessor(r) ==
     /\ UNCHANGED <<source, approved, blocked, io, crashed, recover,
                   providerBlocked, busySeen, providerSeen>>
 
+\* The provider-wait clock runs only while this row is pending or
+\* handoff_ready and the provider is blocked; any state change clears it.
 Clock ==
     /\ rows' = [r \in Ids |->
-         IF rows[r].state \in {"pending", "requested", "handoff_ready", "awaiting_link"}
-            /\ rows[r].age < 2 * Deadline
-            THEN [rows[r] EXCEPT !.age = @ + 1]
-            ELSE rows[r]]
+         LET aged == IF rows[r].state \in {"pending", "requested", "handoff_ready", "awaiting_link"}
+                        /\ rows[r].age < 2 * Deadline
+                     THEN [rows[r] EXCEPT !.age = @ + 1]
+                     ELSE rows[r]
+         IN IF Interactive
+               /\ aged.state \in {"pending", "handoff_ready"}
+               /\ providerBlocked
+               /\ aged.pwait < 2 * Deadline
+            THEN [aged EXCEPT !.pwait = @ + 1]
+            ELSE aged]
     /\ UNCHANGED <<source, approved, blocked, io, crashed, recover,
                   providerBlocked, busySeen, providerSeen>>
 
@@ -157,7 +166,8 @@ Crash ==
     /\ crashed' = TRUE
     /\ UNCHANGED <<source, rows, blocked, providerBlocked, busySeen, providerSeen>>
 
-SetState(r, s) == rows' = [rows EXCEPT ![r].state = s, ![r].age = 0]
+SetState(r, s) == rows' = [rows EXCEPT ![r].state = s, ![r].age = 0,
+                                       ![r].pwait = 0]
 
 Pending(r) ==
     /\ rows[r].state = "pending"
@@ -169,6 +179,11 @@ Pending(r) ==
                                     /\ Mutation # "no_warning" THEN 1 ELSE @,
                  ![r].missedWarning = rows[r].age >= Deadline
                                       /\ Mutation = "no_warning"]
+        ELSE IF Interactive /\ providerBlocked /\ ProviderDeadline
+                /\ rows[r].pwait >= Deadline THEN
+             rows' = [rows EXCEPT ![r].state = "needs_attention",
+                                      ![r].age = 0, ![r].pwait = 0,
+                                      ![r].providerTimedOut = TRUE]
         ELSE /\ Interactive => ~providerBlocked
              /\ SetState(r, "requested")
     /\ UNCHANGED <<source, io>>
@@ -187,6 +202,7 @@ Requested(r) ==
            /\ IF CanAccept(r)
                  THEN rows' = [rows EXCEPT ![r].state = "handoff_ready",
                                            ![r].age = 0,
+                                           ![r].pwait = 0,
                                            ![r].verified = InteractiveReady(r)]
                   ELSE /\ ~Live \/ rows[r].age >= Deadline
                       /\ SetState(r, "failed")
@@ -195,6 +211,7 @@ Requested(r) ==
           IF blocked THEN
             /\ rows[r].age >= 2 * Deadline /\ Mutation # "no_opencode_deadline"
             /\ rows' = [rows EXCEPT ![r].state = "needs_attention",
+                                      ![r].pwait = 0,
                                       ![r].spawnTimedOut = TRUE]
             /\ UNCHANGED <<source, io>>
           ELSE
@@ -209,18 +226,26 @@ Requested(r) ==
 
 BeginInteractive(r) ==
     /\ rows[r].state = "handoff_ready"
-    /\ ~providerBlocked
-    /\ IF blocked THEN
-          /\ rows[r].age >= Deadline /\ Mutation # "no_interactive_deadline"
-          /\ rows' = [rows EXCEPT ![r].state = "needs_attention",
-                                    ![r].spawnTimedOut = TRUE]
+    /\ IF ProviderDeadline /\ providerBlocked
+          /\ rows[r].pwait >= Deadline THEN
+          rows' = [rows EXCEPT ![r].state = "needs_attention",
+                                   ![r].age = 0, ![r].pwait = 0,
+                                   ![r].providerTimedOut = TRUE]
           /\ UNCHANGED <<source, io>>
        ELSE
-         /\ SetState(r, "spawning")
-         /\ io' = [id |-> r, step |-> "run"]
-         /\ source' = IF MUT_KILL_INTERACTIVE /\ Live
-                    THEN [source EXCEPT !.life = "closed", !.killed = TRUE]
-                    ELSE source
+         /\ ~providerBlocked
+         /\ IF blocked THEN
+              /\ rows[r].age >= Deadline /\ Mutation # "no_interactive_deadline"
+              /\ rows' = [rows EXCEPT ![r].state = "needs_attention",
+                                        ![r].pwait = 0,
+                                        ![r].spawnTimedOut = TRUE]
+              /\ UNCHANGED <<source, io>>
+            ELSE
+              /\ SetState(r, "spawning")
+              /\ io' = [id |-> r, step |-> "run"]
+              /\ source' = IF MUT_KILL_INTERACTIVE /\ Live
+                         THEN [source EXCEPT !.life = "closed", !.killed = TRUE]
+                         ELSE source
 
 \* The external run and the durable row update are separate crash boundaries.
 RunSuccessor(r) ==
@@ -291,6 +316,10 @@ BusyPendingWarns == \A r \in Ids:
     ~rows[r].missedWarning /\ rows[r].warnings \in 0..1
 SpawnTimeoutKeepsSource == \A r \in Ids:
     rows[r].spawnTimedOut => ~source.killed /\ rows[r].opens = 0
+ProviderTimeoutKeepsSource == \A r \in Ids:
+    rows[r].providerTimedOut => ~source.killed /\ rows[r].opens = 0
+ProviderWaitClearedOutsideWaits == \A r \in Ids:
+    rows[r].state \notin {"pending", "handoff_ready"} => rows[r].pwait = 0
 CrashRecoveryCompletes == \A r \in Ids: (recover = r) ~> (recover # r)
 RotationsFinish == \A r \in Ids: (rows[r].state \in Active) ~> (rows[r].state \in Outcomes)
 

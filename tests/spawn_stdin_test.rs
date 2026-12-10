@@ -6,11 +6,16 @@ use walkdir::WalkDir;
 #[test]
 fn spawned_children_never_inherit_stdin() -> anyhow::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let proc_source = root.join("src").join("proc.rs");
     let mut failures = Vec::new();
     for entry in WalkDir::new(root.join("src")).sort_by_file_name() {
         let entry = entry?;
         let path = entry.path();
         if !entry.file_type().is_file() || path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        // The command factory in proc.rs returns a builder without spawning it.
+        if path == proc_source {
             continue;
         }
         let source = fs::read_to_string(path)?;
@@ -19,7 +24,10 @@ fn spawned_children_never_inherit_stdin() -> anyhow::Result<()> {
             .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
             .collect();
         for (index, line) in lines.iter().enumerate() {
-            for (offset, constructor) in line.match_indices("Command::new(") {
+            let constructors = line
+                .match_indices("quiet_command(")
+                .chain(line.match_indices("Command::new("));
+            for (offset, constructor) in constructors {
                 let indent = line.len() - line.trim_start().len();
                 let rest = &line[offset + constructor.len()..];
                 let next_lines = lines[index + 1..].iter().take(79).take_while(|next| {

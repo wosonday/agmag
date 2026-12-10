@@ -1,8 +1,8 @@
 //! Truy vấn git tối thiểu cho việc kiểm bàn giao (chỉ đọc).
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
+
+use crate::proc::quiet_command;
 
 pub trait Git {
     /// Paths of tracked blobs at `rev`, including nested paths and excluding gitlinks.
@@ -58,7 +58,11 @@ fn git(cwd: &str, args: &[&str]) -> Result<String> {
 }
 
 fn git_raw(cwd: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(cwd).args(args).output()?;
+    let out = quiet_command("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()?;
     if !out.status.success() {
         bail!(
             "git {} lỗi: {}",
@@ -84,7 +88,7 @@ impl Git for GitCli {
     fn is_ancestor(&self, cwd: &str, ancestor: &str, head: &str) -> Result<bool> {
         let ancestor = self.rev_parse(cwd, ancestor)?;
         let head = self.rev_parse(cwd, head)?;
-        let out = Command::new("git")
+        let out = quiet_command("git")
             .arg("-C")
             .arg(cwd)
             .args(["merge-base", "--is-ancestor", &ancestor, &head])
@@ -262,7 +266,7 @@ impl Git for GitCli {
 /// Thêm `.agents/handoff/` vào tệp `info/exclude` của repo (hỗ trợ cả git worktree).
 /// Trả `Ok(false)` nếu `cwd` không phải git repo.
 pub fn ensure_handoff_excluded(cwd: &str) -> Result<bool> {
-    let out = Command::new("git")
+    let out = quiet_command("git")
         .arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--git-path", "info/exclude"])

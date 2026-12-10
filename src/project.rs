@@ -2,10 +2,10 @@
 //! data the project view renders. Pure functions except `git_common_root`.
 
 use std::collections::HashMap;
-use std::process::Command;
 
 use crate::branches;
 use crate::correlate::norm_cwd;
+use crate::proc::quiet_command;
 use crate::store::{InboxRow, MessageRow, TerminalRow};
 
 /// A project = repository root (worktrees join their main checkout).
@@ -111,7 +111,7 @@ pub fn git_common_root(cwd: &str) -> Option<String> {
     let start = std::path::Path::new(cwd)
         .ancestors()
         .find(|p| !p.as_os_str().is_empty() && p.is_dir())?;
-    let out = Command::new("git")
+    let out = quiet_command("git")
         .arg("-C")
         .arg(start)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])

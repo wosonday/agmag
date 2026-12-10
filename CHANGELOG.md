@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-10
+
+### Thêm mới
+
+- `agm daemon restart [--timeout SECS] [--interval N]`: chạy đúng logic `stop` rồi khởi động lại daemon nền bằng tệp thực thi hiện tại với interval đã nhớ. Kết quả `Refused` thoát 1 và không khởi động gì; `Graceful`, `Forced` hay `NotRunning` in dòng stop rồi `agm daemon started (pid N, interval Ns, log <path>)`. Dùng khi đổi cấu hình; lệnh không thay binary đang cài.
+- `[policy].provider_wait_max_min` (mặc định `0` = không hạn, hành vi cũ): khi bật, lượt chờ provider của rotation (`successor_blocked`), precheck `handoff_ready` và bước workflow `spawning` quá hạn thì chuyển `needs_attention` với lý do `provider blocked for more than N min: <reason>`. Đồng hồ chạy từ lần chặn đầu trong state/stage hiện tại, bị xóa mỗi lần đổi state/stage, và hết hạn chỉ xét khi provider vẫn chặn. Không kill hay interrupt phiên nguồn.
+
+### Thay đổi
+
+- `agm daemon --interval` thành tùy chọn. Thứ tự phân giải: `--interval` → `daemon.json` → `10`. Daemon ghi `daemon.json` (`{"interval": N}`) nguyên tử ngay sau khi lấy khóa, cả foreground lẫn `--bg`; `stop` và guard không xóa tệp. Tệp hỏng hoặc không đọc được in một cảnh báo và dùng 10. `--interval 0` bị từ chối, thoát 2 (`--interval must be >= 1`). `daemon.pid` thêm `interval` (pid file 0.11.2 thiếu trường này vẫn đọc được) và `agm daemon status` hiện interval.
+- CSDL lên **schema v14**: `rotations.provider_wait_ms` và `task_runs.provider_wait_ms` (INTEGER, mặc định NULL). Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`.
+- `check_restore_paths` đọc cả ba danh sách git ở dạng NUL-separated (`-z`), nên tên có khoảng trắng và ký tự ngoài ASCII không lọt qua kiểm tra. Restore bị từ chối khi tệp tracked bị xóa/đổi kiểu nằm dưới một symlink: `tracked path under a symlink at <parent>: <path>`. Runner không bao giờ chạy `git clean`.
+
+### Nâng cấp
+
+- Công thức: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. Interval nằm trong `daemon.json` nên sống qua lần nâng cấp.
+- Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy; `agm daemon stop` trước.
+
 ## [0.11.2] - 2026-12-09
 
 ### Thêm mới

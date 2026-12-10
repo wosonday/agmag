@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.2");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.3");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.11.2";
+    let version = "0.11.3";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -84,7 +84,7 @@ fn release_version_is_consistent_across_version_files() {
         "Cargo.lock agmag entry must be {version}"
     );
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
-    let heading = format!("## [{version}] - 2026-12-09");
+    let heading = format!("## [{version}] - 2026-12-10");
     assert!(
         changelog.lines().any(|line| line == heading),
         "CHANGELOG.md must have the heading {heading}"
@@ -167,6 +167,49 @@ fn release_docs_cover_daemon_bg_and_stop() {
             "git reset -q --hard",
             "cargo install --path .",
             "Ctrl+C",
+        ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+}
+
+#[test]
+fn release_docs_cover_restart_and_provider_deadline() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The CHANGELOG and the guide must carry the claims in their 0.11.3 section,
+    // not anywhere in the file; the READMEs have no per-release sections.
+    for (name, start, next) in [
+        ("CHANGELOG.md", Some("## [0.11.3]"), "\n## ["),
+        ("README.md", None, ""),
+        ("README_vi.md", None, ""),
+        (
+            "docs/AGM-0.4.0-GUIDE.md",
+            Some("### 12.9. agm 0.11.3"),
+            "\n#",
+        ),
+    ] {
+        let full = fs::read_to_string(root.join(name)).unwrap();
+        let doc = match start {
+            Some(start) => {
+                let at = full
+                    .find(start)
+                    .unwrap_or_else(|| panic!("{name} must have a section {start}"));
+                let rest = &full[at + start.len()..];
+                &rest[..rest.find(next).unwrap_or(rest.len())]
+            }
+            None => full.as_str(),
+        };
+        for token in [
+            "daemon.json",
+            "agm daemon restart",
+            "--interval 0",
+            "agm daemon stop",
+            "cargo install --path .",
+            "os error 5",
+            "provider_wait_max_min",
+            "schema v14",
+            "provider blocked for more than",
+            "tracked path under a symlink at",
         ] {
             assert!(doc.contains(token), "{name} must document {token}");
         }

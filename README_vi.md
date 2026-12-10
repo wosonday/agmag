@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.2** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.3** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.11.2
+agm --version                   # agm 0.11.3
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -52,11 +52,11 @@ agm --version                   # agm 0.11.2
 
 > Trước khi nâng cấp lên 0.10.2 bằng `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`. Khóa thư mục của agm 0.9/0.10.1 không chặn lẫn với khóa tệp mới; không chạy đồng thời bản cũ và mới để ghi.
 
-> Nâng cấp lên 0.11.2: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. Daemon 0.11.1 không có pid file và không giữ `daemon.lock`, nên `agm daemon stop` không thấy nó: dừng tay (Ctrl+C ngay trong terminal của nó) trước khi cài 0.11.2. `agm daemon status` cho biết pid file mới đang ghi gì.
+> Nâng cấp lên 0.11.3: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` nạp lại cấu hình nhưng không thay binary đang cài. Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy, nên dừng daemon trước. Interval được nhớ trong `daemon.json` và sống qua lần nâng cấp; daemon 0.11.2 không có tệp này nên dùng 10 giây.
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.2 vẫn ở schema v13 (có từ 0.11.1): bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công. Schema trước đó, schema v12 (0.10.3), đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.3 dùng schema v14: `provider_wait_ms` (INTEGER, mặc định NULL) trên `rotations` và `task_runs`, tức đồng hồ chờ provider. Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`. Schema v13 (0.11.1) thêm bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; schema v12 (0.10.3) đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
 
 ## 2. Dùng ngay trong 1 phút
 
@@ -124,7 +124,18 @@ agm daemon stop [--timeout 30]   # xin daemon dừng, quá hạn thì dừng cư
 
 `stop` ghi `daemon.stop`; daemon kiểm tra ở mỗi ranh giới vòng lặp và trước mỗi lần ngủ, kết thúc tick hiện tại, xóa tệp pid và stop rồi thoát 0. Hết `--timeout` (mặc định 30 giây) mà khóa vẫn bị giữ thì `stop` chỉ kill cây tiến trình khi `start_time` trong pid file khớp tiến trình đang sống **và** tên tệp thực thi là `agm` hoặc `agm.exe`; ngược lại từ chối, thoát 1 và không kill gì. Gate đang chạy hành xử đúng như sau Ctrl+C: engine workflow tự phục hồi ở lần khởi động sau.
 
-Tệp trong `AGM_HOME` (mặc định `~/.agmag/`): `daemon.lock` (giữ suốt vòng đời daemon), `daemon.pid` (JSON `{pid, start_time, started_ms, version}`), `daemon.stop` (yêu cầu dừng) và `daemon.log` (stdout/stderr của `--bg`). Chỉ một daemon: `--bg` lần hai bị từ chối, `agm daemon` foreground khi daemon nền đang chạy cũng bị từ chối, và `--replay` không lấy khóa. `stop` và `--bg` chỉ dành cho người dùng tương tác - run headless (`AGM_RUN_ID`) và terminal role `worker` bị từ chối; `status` chỉ đọc, ai cũng dùng được. `daemon.pid` cũ do daemon chết để lại được `status` báo là stale và `stop` không kill gì, còn `--bg` vẫn khởi động bình thường vì khóa đã trống.
+Tệp trong `AGM_HOME` (mặc định `~/.agmag/`): `daemon.lock` (giữ suốt vòng đời daemon), `daemon.pid` (JSON `{pid, start_time, started_ms, version, interval}`), `daemon.stop` (yêu cầu dừng) và `daemon.log` (stdout/stderr của `--bg`). Chỉ một daemon: `--bg` lần hai bị từ chối, `agm daemon` foreground khi daemon nền đang chạy cũng bị từ chối, và `--replay` không lấy khóa. `stop` và `--bg` chỉ dành cho người dùng tương tác - run headless (`AGM_RUN_ID`) và terminal role `worker` bị từ chối; `status` chỉ đọc, ai cũng dùng được. `daemon.pid` cũ do daemon chết để lại được `status` báo là stale và `stop` không kill gì, còn `--bg` vẫn khởi động bình thường vì khóa đã trống.
+
+Từ 0.11.3 interval là tùy chọn và được nhớ:
+
+```powershell
+agm daemon --bg                                 # dùng lại daemon.json, không có thì 10 giây
+agm daemon restart [--timeout 30] [--interval N] # stop rồi start --bg với interval đã phân giải
+```
+
+`daemon.json` trong `AGM_HOME` chứa `{"interval": N}`. Daemon ghi tệp nguyên tử ngay sau khi lấy khóa (cả foreground lẫn `--bg`); `stop` không bao giờ xóa nó. Thứ tự phân giải: `--interval` → `daemon.json` → 10. Tệp hỏng hoặc không đọc được in một cảnh báo ra stderr và dùng 10; `--interval 0` bị từ chối, thoát 2. `daemon.pid` cũng ghi interval (pid file 0.11.2 thiếu trường này vẫn đọc được) và `agm daemon status` hiện nó.
+
+`restart` chạy logic `stop` trước: stop bị từ chối thì thoát 1 và không khởi động gì; còn lại in dòng stop rồi `agm daemon started (pid N, interval Ns, log <path>)`. Như `stop`, lệnh bị từ chối cho terminal role `worker` và run headless (`AGM_RUN_ID`). Nó khởi động tệp thực thi hiện tại nên không thay binary đang cài.
 
 Rồi mở bảng điều khiển trong một pane của herdr:
 
@@ -406,6 +417,8 @@ Từ 0.10.3, khởi tạo xoay vòng là nguyên tử: mỗi terminal nguồn ch
 
 `[policy].spawn_wait_max_min` mặc định `30` phút (tối thiểu `1`). Spawn kế nhiệm bị chặn do tải máy quá hạn chuyển `needs_attention`, giữ nguyên phiên nguồn, không kill/interrupt. OpenCode tính hạn `handoff_timeout_min + spawn_wait_max_min` từ lúc yêu cầu; Claude/Codex tính `spawn_wait_max_min` từ mốc bàn giao. Chặn provider là trường hợp riêng: lượt tương tác rảnh còn `pending` hoặc bị chặn provider ở `handoff_ready` vẫn có thể chờ không có hạn này. Tiến triển giả định agent cuối cùng sẽ rảnh và chặn provider sẽ được gỡ.
 
+`[policy].provider_wait_max_min` mặc định `0` (không hạn, hành vi cũ). Khi bật, rotation tương tác còn `pending` (`successor_blocked`), precheck `handoff_ready` và bước workflow `spawning` quá hạn chuyển `needs_attention` với lý do `provider blocked for more than N min: <reason>`. Đồng hồ bắt đầu ở lần chặn đầu trong state/stage hiện tại và bị xóa mỗi lần đổi state/stage, nên block được gỡ đúng lúc thì lượt chạy tiếp tục; chờ bận và chờ slot thợ trong cùng state vẫn tính. Mở lại như cũ (`agm workflow resume`, yêu cầu rotation mới) — đồng hồ đã xóa nên không hết hạn ngay tick đầu. Không bao giờ kill hay interrupt phiên nguồn.
+
 ## 10. Cấu hình
 
 `~/.agmag/providers.toml` (không có tệp → dùng mặc định trong [assets/providers.default.toml](assets/providers.default.toml)):
@@ -440,6 +453,7 @@ interactive_ctx_warn = 40       # % ngữ cảnh: cảnh báo, phiên Claude Cod
 interactive_ctx_rotate = 50     # % ngữ cảnh: xoay vòng, phiên Claude Code/Codex
 handoff_timeout_min = 10
 spawn_wait_max_min = 30          # phút chờ spawn kế nhiệm bị chặn do tải máy (>= 1)
+provider_wait_max_min = 0        # hạn chờ provider tính bằng phút; 0 = không hạn
 link_timeout_min = 5
 stats_months = 4                # số tháng dương lịch gần nhất cho thống kê & backfill
 agy_quota_poll_min = 15         # phút giữa hai lần đọc hạn mức agy (`agy --print /usage`); 0 = tắt
@@ -551,7 +565,7 @@ Từ 0.11.1, `scripts/agm-run.sh` tự chọn gate theo tệp đánh dấu ở g
 
 `<PY>` là `AGM_RUN_PYTHON`, rồi `python3`, rồi `python`. Mọi ngôn ngữ được nhận diện chạy theo thứ tự trên; lỗi đầu tiên dừng lượt và không giữ lại commit. Số test tăng được cộng dồn qua các ngôn ngữ. Không có marker mà cũng không có `--gates` thì gate **fail-closed**, báo `no gates detected (...); pass --gates "CMD"` — lượt chạy không thể đạt mà không có gate. Node chỉ đếm dòng `it(` / `test(`, không bao giờ đếm `it.only(` / `test.only(`, và prompt gửi thợ liệt kê đúng gate đã nhận diện thay vì mặc định Rust. Thiếu script Node `lint`/`test` bắt buộc cũng fail-closed và nêu tên script; không gate nào dùng `--if-present`.
 
-Từ 0.11.2, runner gọi `gate_summary` một lần trước khi bắt đầu mọi lượt `tasks` hoặc `retake`; nếu lỗi thì in thông báo và thoát 1, không tạo run record. Sau đó `agm-run.sh` commit và chạy `agm gate run` trên commit đó (guard lint-bypass cộng gate). Gate lỗi mà không có thay đổi thêm vẫn `reset --soft` về trạng thái trước commit; nếu gate đã commit hoặc làm bẩn cây, runner chạy `git reset -q --hard <runner-commit>` rồi `git reset -q --soft <head_before>` để model sau thấy đúng diff của worker. Không bao giờ xóa tệp chưa track, và tệp bị gitignore không chặn restore cũng không bị xóa. Truyền `--entry REPO/SLUG` (hoặc đặt `AGM_RUN_ENTRY`) để lưu biên nhận lane mà `agm branch set <ENTRY> status=ready` có thể yêu cầu. `scripts/check_guardrails.py` và một reviewer độc lập vẫn cần trước khi merge.
+Từ 0.11.2, runner gọi `gate_summary` một lần trước khi bắt đầu mọi lượt `tasks` hoặc `retake`; nếu lỗi thì in thông báo và thoát 1, không tạo run record. Sau đó `agm-run.sh` commit và chạy `agm gate run` trên commit đó (guard lint-bypass cộng gate). Gate lỗi mà không có thay đổi thêm vẫn `reset --soft` về trạng thái trước commit; nếu gate đã commit hoặc làm bẩn cây, runner chạy `git reset -q --hard <runner-commit>` rồi `git reset -q --soft <head_before>` để model sau thấy đúng diff của worker. Không bao giờ xóa tệp chưa track, và tệp bị gitignore không chặn restore cũng không bị xóa. Từ 0.11.3, restore đọc mọi danh sách git ở dạng NUL-separated (`-z`), nên tên có khoảng trắng và ký tự ngoài ASCII như `thư mục/é x.txt` không lọt qua kiểm tra, và từ chối tệp tracked bị xóa/đổi kiểu nằm dưới một symlink: `tracked path under a symlink at <parent>: <path>`. Truyền `--entry REPO/SLUG` (hoặc đặt `AGM_RUN_ENTRY`) để lưu biên nhận lane mà `agm branch set <ENTRY> status=ready` có thể yêu cầu. `scripts/check_guardrails.py` và một reviewer độc lập vẫn cần trước khi merge.
 
 ```powershell
 cargo test                                    # ~190 test

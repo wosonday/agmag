@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.2**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.2) ở [§12](#12-agm-011x-đợt-3).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.3**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.3) ở [§12](#12-agm-011x-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -111,7 +111,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.11.2 (bản hiện tại)
+agm --version                                    # agm 0.11.3 (bản hiện tại)
 
 # 3. Chạy lại daemon
 hc run --bg --no-parent --name agm-daemon agm daemon
@@ -518,7 +518,7 @@ Khi dừng gate quá hạn hoặc dọn cây tiến trình (quota Codex/OpenCode
 
 Từ 0.10.3, khởi tạo xoay vòng là nguyên tử: mỗi terminal nguồn chỉ có một lượt đang hoạt động; `cancelled` là kết quả kết thúc hợp lệ. Lượt còn `pending` vì agent bận quá `handoff_timeout_min` mở một cảnh báo hộp thư `waiting_idle` cho mỗi lượt, không đổi trạng thái, gửi, dừng hay sinh phiên.
 
-`[policy].spawn_wait_max_min = 30` đặt số phút chờ spawn kế nhiệm bị chặn do tải máy (mặc định `30`, tối thiểu `1`). Quá hạn thì chuyển `needs_attention`, giữ nguyên nguồn còn chạy, không kill/interrupt. OpenCode tính hạn `handoff_timeout_min + spawn_wait_max_min` từ lúc yêu cầu; Claude/Codex tính `spawn_wait_max_min` từ mốc bàn giao. Chặn provider trước yêu cầu hoặc ở `handoff_ready` không có hạn này; tiến triển giả định agent sẽ rảnh và chặn provider sẽ được gỡ.
+`[policy].spawn_wait_max_min = 30` đặt số phút chờ spawn kế nhiệm bị chặn do tải máy (mặc định `30`, tối thiểu `1`). Quá hạn thì chuyển `needs_attention`, giữ nguyên nguồn còn chạy, không kill/interrupt. OpenCode tính hạn `handoff_timeout_min + spawn_wait_max_min` từ lúc yêu cầu; Claude/Codex tính `spawn_wait_max_min` từ mốc bàn giao. Chặn provider trước yêu cầu hoặc ở `handoff_ready` không dùng hạn này mà dùng `[policy].provider_wait_max_min` (mặc định `0` = không hạn; xem 12.9).
 
 ```powershell
 agm budget set provider:codex:10080 --soft 80 --hard 95 --action block
@@ -655,3 +655,17 @@ Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp 
 **Runner.** `tasks` và `retake` gọi `gate_summary` một lần trước khi bắt đầu; lỗi thì in thông báo và thoát 1, không tạo run record. Gate lỗi sau khi gate đã commit hoặc làm bẩn cây: runner chạy `git reset -q --hard <runner-commit>` rồi `git reset -q --soft <head_before>` để model sau thấy đúng diff của worker; không bao giờ xóa tệp chưa track.
 
 **Nâng cấp.** Công thức: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. Daemon 0.11.1 không có pid file và không giữ `daemon.lock`, nên `agm daemon stop` không thấy nó: dừng tay (Ctrl+C) trước khi cài 0.11.2.
+
+### 12.9. agm 0.11.3: restart daemon, hạn chờ provider và siết restore
+
+**Daemon nhớ interval.** `agm daemon [--interval N]` không còn bắt buộc `--interval`: thứ tự phân giải là `--interval` → `daemon.json` → `10`. Daemon ghi `AGM_HOME/daemon.json` (`{"interval": N}`) nguyên tử ngay sau khi lấy khóa, cả foreground lẫn `--bg`, và `stop` không xóa tệp nên interval sống qua lần dừng. Tệp hỏng hoặc không đọc được in một cảnh báo và dùng 10; `--interval 0` bị từ chối, thoát 2 (`--interval must be >= 1`). `daemon.pid` thêm `interval` (pid file 0.11.2 thiếu trường này vẫn đọc được) và `agm daemon status` hiện interval.
+
+**`agm daemon restart`.** `agm daemon restart [--timeout SECS] [--interval N]` chạy đúng logic `stop` rồi khởi động lại `--bg` bằng tệp thực thi hiện tại với interval đã phân giải. Kết quả `Refused` thoát 1 và không khởi động gì; `Graceful`, `Forced` hay `NotRunning` đều in dòng stop rồi `agm daemon started (pid N, interval Ns, log <path>)`. Dùng khi đổi cấu hình. Lệnh không thay binary đang cài, và cũng bị từ chối cho terminal role `worker` lẫn run headless (`AGM_RUN_ID`).
+
+**Nâng cấp.** Vẫn là `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`; interval nằm trong `daemon.json` nên sống qua lần nâng cấp. Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy, nên phải `agm daemon stop` trước.
+
+**Hạn chờ provider.** `[policy].provider_wait_max_min` mặc định `0` (không hạn, hành vi cũ). Khi bật, lượt chờ provider — rotation tương tác `pending` với `successor_blocked`, precheck `handoff_ready`, và bước workflow `spawning` — quá hạn thì chuyển `needs_attention` với lý do `provider blocked for more than N min: <reason>`. Đồng hồ bắt đầu ở lần chặn đầu tiên trong state/stage hiện tại và bị xóa mỗi lần đổi state/stage; hết hạn chỉ xét khi provider vẫn chặn, nên block được gỡ đúng tick cuối thì lượt chạy tiếp tục. Người dùng mở lại như cũ (`agm workflow resume`, yêu cầu rotation mới), và đồng hồ đã xóa nên không hết hạn ngay. Không kill hay interrupt phiên nguồn.
+
+**Schema v14.** Hai cột mới của schema v14: `rotations.provider_wait_ms` và `task_runs.provider_wait_ms` (INTEGER, mặc định NULL). Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`.
+
+**Siết restore của runner.** `check_restore_paths` đọc cả ba danh sách git ở dạng NUL-separated (`-z`), nên tên có khoảng trắng và ký tự ngoài ASCII như `thư mục/é x.txt` không lọt qua kiểm tra. Restore bị từ chối khi tệp tracked bị xóa/đổi kiểu nằm dưới một symlink: `tracked path under a symlink at <parent>: <path>`. Runner không bao giờ chạy `git clean`.

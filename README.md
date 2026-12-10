@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.2** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.3** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.11.2
+agm --version                   # agm 0.11.3
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -54,11 +54,11 @@ agm --version                   # agm 0.11.2
 
 > Before upgrading to 0.10.2 with `cargo install`, stop the daemon, TUI, board and every `agm mcp`. The directory locks in agm 0.9/0.10.1 do not interlock with the new file lock; do not run old and new writers together.
 
-> Upgrading to 0.11.2: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. A 0.11.1 daemon has no pid file and holds no `daemon.lock`, so `agm daemon stop` cannot see it: stop it by hand (Ctrl+C in its terminal) before installing 0.11.2. `agm daemon status` shows what the new pid file records.
+> Upgrading to 0.11.3: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` reloads configuration but does not replace the installed binary. On Windows, `cargo install --path .` fails with os error 5 while the daemon runs, so stop it first. The interval is remembered in `daemon.json` and survives the upgrade; a 0.11.2 daemon has no such file and falls back to 10 s.
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> The database migrates automatically on first run (rolled back on error). Version 0.11.2 stays on schema v13 (introduced in 0.11.1): the `lane_receipts` table stores `agm gate run` receipts for manual lanes. The previous schema v12 (0.10.3) had added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
+> The database migrates automatically on first run (rolled back on error). Version 0.11.3 uses schema v14: nullable `provider_wait_ms` on `rotations` and `task_runs` (the provider-wait clock). Version 0.11.2 still opens a v14 database because it accepts `user_version >= 13`. Schema v13 (0.11.1) added the `lane_receipts` table for `agm gate run` receipts on manual lanes; schema v12 (0.10.3) added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
 
 ## 2. Up and running in 1 minute
 
@@ -126,7 +126,18 @@ agm daemon stop [--timeout 30]   # asks the daemon to stop, then forces it if ne
 
 `stop` writes `daemon.stop`; the daemon checks it at every loop boundary and before each sleep, finishes the current tick, removes its pid and stop files, and exits 0. If the lock is still held after `--timeout` (default 30 s), `stop` terminates the process tree only when the pid file's `start_time` matches the live process **and** the executable's file name is `agm` or `agm.exe`; otherwise it refuses with exit 1 and kills nothing. In-flight gates behave exactly as after Ctrl+C: the workflow engine recovers on the next start.
 
-Files in `AGM_HOME` (default `~/.agmag/`): `daemon.lock` (held for the daemon's whole life), `daemon.pid` (JSON `{pid, start_time, started_ms, version}`), `daemon.stop` (the stop request) and `daemon.log` (stdout/stderr of `--bg`). Exactly one daemon runs: a second `--bg` is refused, a foreground `agm daemon` while a background one runs is refused, and `--replay` takes no lock. `stop` and `--bg` are interactive-user commands only - headless runs (`AGM_RUN_ID`) and terminals with role `worker` are refused; `status` is read-only and allowed for everyone. A stale `daemon.pid` left by a crashed daemon is reported by `status` and makes `stop` kill nothing, while `--bg` starts normally because the lock is free.
+Files in `AGM_HOME` (default `~/.agmag/`): `daemon.lock` (held for the daemon's whole life), `daemon.pid` (JSON `{pid, start_time, started_ms, version, interval}`), `daemon.stop` (the stop request) and `daemon.log` (stdout/stderr of `--bg`). Exactly one daemon runs: a second `--bg` is refused, a foreground `agm daemon` while a background one runs is refused, and `--replay` takes no lock. `stop` and `--bg` are interactive-user commands only - headless runs (`AGM_RUN_ID`) and terminals with role `worker` are refused; `status` is read-only and allowed for everyone. A stale `daemon.pid` left by a crashed daemon is reported by `status` and makes `stop` kill nothing, while `--bg` starts normally because the lock is free.
+
+Since 0.11.3 the interval is optional and remembered:
+
+```powershell
+agm daemon --bg                                  # reuses daemon.json, else 10 s
+agm daemon restart [--timeout 30] [--interval N] # stop, then start --bg with the resolved interval
+```
+
+`daemon.json` in `AGM_HOME` holds `{"interval": N}`. The daemon writes it atomically right after taking the lock (foreground and `--bg` alike); `stop` never removes it. Resolution order is an explicit `--interval`, then `daemon.json`, then 10. An unreadable or invalid file prints one warning to stderr and uses 10; `--interval 0` is rejected with exit 2. `daemon.pid` also records the interval (a 0.11.2 pid file without it still parses) and `agm daemon status` shows it.
+
+`restart` runs the `stop` logic first: a refused stop exits 1 and starts nothing; otherwise it prints the stop line and then `agm daemon started (pid N, interval Ns, log <path>)`. Like `stop`, it is refused for worker terminals and headless runs (`AGM_RUN_ID`). It starts the current executable, so it does not replace the installed binary.
 
 Then open the dashboard in a herdr pane:
 
@@ -415,6 +426,8 @@ Since 0.10.3, rotation start is atomic: only one active rotation per source term
 
 `[policy].spawn_wait_max_min` defaults to `30` minutes (minimum `1`). A machine-blocked successor spawn changes to `needs_attention` after the deadline, leaving the source live with no kill or interrupt. OpenCode's deadline is `handoff_timeout_min + spawn_wait_max_min` after the request; Claude/Codex use `spawn_wait_max_min` after the handoff timestamp. Provider backpressure is separate: an idle interactive `pending` rotation or a provider-blocked `handoff_ready` can still wait without this deadline. Progress assumes busy agents eventually become idle and provider blocks are eventually lifted.
 
+`[policy].provider_wait_max_min` defaults to `0` (no deadline, today's behaviour). When it is on, a pending interactive rotation (`successor_blocked`), the `handoff_ready` precheck and a workflow run in `spawning` move to `needs_attention` with `provider blocked for more than N min: <reason>`. The clock starts at the first provider block in the row's current state or stage and is cleared by any state or stage change, so a block that lifts at the deadline proceeds normally; busy and worker-slot waits inside the same state still count. Resume as today (`agm workflow resume`, a new rotation request) — the cleared clock means it waits again instead of stopping on the first tick. No source session is ever killed or interrupted.
+
 ## 10. Configuration
 
 `~/.agmag/providers.toml` (no file → defaults from [assets/providers.default.toml](assets/providers.default.toml)):
@@ -449,6 +462,7 @@ interactive_ctx_warn = 40       # % context: warn, Claude Code/Codex sessions
 interactive_ctx_rotate = 50     # % context: rotate, Claude Code/Codex sessions
 handoff_timeout_min = 10
 spawn_wait_max_min = 30          # machine-blocked successor spawn wait (minutes, >= 1)
+provider_wait_max_min = 0        # provider-wait deadline in minutes; 0 = no deadline
 link_timeout_min = 5
 stats_months = 4                # number of recent calendar months for statistics & backfill
 agy_quota_poll_min = 15         # minutes between agy quota reads (`agy --print /usage`); 0 = off
@@ -560,7 +574,7 @@ Since 0.11.1, `scripts/agm-run.sh` picks its gates from marker files at the work
 
 `<PY>` is `AGM_RUN_PYTHON`, else `python3`, else `python`. Every detected language runs in that order and the first failure stops the run, so no commit is kept. Test growth is summed over the detected languages. With no marker and no `--gates`, the gate **fails closed** with `no gates detected (...); pass --gates "CMD"` — a run cannot pass without a gate. Node counts only `it(` / `test(` lines, never `it.only(` / `test.only(`, and the worker prompt lists the detected gates instead of assuming Rust. A missing required Node `lint`/`test` script also fails closed with a message naming it; no gate uses `--if-present`.
 
-Since 0.11.2 the runner calls `gate_summary` once before starting any `tasks` or `retake` run; when it fails it prints the message and exits 1 without a run record. `agm-run.sh` then commits, and runs `agm gate run` on that commit (lint-bypass guard plus gates). A gate failure with no extra changes still resets `--soft` to the pre-commit state; if the gate committed or dirtied the tree, the runner first runs `git reset -q --hard <runner-commit>` and then `git reset -q --soft <head_before>`, so the next model sees exactly the worker diff. Untracked files are never deleted, and gitignored files neither block the restore nor get deleted. Pass `--entry REPO/SLUG` (or set `AGM_RUN_ENTRY`) to save a lane receipt that `agm branch set <ENTRY> status=ready` can require. `scripts/check_guardrails.py` and an independent review are still required before merge.
+Since 0.11.2 the runner calls `gate_summary` once before starting any `tasks` or `retake` run; when it fails it prints the message and exits 1 without a run record. `agm-run.sh` then commits, and runs `agm gate run` on that commit (lint-bypass guard plus gates). A gate failure with no extra changes still resets `--soft` to the pre-commit state; if the gate committed or dirtied the tree, the runner first runs `git reset -q --hard <runner-commit>` and then `git reset -q --soft <head_before>`, so the next model sees exactly the worker diff. Untracked files are never deleted, and gitignored files neither block the restore nor get deleted. Since 0.11.3 the restore reads every git list NUL-separated (`-z`), so quoted non-ASCII names such as `thư mục/é x.txt` cannot slip past the existence checks, and it refuses a deleted or type-changed tracked path whose parent inside the worktree is a symlink: `tracked path under a symlink at <parent>: <path>`. Pass `--entry REPO/SLUG` (or set `AGM_RUN_ENTRY`) to save a lane receipt that `agm branch set <ENTRY> status=ready` can require. `scripts/check_guardrails.py` and an independent review are still required before merge.
 
 ```powershell
 cargo test                                    # ~190 tests

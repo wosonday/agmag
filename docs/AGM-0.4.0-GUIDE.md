@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.3**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.3) ở [§12](#12-agm-011x-đợt-3).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.4**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.4) ở [§12](#12-agm-011x-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -104,17 +104,16 @@ Phần không bị sửa được giữ nguyên từng byte: kiểu xuống dòn
 
 ```powershell
 # 1. Dừng daemon cũ, đóng TUI, board và mọi agm mcp
-hc kill agm-daemon
-hc rm agm-daemon
+agm daemon stop
 Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu còn: Stop-Process -Id <pid>
 
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.11.3 (bản hiện tại)
+agm --version                                    # agm 0.11.4 (bản hiện tại)
 
 # 3. Chạy lại daemon
-hc run --bg --no-parent --name agm-daemon agm daemon
+agm daemon --bg
 ```
 
 ### 3.1. Đăng ký MCP cho Claude Code
@@ -669,3 +668,13 @@ Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp 
 **Schema v14.** Hai cột mới của schema v14: `rotations.provider_wait_ms` và `task_runs.provider_wait_ms` (INTEGER, mặc định NULL). Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`.
 
 **Siết restore của runner.** `check_restore_paths` đọc cả ba danh sách git ở dạng NUL-separated (`-z`), nên tên có khoảng trắng và ký tự ngoài ASCII như `thư mục/é x.txt` không lọt qua kiểm tra. Restore bị từ chối khi tệp tracked bị xóa/đổi kiểu nằm dưới một symlink: `tracked path under a symlink at <parent>: <path>`. Runner không bao giờ chạy `git clean`.
+
+### 12.10. agm 0.11.4: tiến trình con im lặng, ẩn quota cũ và bucket agy lạ
+
+**Không còn cửa sổ console.** Trên Windows, mọi tiến trình con `agm` mở — `git`, `hc`, `codex app-server`, `opencode`, `agy` — đều chạy với `CREATE_NO_WINDOW`. Daemon nền (`agm daemon --bg`) không có console, nên trước đây mỗi lần gọi `hc.exe` hay `git.exe` lại bật một cửa sổ mới; từ 0.11.4 thì không. Đầu ra vẫn được đọc qua pipe như cũ, và timeout của gate vẫn kết thúc cả cây tiến trình.
+
+**Ẩn quota đã nghỉ.** `[policy].quota_retire_days` (mặc định `14`, `0` = không bao giờ ẩn) ẩn khỏi `agm quota`, TUI, board và MCP mọi cặp `(provider, cửa sổ)` có dòng mới nhất cũ hơn N ngày. `agm quota` thêm dòng `hidden (no data for more than N days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>`; `--json` chỉ bỏ các dòng. Dữ liệu mới làm cặp hiện lại ngay, còn `agm quota forget <provider>` xóa hẳn các dòng và cờ `quota_limited` của provider (ví dụ `agy-argon`). Lệnh từ chối khi provider còn budget: `provider agy-argon still has budgets: provider:agy-argon:10080; remove them with agm budget rm <scope> first`, và từ chối run headless hay terminal role `worker`.
+
+**Cảnh báo trong hộp thư.** Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp quota đã ẩn mở một mục `retired_budget` (một lần cho mỗi trạng thái, không mở lại sau khi đóng trừ khi có dòng mới hơn). Bucket `agy` có id lạ không còn bị gộp vào provider khác: `agy quota bucket gemini-flash-weekly (window weekly) is not recognised; agm ignores it until a release maps it` xuất hiện một lần cho mỗi id, và `agm quota --refresh` liệt kê các id đã bỏ qua.
+
+**Nâng cấp.** Vẫn là `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`; schema giữ nguyên v14.

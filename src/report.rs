@@ -112,6 +112,14 @@ pub struct QuotaRow {
     pub limited: bool,
 }
 
+/// A quota pair whose newest reading is older than the retirement threshold.
+#[derive(Debug)]
+pub struct RetiredQuota {
+    pub provider: String,
+    pub window_minutes: u32,
+    pub observed_ms: i64,
+}
+
 /// % đã dùng còn hiệu lực: cửa sổ đã reset mà chưa có số mới thì số cũ không còn đúng → 0.
 pub fn effective_used_percent(used_percent: f64, resets_at_s: i64, now_s: i64) -> f64 {
     if resets_at_s <= now_s {
@@ -698,14 +706,16 @@ pub fn quota_with_config(
     cfg: &crate::config::Config,
     now_s: i64,
 ) -> Result<Vec<QuotaRow>> {
-    let now_ms = now_s * 1000;
+    let now_ms = now_s.saturating_mul(1000);
+    let cutoff_ms = quota_retire_cutoff_ms(cfg, now_ms);
     let mut stmt = store.conn().prepare(
         "SELECT q.provider, q.window_minutes, q.used_percent, q.resets_at_s, q.ts_ms FROM quota q
-         WHERE q.ts_ms = (SELECT MAX(q2.ts_ms) FROM quota q2
+         WHERE (?1 IS NULL OR q.ts_ms >= ?1)
+           AND q.ts_ms = (SELECT MAX(q2.ts_ms) FROM quota q2
                           WHERE q2.provider = q.provider AND q2.window_minutes = q.window_minutes)
          ORDER BY q.provider, q.window_minutes",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map([cutoff_ms], |r| {
         let resets_at_s: i64 = r.get(3)?;
         let used_percent: f64 = r.get(2)?;
         let observed_ms: i64 = r.get(4)?;
@@ -728,6 +738,35 @@ pub fn quota_with_config(
             stale: quota_is_stale(store, cfg, &provider, observed_ms, now_ms),
             observed_age_s: (now_s - observed_ms / 1000).max(0),
             limited,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn quota_retire_cutoff_ms(cfg: &Config, now_ms: i64) -> Option<i64> {
+    let days = cfg.policy.quota_retire_days;
+    if days == 0 {
+        return None;
+    }
+    i64::try_from(i128::from(now_ms) - i128::from(days) * 86_400_000).ok()
+}
+
+/// List the quota pairs hidden by the retirement policy, in provider and window order.
+pub fn retired_quota(store: &Store, cfg: &Config, now_s: i64) -> Result<Vec<RetiredQuota>> {
+    let Some(cutoff_ms) = quota_retire_cutoff_ms(cfg, now_s.saturating_mul(1000)) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = store.conn().prepare(
+        "SELECT provider, window_minutes, MAX(ts_ms) FROM quota
+         GROUP BY provider, window_minutes
+         HAVING MAX(ts_ms) < ?1
+         ORDER BY provider, window_minutes",
+    )?;
+    let rows = stmt.query_map([cutoff_ms], |r| {
+        Ok(RetiredQuota {
+            provider: r.get(0)?,
+            window_minutes: r.get(1)?,
+            observed_ms: r.get(2)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

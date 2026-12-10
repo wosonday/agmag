@@ -762,6 +762,12 @@ distinct states; the new clock adds distinctions even with the deadline off.
 The expected counterexample leaves 39,176 states queued; temporal witness
 selection and early-check counts can vary with TLC timing.
 
+Independent re-run (CEO, 2026-12-10, `-workers 1 -seed 1 -fp 0`, no
+`-difftrace`): both passing configurations reproduced the counts above
+exactly. The isolated `RotationsFinish` check again failed with exit 13,
+this time after 49,822 generated / 13,079 distinct states at depth 10,
+which shows that only the exit code of the expected violation is stable.
+
 Windows gates passed after the final model edits: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, and
 `cargo test --offline --no-fail-fast` (**1,515 passed**, zero failed, one

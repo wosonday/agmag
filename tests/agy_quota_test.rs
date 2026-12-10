@@ -204,6 +204,33 @@ fn unknown_bucket_warns_once_after_dismiss() -> anyhow::Result<()> {
 }
 
 #[test]
+fn mixed_buckets_store_known_windows_and_warn_once_for_unknown() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-11-25T03:24:56Z"},
+      {"id":"mystery-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-25T03:24:56Z"}]}]}}}"#;
+    let p = record_usage(&store, usage, NOW_MS)?;
+    assert_eq!(p.unknown_ids, ["mystery-weekly"]);
+
+    let rows = report::quota(&store, NOW_MS / 1000)?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "only the recognised bucket is stored: {rows:?}"
+    );
+    assert_eq!(
+        (rows[0].provider.as_str(), rows[0].window_minutes),
+        ("agy-gemini", 10080)
+    );
+    assert_eq!(rows[0].used_percent, 75.0);
+
+    let items = store.inbox(true)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind.as_deref(), Some("agy_bucket"));
+    Ok(())
+}
+
+#[test]
 fn disabled_bucket_opens_no_inbox_item() -> anyhow::Result<()> {
     let store = Store::open_in_memory()?;
     let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[

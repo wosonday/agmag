@@ -217,6 +217,8 @@ pub struct Policy {
     pub handoff_timeout_min: u64,
     /// Phút chờ tài nguyên để mở phiên kế nhiệm trước khi chuyển `needs_attention`.
     pub spawn_wait_max_min: u64,
+    /// Minutes to wait for a blocked provider before requiring attention. Zero disables the deadline.
+    pub provider_wait_max_min: u64,
     /// Phút chờ ghép phiên kế nhiệm trước khi chuyển `needs_attention`.
     pub link_timeout_min: u64,
     /// Số tháng dương lịch gần nhất cho thống kê & backfill mặc định.
@@ -258,6 +260,7 @@ impl Default for Policy {
             interactive_ctx_rotate: 50.0,
             handoff_timeout_min: 10,
             spawn_wait_max_min: 30,
+            provider_wait_max_min: 0,
             link_timeout_min: 5,
             stats_months: 4,
             agy_quota_poll_min: 15,

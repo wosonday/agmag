@@ -138,7 +138,7 @@ fn migration_v11_to_v12_defaults() -> anyhow::Result<()> {
 }
 
 #[test]
-fn v12_db_migrates_to_v13_with_empty_lane_receipts() -> anyhow::Result<()> {
+fn v12_db_migrates_with_empty_lane_receipts() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store.db");
     let row = run("abc");
@@ -157,7 +157,7 @@ fn v12_db_migrates_to_v13_with_empty_lane_receipts() -> anyhow::Result<()> {
             store
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            13
+            SCHEMA_VERSION
         );
         let receipt_count: i64 =
             store

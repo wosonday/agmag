@@ -433,6 +433,44 @@ fn v10_database_migrates_with_null_files_allowed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn migrates_v13_to_v14_adds_provider_wait_columns() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("agm.db");
+    let store = Store::open(&path)?;
+    store.insert_task_run(&agmag::store::TaskRun {
+        task_id: "abc".into(),
+        state: "spawning".into(),
+        ..Default::default()
+    })?;
+    store.conn().execute(
+        "INSERT INTO rotations (old_terminal, state, updated_ms) VALUES ('t1', 'pending', 1)",
+        [],
+    )?;
+    store.conn().execute_batch(
+        "ALTER TABLE task_runs DROP COLUMN provider_wait_ms;
+         ALTER TABLE rotations DROP COLUMN provider_wait_ms;
+         PRAGMA user_version = 13;",
+    )?;
+    drop(store);
+
+    let store = Store::open(&path)?;
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, 14);
+    let rotation_clock: Option<i64> = store.conn().query_row(
+        "SELECT provider_wait_ms FROM rotations WHERE old_terminal = 't1' AND state = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rotation_clock, None);
+    let run = store.task_run("abc")?.unwrap();
+    assert_eq!(run.state, "spawning");
+    assert_eq!(run.provider_wait_ms, None);
+    Ok(())
+}
+
+#[test]
 fn migrates_v7_to_v8_indexes_existing_rows() -> anyhow::Result<()> {
     use rusqlite::params;
 

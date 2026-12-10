@@ -241,6 +241,32 @@ fn spawn_wait_max_min_defaults_and_accepts_one() {
 }
 
 #[test]
+fn provider_wait_max_min_defaults_to_0() {
+    assert_eq!(Config::builtin().policy.provider_wait_max_min, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    assert_eq!(Config::load(&path).unwrap().policy.provider_wait_max_min, 0);
+}
+
+#[test]
+fn provider_wait_max_min_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for value in [0, 1] {
+        std::fs::write(
+            &path,
+            format!("[policy]\nprovider_wait_max_min = {value}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().policy.provider_wait_max_min,
+            value
+        );
+    }
+}
+
+#[test]
 fn block_on_stale_quota_defaults_false_and_parses_true() {
     assert!(!Config::builtin().policy.block_on_stale_quota);
     let dir = tempfile::tempdir().unwrap();

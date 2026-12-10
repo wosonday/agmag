@@ -3785,6 +3785,92 @@ fn queued_run_waits_while_provider_blocked() -> Result<()> {
 }
 
 #[test]
+fn spawning_provider_wait_past_deadline_needs_attention() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, cfg, git) = provider_deadline_workflow(root.path())?;
+    let hc = WfHc::default();
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    engine.tick(&store, &cfg, &hc, &git, 60_011)?;
+
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert!(
+        row.last_error
+            .unwrap()
+            .starts_with("provider blocked for more than 1 min: ")
+    );
+    assert_eq!(row.provider_wait_ms, None);
+    let inbox = store.inbox(true)?;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].kind.as_deref(), Some("needs_attention"));
+    let calls = hc.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("send manager [ERROR] [ID abc] "));
+    assert!(calls[0].ends_with(&inbox[0].text));
+    assert!(hc.runs.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn spawning_provider_wait_at_deadline_keeps_waiting() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, cfg, git) = provider_deadline_workflow(root.path())?;
+    let hc = WfHc::default();
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    engine.tick(&store, &cfg, &hc, &git, 60_010)?;
+
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "spawning");
+    assert_eq!(row.provider_wait_ms, Some(10));
+    assert_eq!(
+        action_kinds(&store)
+            .iter()
+            .filter(|kind| *kind == "workflow_wait")
+            .count(),
+        1
+    );
+    assert!(store.inbox(true)?.is_empty());
+    assert!(hc.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn resume_after_provider_deadline_waits_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, cfg, git) = provider_deadline_workflow(root.path())?;
+    let hc = WfHc::default();
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &hc, &git, 10)?;
+    engine.tick(&store, &cfg, &hc, &git, 60_011)?;
+    let row = resume(&store, "abc", "user", false, 60_012)?;
+    assert_eq!(row.state, "spawning");
+    assert_eq!(row.provider_wait_ms, None);
+
+    engine.tick(&store, &cfg, &hc, &git, 60_013)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "spawning");
+    assert_eq!(row.provider_wait_ms, Some(60_013));
+    assert!(hc.runs.borrow().is_empty());
+    Ok(())
+}
+
+fn provider_deadline_workflow(root: &Path) -> Result<(Store, Config, WfGit)> {
+    let store = Store::open_in_memory()?;
+    let mut cfg = common::provider_block_config();
+    cfg.policy.provider_wait_max_min = 1;
+    let git = WfGit::default();
+    task_file(root, "tier: mid\n");
+    let mut row = queued(&store, &cfg, &git, root, "abc")?;
+    row.manager = Some("manager".into());
+    spawning(&store, row, "worker", "wf-abc-w1")?;
+    common::seed_provider_block(&store, 10)?;
+    Ok((store, cfg, git))
+}
+
+#[test]
 fn stale_quota_wait_logs_once() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::open_in_memory()?;
@@ -3898,6 +3984,7 @@ fn provider_block_detected_by_spawn_precheck_also_waits() -> Result<()> {
     engine().tick(&store, &cfg, &hc, &git, 10)?;
     let row = store.task_run("abc")?.unwrap();
     assert_eq!(row.state, "spawning");
+    assert_eq!(row.provider_wait_ms, Some(10));
     assert!(row.last_error.unwrap().contains(common::PROVIDER_SCOPE));
     assert!(hc.runs.borrow().is_empty());
     assert!(
@@ -3906,4 +3993,52 @@ fn provider_block_detected_by_spawn_precheck_also_waits() -> Result<()> {
             .any(|kind| kind == "workflow_wait")
     );
     Ok(())
+}
+
+#[test]
+fn provider_block_detected_by_spawn_precheck_past_deadline_needs_attention() -> Result<()> {
+    let store = provider_wait_during_spawn_precheck(60_011)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_eq!(row.paused_from.as_deref(), Some("spawning"));
+    assert_eq!(row.provider_wait_ms, None);
+    assert!(
+        row.last_error
+            .unwrap()
+            .starts_with("provider blocked for more than 1 min: ")
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_block_detected_by_spawn_precheck_at_deadline_keeps_waiting() -> Result<()> {
+    let store = provider_wait_during_spawn_precheck(60_010)?;
+    let row = store.task_run("abc")?.unwrap();
+    assert_eq!(row.state, "spawning");
+    assert_eq!(row.provider_wait_ms, Some(10));
+    assert!(store.inbox(true)?.is_empty());
+    Ok(())
+}
+
+fn provider_wait_during_spawn_precheck(now: i64) -> Result<Rc<Store>> {
+    let root = tempfile::tempdir()?;
+    let (store, cfg, git) = provider_deadline_workflow(root.path())?;
+    let mut engine = engine();
+    engine.tick(&store, &cfg, &WfHc::default(), &git, 10)?;
+    assert_eq!(store.task_run("abc")?.unwrap().provider_wait_ms, Some(10));
+    common::insert_provider_quota(&store, 11, 10.0)?;
+    assert!(agmag::policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now)?.is_none());
+
+    let store = Rc::new(store);
+    let quota_store = Rc::clone(&store);
+    let hc = WfHc {
+        on_ls: Some(Box::new(move || {
+            common::insert_provider_quota(&quota_store, now, 97.0)
+        })),
+        ..Default::default()
+    };
+    engine.tick(&store, &cfg, &hc, &git, now)?;
+    assert!(agmag::policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", now)?.is_some());
+    assert!(hc.runs.borrow().is_empty());
+    Ok(store)
 }

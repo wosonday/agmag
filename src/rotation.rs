@@ -15,7 +15,9 @@ use crate::correlate;
 use crate::git::{self, Git};
 use crate::hc::{Hc, RunSpec, terminal_row_from};
 use crate::launch::{LaunchSpec, build_successor_argv};
-use crate::policy::{POLICY_ACTOR, enabled, session_context_pct, successor_blocked};
+use crate::policy::{
+    POLICY_ACTOR, enabled, provider_wait_expired, session_context_pct, successor_blocked,
+};
 use crate::store::{Store, TerminalRow};
 
 pub const HANDOFF_MARKER: &str = "<!-- agm:handoff-done -->";
@@ -38,6 +40,7 @@ struct Rotation {
     updated_ms: i64,
     ctx_pct: Option<f64>,
     detail: Option<String>,
+    provider_wait_ms: Option<i64>,
 }
 
 pub fn handoff_text(task: &str) -> String {
@@ -123,7 +126,8 @@ fn idle(t: &TerminalRow) -> bool {
 fn active(store: &Store) -> Result<Vec<Rotation>> {
     let sql = format!(
         "SELECT id, task, old_terminal, new_terminal, app, cwd, handoff_path, state, head_before,
-                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct, handoff_ms, detail
+                COALESCE(turn_before, 0), requested_ms, updated_ms, ctx_pct, handoff_ms, detail,
+                provider_wait_ms
          FROM rotations WHERE state IN ({ACTIVE_STATES_SQL}) ORDER BY id"
     );
     let mut stmt = store.conn().prepare(&sql)?;
@@ -145,6 +149,7 @@ fn active(store: &Store) -> Result<Vec<Rotation>> {
                 ctx_pct: r.get(12)?,
                 handoff_ms: r.get(13)?,
                 detail: r.get(14)?,
+                provider_wait_ms: r.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -153,24 +158,35 @@ fn active(store: &Store) -> Result<Vec<Rotation>> {
 
 fn set_state(store: &Store, id: i64, state: &str, detail: Option<&str>, now: i64) -> Result<()> {
     store.conn().execute(
-        "UPDATE rotations SET state = ?2, detail = COALESCE(?3, detail), updated_ms = ?4 WHERE id = ?1",
+        "UPDATE rotations SET state = ?2, detail = COALESCE(?3, detail), updated_ms = ?4,
+                              provider_wait_ms = NULL WHERE id = ?1",
         params![id, state, detail, now],
     )?;
     Ok(())
 }
 
-fn rotation_wait(store: &Store, r: &Rotation, reason: &str, now: i64) -> Result<()> {
+fn rotation_wait(store: &Store, cfg: &Config, r: &Rotation, reason: &str, now: i64) -> Result<()> {
+    if provider_wait_expired(cfg, r.provider_wait_ms, now) {
+        let max_min = cfg.policy.provider_wait_max_min;
+        return needs_attention(
+            store,
+            r,
+            &format!("provider blocked for more than {max_min} min: {reason}"),
+            now,
+        );
+    }
     let detail = if r.state == "pending" {
         format!("pending_since_ms: {}\n{reason}", pending_since(r))
     } else {
         reason.to_string()
     };
     let changed = store.conn().execute(
-        "UPDATE rotations SET detail = ?2, updated_ms = ?3
-         WHERE id = ?1 AND COALESCE(detail, '') <> ?2",
-        params![r.id, detail, now],
+        "UPDATE rotations SET provider_wait_ms = COALESCE(provider_wait_ms, ?3), detail = ?2,
+                              updated_ms = CASE WHEN detail IS ?2 THEN updated_ms ELSE ?3 END
+         WHERE id = ?1 AND state = ?4 AND (provider_wait_ms IS NULL OR detail IS NOT ?2)",
+        params![r.id, detail, now, r.state],
     )?;
-    if changed == 1 {
+    if changed == 1 && r.detail.as_deref() != Some(detail.as_str()) {
         store.log_action(POLICY_ACTOR, "rotation_wait", &r.old, reason, false, now)?;
     }
     Ok(())
@@ -365,7 +381,8 @@ fn advance_opencode(
             match hc.send(&t.address, &handoff_text(&task), true, false) {
                 Ok(_) => {
                     store.conn().execute(
-                        "UPDATE rotations SET state = 'requested', head_before = ?2, turn_before = ?3, requested_ms = ?4, updated_ms = ?4
+                        "UPDATE rotations SET state = 'requested', head_before = ?2, turn_before = ?3, requested_ms = ?4, updated_ms = ?4,
+                                              provider_wait_ms = NULL
                          WHERE id = ?1",
                         params![r.id, head, t.turn, now],
                     )?;
@@ -508,7 +525,8 @@ fn verify_and_respawn(
         Ok(result) => {
             let addr = result.address;
             store.conn().execute(
-                "UPDATE rotations SET new_terminal = ?2, state = 'done', detail = ?3, updated_ms = ?4 WHERE id = ?1",
+                "UPDATE rotations SET new_terminal = ?2, state = 'done', detail = ?3, updated_ms = ?4,
+                                      provider_wait_ms = NULL WHERE id = ?1",
                 params![r.id, addr, format!("{} → {addr} (commit {commit})", t.address), now],
             )?;
             store.log_action(
@@ -611,7 +629,7 @@ fn advance_interactive(
             };
             if let Some(reason) = successor_blocked(store, cfg, app, now)? {
                 // The source is idle here: the wait is on the provider, not on the agent (R3 is busy-only).
-                return rotation_wait(store, r, &reason, now);
+                return rotation_wait(store, cfg, r, &reason, now);
             }
             let Some(cwd) = r
                 .cwd
@@ -668,7 +686,8 @@ fn advance_interactive(
             ) {
                 Ok(_) => {
                     store.conn().execute(
-                        "UPDATE rotations SET state = 'requested', cwd = ?2, handoff_path = ?3, turn_before = ?4, requested_ms = ?5, updated_ms = ?5
+                        "UPDATE rotations SET state = 'requested', cwd = ?2, handoff_path = ?3, turn_before = ?4, requested_ms = ?5, updated_ms = ?5,
+                                              provider_wait_ms = NULL
                          WHERE id = ?1",
                         params![r.id, cwd, rel_path, t.turn, now],
                     )?;
@@ -709,7 +728,8 @@ fn advance_interactive(
             let timed_out = now - r.requested_ms.unwrap_or(now) > handoff_timeout;
             if live_ready {
                 store.conn().execute(
-                    "UPDATE rotations SET state = 'handoff_ready', handoff_ms = ?2, updated_ms = ?2 WHERE id = ?1",
+                    "UPDATE rotations SET state = 'handoff_ready', handoff_ms = ?2, updated_ms = ?2,
+                                          provider_wait_ms = NULL WHERE id = ?1",
                     params![r.id, now],
                 )?;
                 // Tiếp tục mở phiên mới ngay trong cùng tick nếu điều kiện sẵn sàng.
@@ -729,6 +749,7 @@ fn advance_interactive(
                     updated_ms: now,
                     ctx_pct: r.ctx_pct,
                     detail: r.detail.clone(),
+                    provider_wait_ms: None,
                 };
                 return advance_interactive(store, cfg, hc, &ready, app, now);
             }
@@ -783,7 +804,7 @@ fn advance_interactive(
             ) {
                 Ok(n) => n,
                 Err(e) if e.is::<actions::ProviderBlocked>() => {
-                    return rotation_wait(store, r, &e.to_string(), now);
+                    return rotation_wait(store, cfg, r, &e.to_string(), now);
                 }
                 Err(e) => {
                     return needs_attention(
@@ -856,7 +877,8 @@ fn advance_interactive(
                     store.upsert_terminal(&row)?;
                     store.set_terminal_launch(&row.address, true, Some(&spec_saved))?;
                     store.conn().execute(
-                        "UPDATE rotations SET new_terminal = ?2, state = 'awaiting_link', detail = ?3, updated_ms = ?4 WHERE id = ?1",
+                        "UPDATE rotations SET new_terminal = ?2, state = 'awaiting_link', detail = ?3, updated_ms = ?4,
+                                              provider_wait_ms = NULL WHERE id = ?1",
                         params![r.id, row.address, format!("{} → {} (đang chờ ghép)", t.address, row.address), now],
                     )?;
                     store.log_action(
@@ -914,7 +936,8 @@ fn advance_interactive(
                     store.set_terminal_launch(&row.address, true, Some(old_spec))?;
                 }
                 store.conn().execute(
-                    "UPDATE rotations SET new_terminal = ?2, state = 'awaiting_link', updated_ms = ?3 WHERE id = ?1",
+                    "UPDATE rotations SET new_terminal = ?2, state = 'awaiting_link', updated_ms = ?3,
+                                          provider_wait_ms = NULL WHERE id = ?1",
                     params![r.id, row.address, now],
                 )?;
             } else {
@@ -972,7 +995,8 @@ fn advance_interactive(
                 store.set_terminal_launch(&nt.address, true, old_spec)?;
                 store.set_terminal_handoff_state(&r.old, "handed_off")?;
                 store.conn().execute(
-                    "UPDATE rotations SET state = 'done', linked_ms = ?2, detail = ?3, updated_ms = ?2 WHERE id = ?1",
+                    "UPDATE rotations SET state = 'done', linked_ms = ?2, detail = ?3, updated_ms = ?2,
+                                          provider_wait_ms = NULL WHERE id = ?1",
                     params![r.id, now, format!("{} → {} (đã bàn giao, chờ dọn thủ công)", r.old, nt.address)],
                 )?;
                 store.log_action(

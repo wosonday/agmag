@@ -1182,7 +1182,7 @@ fn attempt_spawn(
     }
     let template = spawn_template(cfg, run, role)?;
     if let Some(reason) = policy::spawn_blocked_by_provider(store, cfg, template, now)? {
-        return wait_for_provider(store, run, &reason, now);
+        return wait_for_provider(store, cfg, hc, run, &reason, now);
     }
     let Ok(terminals) = hc.ls(false) else {
         return Ok(());
@@ -1221,7 +1221,7 @@ fn attempt_spawn(
         Ok(result) => adopt(store, cfg, run, &result.address, now),
         // The shared precheck can see a quota update that arrived after the first check.
         Err(ref err) if let Some(blocked) = err.downcast_ref::<actions::ProviderBlocked>() => {
-            wait_for_provider(store, run, &blocked.0, now)
+            wait_for_provider(store, cfg, hc, run, &blocked.0, now)
         }
         Err(err) => match classify_spawn_error(&err) {
             SpawnError::Undelivered { address, detail } => {
@@ -1238,8 +1238,17 @@ fn attempt_spawn(
     }
 }
 
-fn wait_for_provider(store: &Store, run: &mut TaskRun, reason: &str, now: i64) -> Result<()> {
-    if run.last_error.as_deref() == Some(reason) {
+fn wait_for_provider(
+    store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    run: &mut TaskRun,
+    reason: &str,
+    now: i64,
+) -> Result<()> {
+    let expired = policy::provider_wait_expired(cfg, run.provider_wait_ms, now);
+    let reason_changed = run.last_error.as_deref() != Some(reason);
+    if !expired && !reason_changed && run.provider_wait_ms.is_some() {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(
@@ -1249,19 +1258,37 @@ fn wait_for_provider(store: &Store, run: &mut TaskRun, reason: &str, now: i64) -
     if store.task_run(&run.task_id)?.as_ref() != Some(&*run) {
         return Ok(());
     }
-    run.last_error = Some(reason.into());
-    run.updated_ms = now;
-    if store.cas_task_run(run, "spawning")? {
-        store.log_action(
-            WORKFLOW_ACTOR,
-            "workflow_wait",
-            &run.task_id,
-            reason,
-            false,
-            now,
-        )?;
-    }
+    let attention = if expired {
+        let max_min = cfg.policy.provider_wait_max_min;
+        let reason = format!("provider blocked for more than {max_min} min: {reason}");
+        mark_attention(run, "spawning", &reason);
+        if save_stage(store, run, "spawning", now)? {
+            Some(record_attention(store, run, &reason, now)?)
+        } else {
+            None
+        }
+    } else {
+        run.provider_wait_ms.get_or_insert(now);
+        if reason_changed {
+            run.last_error = Some(reason.into());
+            run.updated_ms = now;
+        }
+        if store.cas_task_run(run, "spawning")? && reason_changed {
+            store.log_action(
+                WORKFLOW_ACTOR,
+                "workflow_wait",
+                &run.task_id,
+                reason,
+                false,
+                now,
+            )?;
+        }
+        None
+    };
     tx.commit()?;
+    if let Some(text) = attention {
+        notify_manager(store, hc, run, "ERROR", &text, now)?;
+    }
     Ok(())
 }
 
@@ -1453,6 +1480,11 @@ fn publish_attention(
     reason: &str,
     now: i64,
 ) -> Result<()> {
+    let text = record_attention(store, run, reason, now)?;
+    notify_manager(store, hc, run, "ERROR", &text, now)
+}
+
+fn record_attention(store: &Store, run: &TaskRun, reason: &str, now: i64) -> Result<String> {
     let resume_flag = if reason == REVIEW_ROUND_LIMIT_REASON {
         " --extra-round"
     } else {
@@ -1471,7 +1503,7 @@ fn publish_attention(
         true,
         now,
     )?;
-    notify_manager(store, hc, run, "ERROR", &text, now)
+    Ok(text)
 }
 
 fn notify_manager(

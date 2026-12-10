@@ -190,6 +190,13 @@ pub fn provider_quota_unknown(
     Ok(None)
 }
 
+pub(crate) fn provider_wait_expired(cfg: &Config, since: Option<i64>, now: i64) -> bool {
+    let max_min = cfg.policy.provider_wait_max_min;
+    max_min > 0
+        && since
+            .is_some_and(|since| i128::from(now) - i128::from(since) > i128::from(max_min) * 60_000)
+}
+
 /// Return the reason a mapped provider budget blocks a template spawn.
 pub fn spawn_blocked_by_provider(
     store: &Store,

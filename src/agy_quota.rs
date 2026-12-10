@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Transaction, TransactionBehavior};
 use serde_json::Value;
 
 use crate::model::{QuotaSnapshot, QuotaWindow, parse_rfc3339_ms};
@@ -119,33 +118,44 @@ pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsagePar
     if parsed.snapshots.is_empty() && parsed.unknown_ids.is_empty() {
         return Ok(parsed);
     }
-    // Quota rows and their warnings commit together: a failed warning leaves no rows.
-    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
-    for snap in &parsed.snapshots {
-        store.insert_quota(snap)?;
-    }
-    for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
-        let key = format!("agy_bucket_seen:{id}");
-        // Mark the id only when an item was really opened: an identical open item
-        // (a colliding warning text) must not swallow the next id.
-        if store.setting(&key)?.is_none()
-            && store
-                .open_inbox(
-                    None,
-                    "quota",
-                    Some("agy_bucket"),
-                    &format!(
-                        "agy quota bucket {id} (window {window}) is not recognised; agm ignores it until a release maps it"
-                    ),
-                    now_ms,
-                )?
-                .is_some()
-        {
-            store.set_setting(&key, "1")?;
+    // Quota rows and their warnings commit together: a failed warning leaves no rows. A savepoint
+    // (not BEGIN) also works when the caller already holds a transaction.
+    store.with_savepoint(|_| {
+        for snap in &parsed.snapshots {
+            store.insert_quota(snap)?;
         }
-    }
-    tx.commit()?;
+        for (id, window) in parsed.unknown_ids.iter().zip(&parsed.unknown_windows) {
+            let key = format!("agy_bucket_seen:{id}");
+            // Mark the id only when an item was really opened: an identical open item must not
+            // swallow the next id. JSON quoting keeps distinct (id, window) pairs distinct texts.
+            if store.setting(&key)?.is_none()
+                && store
+                    .open_inbox(
+                        None,
+                        "quota",
+                        Some("agy_bucket"),
+                        &bucket_text(id, window),
+                        now_ms,
+                    )?
+                    .is_some()
+            {
+                store.set_setting(&key, "1")?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(parsed)
+}
+
+/// Inbox text for an unrecognised bucket. `id` and `window` are JSON-quoted, so two different pairs never
+/// render the same text (the inbox de-duplicates open items by text).
+pub fn bucket_text(id: &str, window: &str) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
+    format!(
+        "agy quota bucket {} (window {}) is not recognised; agm ignores it until a release maps it",
+        quote(id),
+        quote(window)
+    )
 }
 
 /// Chạy `agy --print /usage` một lần trong thư mục tạm ngoài repo; trả stdout (kể cả JSON lỗi).

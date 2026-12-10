@@ -12,7 +12,7 @@
 ### Thay đổi
 
 - Tiến trình con trên Windows chạy với `CREATE_NO_WINDOW`: mọi lệnh `git`, `hc`, `codex`, `opencode`, `agy` do `agm` và daemon nền (`--bg`) mở đều không tạo cửa sổ console mới. Đầu ra vẫn được đọc như trước; timeout gate vẫn kill cả cây tiến trình.
-- `agy /usage`: bucket chỉ được nhận khi id là `gemini-<window>`, `3p-<window>` hoặc `gemini-argon-…-<window>`; id lạ (ví dụ `gemini-flash-weekly`) không còn bị gộp vào `agy-gemini`. Bucket lạ mở một mục hộp thư `agy_bucket` (mỗi id một lần) với câu `agy quota bucket <id> (window <w>) is not recognised; agm ignores it until a release maps it`; `agm quota --refresh` liệt kê các id đã bỏ qua.
+- `agy /usage`: bucket chỉ được nhận khi id là `gemini-<window>`, `3p-<window>` hoặc `gemini-argon-…-<window>`; id lạ (ví dụ `gemini-flash-weekly`) không còn bị gộp vào `agy-gemini`. Bucket lạ mở một mục hộp thư `agy_bucket` (mỗi id một lần) với câu `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`; `agm quota --refresh` liệt kê các id đã bỏ qua.
 
 ### Nâng cấp
 

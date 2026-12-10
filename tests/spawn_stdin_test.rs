@@ -8,15 +8,55 @@ use walkdir::WalkDir;
 fn skip_item(lines: &[&str], mut index: usize) -> usize {
     let mut depth = 0usize;
     while index < lines.len() {
-        let line = lines[index];
-        depth += line.matches('{').count();
-        depth = depth.saturating_sub(line.matches('}').count());
+        let (open, close) = code_braces(lines[index]);
+        depth += open;
+        depth = depth.saturating_sub(close);
         index += 1;
         if depth == 0 {
             break;
         }
     }
     index
+}
+
+/// Count `{` and `}` in code only: not inside a `// comment`, a `"string"` or a `'{'` char literal.
+/// A heuristic for one line; multi-line and raw strings are not tracked.
+fn code_braces(line: &str) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let (mut open, mut close, mut in_str, mut i) = (0, 0, false, 0);
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            match c {
+                '\\' => i += 1,
+                '"' => in_str = false,
+                _ => {}
+            }
+        } else {
+            match c {
+                '"' => in_str = true,
+                '/' if chars.get(i + 1) == Some(&'/') => break,
+                '\'' if chars.get(i + 2) == Some(&'\'') => i += 2,
+                '{' => open += 1,
+                '}' => close += 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (open, close)
+}
+
+/// The part of `rest` before the next builder on the same line, and whether one was found.
+fn until_next_builder(rest: &str) -> (&str, bool) {
+    let cut = [rest.find("quiet_command("), rest.find("Command::new(")]
+        .into_iter()
+        .flatten()
+        .min();
+    match cut {
+        Some(at) => (&rest[..at], true),
+        None => (rest, false),
+    }
 }
 
 fn missing_stdin(src_root: &Path) -> Vec<String> {
@@ -52,7 +92,8 @@ fn missing_stdin(src_root: &Path) -> Vec<String> {
                 .collect();
             for (offset, constructor) in constructors {
                 let indent = line.len() - line.trim_start().len();
-                let rest = &line[offset + constructor.len()..];
+                // A later builder on the same line must not vouch for this one either.
+                let (rest, cut) = until_next_builder(&line[offset + constructor.len()..]);
                 let next_lines = lines[index + 1..].iter().take(79).take_while(|next| {
                     let trimmed = next.trim_start();
                     let starts_function = ["fn ", "pub fn ", "pub(crate) fn "]
@@ -67,7 +108,7 @@ fn missing_stdin(src_root: &Path) -> Vec<String> {
                     !starts_function && !starts_item && !starts_builder
                 });
                 let isolated = std::iter::once(rest)
-                    .chain(next_lines.copied())
+                    .chain(next_lines.copied().filter(|_| !cut))
                     .any(|line| line.contains(".stdin(") || line.contains(".output()"));
                 if !isolated {
                     let relative = path.strip_prefix(src_root).unwrap_or(path);
@@ -128,5 +169,44 @@ fn stdin_scan_accepts_explicit_stdin() -> std::io::Result<()> {
         "fn f() {\n    quiet_command(\"git\").stdin(Stdio::null()).status();\n}\n#[cfg(test)]\nmod tests {\n    fn t() { quiet_command(\"git\").status(); }\n}\n",
     )?;
     assert!(missing_stdin(&src).is_empty());
+    Ok(())
+}
+
+#[test]
+fn stdin_scan_ignores_a_brace_in_a_test_module_comment() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("x.rs"),
+        "#[cfg(test)]\nmod tests {\n    // {\n}\nfn f() {\n    let _ = quiet_command(\"git\").status();\n}\n",
+    )?;
+    assert_eq!(missing_stdin(&src), ["x.rs:6"]);
+    Ok(())
+}
+
+#[test]
+fn stdin_scan_ignores_a_brace_in_a_test_module_string() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("x.rs"),
+        "#[cfg(test)]\nmod tests {\n    const CLOSE: &str = \"}\";\n    fn t() { let _ = quiet_command(\"git\").status(); }\n}\n",
+    )?;
+    assert!(missing_stdin(&src).is_empty());
+    Ok(())
+}
+
+#[test]
+fn stdin_scan_does_not_credit_a_later_builder_on_the_same_line() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("x.rs"),
+        "fn f() {\n    quiet_command(\"a\").status(); quiet_command(\"b\").output();\n}\n",
+    )?;
+    assert_eq!(missing_stdin(&src), ["x.rs:2"]);
     Ok(())
 }

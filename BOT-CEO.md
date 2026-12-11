@@ -1,6 +1,6 @@
 # BOT-CEO — Điều phối đa mảng (lane), bộ nhớ dùng chung và kinh phí AI
 
-Tài liệu bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md), chuẩn hóa cho các dự án đa lane dùng **`agm` (`agmag` v0.11.1)**, **`hc` (`herdr-core`)**, **Understand-Anything (`.ua/`)**, **Ponytail**, **Antigravity (`agy`)** và **GitHub Copilot**.
+Tài liệu bổ sung cho [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (v4.0) và [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md), chuẩn hóa cho các dự án đa lane dùng **`agm` (`agmag` v0.11.4)**, **`hc` (`herdr-core`)**, **Understand-Anything (`.ua/`)**, **Ponytail**, **Antigravity (`agy`)** và **GitHub Copilot**.
 
 > **Thứ tự ưu tiên:** `AGENTS.md` / `CLAUDE.md` của dự án **>** [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) **>** `BOT-CEO.md` **>** [HERDR-CORE-BOT.md](HERDR-CORE-BOT.md).
 >
@@ -77,7 +77,7 @@ Mỗi nhánh ghi 1 khối `### <lane>/<slug>` chuẩn khóa-giá trị:
 
 **Trạng thái:** `wip` (CEO giữ chỗ) → `blocked` (chờ quyết định / `depends_on`) → `ready` (qua Audit + Reviewer + Docs + rebase + `head` SHA cố định; cấm commit thêm) → `merging` (`copilot-git`) → `merged` / `deployed` (hoặc `needs-rebase` / `failed` trả về lane).
 
-**Ghi `BRANCHES.md` chỉ qua `agm`** (`agm 0.11.1`): lệnh tự lấy khóa, sửa đúng một mục, ghi nguyên tử rồi nhả khóa. Không tự khóa bằng tay. Engine `agm workflow submit|ls|show|resume|cancel` có thể chạy thay chuỗi spawn → gate → review → docs; `agm skills resolve` lấy `SKILL.md` cho phiên headless (xem [guide §10](docs/AGM-0.4.0-GUIDE.md#10-từ-050-đến-070), [§11](docs/AGM-0.4.0-GUIDE.md#11-agm-080-phase-4) và [§12](docs/AGM-0.4.0-GUIDE.md#12-agm-011x-đợt-3)).
+**Ghi `BRANCHES.md` chỉ qua `agm`** (`agm 0.11.4`): lệnh tự lấy khóa, sửa đúng một mục, ghi nguyên tử rồi nhả khóa. Không tự khóa bằng tay. Engine `agm workflow submit|ls|show|resume|cancel` có thể chạy thay chuỗi spawn → gate → review → docs; `agm skills resolve` lấy `SKILL.md` cho phiên headless (xem [guide §10](docs/AGM-0.4.0-GUIDE.md#10-từ-050-đến-070), [§11](docs/AGM-0.4.0-GUIDE.md#11-agm-080-phase-4) và [§12](docs/AGM-0.4.0-GUIDE.md#12-agm-011x-đợt-3)).
 
 ```bash
 # Giữ chỗ / cập nhật một mục (BRANCHES.md phải có sẵn; dùng đường dẫn tuyệt đối tới checkout chính)

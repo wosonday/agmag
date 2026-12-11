@@ -19,7 +19,7 @@ In the `agent-tutorial` Obsidian vault, start here for a role guide or open [AGE
 | [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) | OpenCode Free, Go Flash/Pro, scripts/CI | Free first for read-only evidence and qualified small edits; Go Flash for mid; Pro for strong tasks and fallback review |
 | [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) | NVIDIA Kimi, Mistral, Nemotron | Read-only background synthesis; limited Windows log trials, no merge gate |
 | [HARNESS-LINT.md](HARNESS-LINT.md) | Python 3.11+, standard library only | Links/anchors, Markdown structure, model IDs, routing and safety contracts |
-| [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 → 0.11.1 | Upgrade & usage guide (Vietnamese): OS file lock, role-filtered MCP, multi-language workflows & receipts, `agm gate run` / `lane_receipts`, provider/stale quota blocks, `agm ratchet report` and headless runs |
+| [AGM-0.4.0-GUIDE.md](AGM-0.4.0-GUIDE.md) | `agm` 0.4.0 → 0.11.4 | Upgrade & usage guide (Vietnamese): OS file lock, role-filtered MCP, multi-language workflows & receipts, `agm gate run` / `lane_receipts`, provider/stale quota blocks, `agm ratchet report` and headless runs |
 | [COPILOT-GIT.md](COPILOT-GIT.md) | GitHub Copilot CLI (`copilot`) | Git version manager: reads `BRANCHES.md`, merges exact SHA, post-merge verification, reverts, cleans up worktrees/branches |
 | [ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md) | ESLint (`--max-warnings 0`), Ruff + `pyright`/`mypy`, Clippy & `scripts/check_guardrails.py` | **Mandatory static guardrails for all models:** locks `harness:code-hygiene`, blocks TS/Python/Rust suppressions and config tampering before CI install, enforces module boundaries, and checks test `try/except` via AST |
 | [VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md) | 7 verification layers, `templates/`, opt-in TLA+/TLC | **Layer 1–7 architecture & ratchet:** maps `harness:enforcement-map` (`RESIDUAL_BUDGET`), `harness:verification`, Gardener push-down loop, test-shape/runtime guidance, and the 6-step TLA+/TLC statechart playbook |
@@ -33,7 +33,7 @@ In the `agent-tutorial` Obsidian vault, start here for a role guide or open [AGE
 
 ## Quick Quota Check Before Dispatch
 
-Claude CEO follows the [shared budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai). `agm 0.11.1` reads Claude, Codex, `agy`, and OpenCode Go (`5h`/`7d`/`mo`) via `agm quota --refresh`; verify Extra Usage and billing rules in the [Go Console](https://opencode.ai/console/go):
+Claude CEO follows the [shared budget policy](../AGENTS-TUTORIAL.md#311-điều-phối-kinh-phí-ai). `agm 0.11.4` reads Claude, Codex, `agy`, and OpenCode Go (`5h`/`7d`/`mo`) via `agm quota --refresh`; verify Extra Usage and billing rules in the [Go Console](https://opencode.ai/console/go):
 
 ```powershell
 agm quota --refresh           # % LEFT of plan windows (Claude, Codex, agy, OpenCode Go)

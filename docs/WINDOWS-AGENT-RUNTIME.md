@@ -120,3 +120,8 @@ Check with `git check-ignore -v -- .agents/memory/.obsidian/workspace.json` and 
 - **Non-interactive brief & Codex dispatch:** In non-interactive runs, the brief must say not to wait for the `.understandignore` confirmation or the `>100` files gate. In this project, the plugin was not registered as a Codex skill; Codex (`opencode run`, `openai/gpt-6.1-sol`, launched with `hc run`) followed `~/.understand-anything-plugin/skills/understand/SKILL.md` read through shell commands, and spawned subagents.
 - **Observed build & quota impact:** Result: 305 files, 25/25 batches, 1100 nodes, 3731 edges, 10 layers, `knowledge-graph.json` 1.4 MB, about 27 minutes, 0 validation errors, 16 orphan-node warnings. The committed `.ua/` files add about 64,700 lines to git. The run used a large share of the Codex 5-hour window (19% used before; 85% used after, which also includes one small formatting task).
 - **GitNexus cleanup:** The project removed its GitNexus MCP config and docs; keep historical lesson logs.
+
+## 14. Upgrading the AGM Daemon on Windows
+
+- `agm daemon --bg` starts with `DETACHED_PROCESS`. A console child opens its own window unless it is spawned with `CREATE_NO_WINDOW`. AGM 0.11.4 and later apply that flag to console children. An older installed background daemon can still flash an `hc.exe` window on every tick until it is upgraded.
+- Windows cannot overwrite a running `agm.exe`. Stop the daemon and close `agm tui` before running `cargo install`. Follow the [upgrade sequence](AGM-0.4.0-GUIDE.md#3-cài-đặt-hoặc-nâng-cấp).

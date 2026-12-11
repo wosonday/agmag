@@ -85,6 +85,10 @@ Only these judgment areas legitimately stay in Layer 7:
 - High-risk security, concurrency, and schema migration trade-offs.
 - Whenever a Layer 7 rule is disputed or inconsistent across models, run a small reproducible eval before adding more prompt text.
 
+### 5.1. Wave Verification
+
+Use `agy` to verify the wave. If `agy` is out of quota or its terminal is non-idle, use Codex as the read-only verifier on the same bundle. Resolve findings and repeat verification rounds until the verifier returns `PASS`. An override requires the user's approval and a written reason in the review record, with evidence the verifier can judge in the next round. See [headless Codex verification](CODEX-ENGINEERING.md#6-headless-verification-with-codex).
+
 ---
 
 ## 6. Layer 4: Opt-In TLA+ / TLC Statechart Playbook

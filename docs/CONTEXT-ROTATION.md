@@ -47,7 +47,9 @@ agm rotate ceo-platform
 agm rotate codex-mgr
 ```
 
-Use the actual own terminal name/address, not another lane's session. The daemon queues the handoff and opens the successor through its existing managed rotation state machine. In `agm >= 0.10.3`, `[policy].spawn_wait_max_min` (default `30`) moves timed-out stage waits to `needs_attention` while keeping the source live, opens one `waiting_idle` inbox notice for non-idle `pending` sources (never for provider blocks), and keeps provider-blocked idle rotations waiting without a deadline (`ProviderUnblock`; exempt from `0.11.0` `[policy].block_on_stale_quota`). This is an agent-initiated request, not a newly installed per-role daemon threshold or background watcher. MCP currently exposes no rotate tool; use CLI when authorized.
+Use the actual own terminal name/address, not another lane's session. The daemon queues the handoff and opens the successor through its existing managed rotation state machine. In `agm >= 0.10.3`, `[policy].spawn_wait_max_min` (default `30`) moves timed-out stage waits to `needs_attention` while keeping the source live, and the daemon opens one `waiting_idle` inbox notice for non-idle `pending` sources (never for provider blocks). Provider-blocked idle rotations are exempt from `0.11.0` `[policy].block_on_stale_quota` and wait indefinitely by default. From 0.11.3, `[policy].provider_wait_max_min` can set a deadline for those waits. See the [AGM guide](AGM-0.4.0-GUIDE.md#129-agm-0113-restart-daemon-hạn-chờ-provider-và-siết-restore).
+
+This is an agent-initiated request, not a newly installed per-role daemon threshold or background watcher. MCP currently exposes no rotate tool; use CLI when authorized.
 
 If the session is not managed, report that prerequisite and save the handoff; do not claim a successor was opened. If policy is off, respect the emergency stop, save state and report instead of enabling it. Do not kill/interrupt Claude or Codex to force a rotation. If the successor cannot be opened or linked, preserve state and report the failure.
 

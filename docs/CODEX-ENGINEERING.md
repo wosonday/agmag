@@ -75,3 +75,9 @@ Operational limits to respect:
 - When acting as an engineering worker in a worktree: edit only files listed in `.agents/tasks/<ID>.md`, log steps in `.agents/log/<ID>.md`, prefix commits with `<ID>:`, never touch `BRANCHES.md`, `.agents/memory/published/`, or `.ua/`, and never merge/push.
 - When acting as manager (single-lane): do not edit worker code directly; check `agm inbox --json`, escalate worker models after 2 failures, verify `git status` / `git diff --stat`, update `BRANCHES.md` via `agm branch set` (when used), and hand off branch + final SHA to `copilot-git` via `agm send copilot-git --type ASSIGN --task <ID> ...`.
 - Like Claude, interactive Codex sessions are **never auto-killed by `agm`**—only the user (TTY + `y`) can stop them.
+
+## 6. Headless Verification with Codex
+
+In Bash, run headless `codex exec` with `< /dev/null`. With stdin left open, it prints `Reading additional input from stdin...` and waits until the timeout.
+
+For a read-only verification round, use `-o <file>` to write the verdict outside the worktree. Tell Codex in the prompt to make no edits and run no state-changing Git commands or Cargo commands. Afterwards, run `git status --porcelain` in the worktree and confirm it is clean.

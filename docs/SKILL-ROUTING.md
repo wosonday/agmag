@@ -89,7 +89,7 @@ The matrix chooses a workflow, not a model. `audit` (`script/CI`) is determinist
 
 | Task | Domain skill to consider | Boundary |
 |---|---|---|
-| Rust logic, ownership or error handling | `rust-best-practices` | Select for Rust changes, not every worktree |
+| Rust code, projects and tooling | `rust-best-practices`, `ohmyrust` | Select `rust-best-practices` for Rust logic, ownership and error handling. Select `ohmyrust` for new Rust projects, Rust tooling, build cache and target directory hygiene, linting and porting. In repositories whose gates forbid lint or CI config edits or lint suppressions (such as agmag), use only the read-only `ohmyrust doctor` and `ohmyrust audit` commands. Never run `init`, `fix --apply`, `improve --apply`, `waive`, `mcp install`, or any pipe-to-shell or global install listed in the skill references in those repositories. |
 | TypeScript / JavaScript modules or Node services | Available TypeScript/Node domain skill (e.g. `typescript-best-practices` from `agent-skills-standard`) | Pair with static `eslint --max-warnings 0` and typecheck gates |
 | Streamlit implementation or troubleshooting | `developing-with-streamlit` | Follow the installed Streamlit version and the skill's own scope |
 | React or Next.js frontend changes | Available React/Next.js best-practices skill | Use the actual installed name/namespace; no assumed generic skill ID |
@@ -97,6 +97,7 @@ The matrix chooses a workflow, not a model. `audit` (`script/CI`) is determinist
 | SQL, schema, migration or query behavior | Available database/provider skill | Match the existing provider and task; do not migrate a backend to fit a skill |
 | Auth, input trust boundary, secrets or IPC | Available security domain skill (e.g. `common-owasp`) | Supplement, never replace, independent review and deterministic CI checks |
 | DOCX, PDF, slides or spreadsheets | Relevant artifact skill | Select by requested output format; plain Markdown docs use `documentation` |
+| Obsidian notes, canvases, bases or vault automation | `obsidian-markdown`, `json-canvas`, `obsidian-bases`, `obsidian-cli` | Use `obsidian-markdown` for `.md` notes, `json-canvas` for `.canvas` files, `obsidian-bases` for `.base` files, and `obsidian-cli` for live vault operations via the Obsidian CLI. In vaults shared with other editors (the agent-tutorial vault and a repo's `.agents/memory`), use standard Markdown links instead of wikilinks, as required by `WINDOWS-AGENT-RUNTIME.md` section 12. Use `obsidian-headless` (Sync/Publish), `defuddle` and `knap` only when the user asks. The user installs their CLIs and runs any login. |
 
 ### 4.1. Pre-Dispatch Index Resolution
 

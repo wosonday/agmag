@@ -380,24 +380,31 @@ fn rotation_unknown_successor_never_kills() -> Result<()> {
     Ok(())
 }
 
+#[track_caller]
+fn assert_exact_child_passed(test: &str, out: &std::process::Output) {
+    // libtest also exits successfully when --exact matches no tests.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "expected one passing child test for {test} ({})\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn rotation_bare_opencode_uses_prompt_flag() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let test = "rotation_bare_opencode_uses_prompt_flag_child";
     let out = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "rotation_bare_opencode_uses_prompt_flag_child",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env("AGM_HC_TEMPLATES", dir.path())
         .env("AGM_ROT_CHILD", "opencode")
         .output()?;
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_exact_child_passed(test, &out);
     Ok(())
 }
 
@@ -437,21 +444,13 @@ fn rotation_opencode_template_file_wins_over_program_path() -> Result<()> {
         dir.path().join("opencode.md"),
         "---\ncommand: opencode --agent worker\n---\nResume template.\n",
     )?;
+    let test = "rotation_opencode_template_file_wins_child";
     let out = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "rotation_opencode_template_file_wins_child",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env("AGM_HC_TEMPLATES", dir.path())
         .env("AGM_ROT_CHILD", "opencode-template")
         .output()?;
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_exact_child_passed(test, &out);
     Ok(())
 }
 
@@ -480,16 +479,15 @@ fn rotation_opencode_template_file_wins_child() -> Result<()> {
     assert_eq!(calls[1], "kill t1");
     // opencode.md exists on disk, so template treatment wins: task is joined as one arg,
     // not rewritten to `--prompt <resume>` program form.
-    assert!(
-        calls[2].starts_with("run [\"opencode\",") && !calls[2].contains("\"--prompt\""),
-        "{calls:?}"
-    );
+    let expected = format!("run {:?} ", ["opencode", &rotation::resume_text("a")]);
+    assert!(calls[2].starts_with(&expected), "{calls:?}");
     Ok(())
 }
 
 #[test]
 fn rotation_listed_template_with_bad_disk_fallback() -> Result<()> {
     let base = tempfile::tempdir()?;
+    let test = "rotation_listed_template_with_bad_disk_fallback_child";
     for (name, content) in [
         ("missing-command", "---\n---\nbody\n"),
         ("shell-char", "---\ncommand: opencode | cat\n---\nbody\n"),
@@ -498,20 +496,11 @@ fn rotation_listed_template_with_bad_disk_fallback() -> Result<()> {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("worker-mid.md"), content)?;
         let out = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "rotation_listed_template_with_bad_disk_fallback_child",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env("AGM_HC_TEMPLATES", &dir)
             .env("AGM_ROT_BAD_DISK_CHILD", "1")
             .output()?;
-        assert!(
-            out.status.success(),
-            "{name}\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_exact_child_passed(&format!("{test} ({name})"), &out);
     }
     Ok(())
 }
@@ -1550,12 +1539,7 @@ fn with_worker_template(test: &str) -> Result<()> {
         .env("AGM_HC_TEMPLATES", dir.path())
         .env("AGM_ROT_TEMPLATE_CHILD", "1")
         .output()?;
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_exact_child_passed(test, &out);
     Ok(())
 }
 

@@ -421,7 +421,11 @@ fn reap_hc_child(slot: &Mutex<Option<Child>>) -> bool {
     let Some(child) = guard.as_mut() else {
         return false;
     };
-    if let Err(err) = child.kill() {
+    // EOF may mean hc already exited. Also tolerate an exit between the check and kill.
+    if !matches!(child.try_wait(), Ok(Some(_)))
+        && let Err(err) = child.kill()
+        && !matches!(child.try_wait(), Ok(Some(_)))
+    {
         eprintln!("agm daemon: failed to stop hc events: {err}");
     }
     if let Err(err) = child.wait() {
@@ -545,6 +549,19 @@ pub fn daemon_loop(
 mod daemon_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn cleanup_accepts_an_exited_child() -> Result<()> {
+        let mut child = quiet_command(std::env::current_exe()?)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()?;
+        assert!(child.wait()?.success());
+        let slot = Mutex::new(Some(child));
+        assert!(reap_hc_child(&slot));
+        assert!(!reap_hc_child(&slot));
+        Ok(())
+    }
 
     #[test]
     fn poisoned_slot_still_allows_child_cleanup_once() -> Result<()> {

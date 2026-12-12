@@ -13,6 +13,7 @@ fn sandbox(codex_model: Option<&str>) -> TempDir {
     fs::create_dir_all(&codex_dir).unwrap();
     fs::create_dir_all(&claude_dir).unwrap();
     fs::create_dir_all(tmp.path().join("home")).unwrap();
+    fs::create_dir_all(tmp.path().join("agy")).unwrap();
     let mut codex = fs::read_to_string("tests/fixtures/codex/mini.jsonl").unwrap();
     if let Some(model) = codex_model {
         codex = codex.replace(r#""model":"gpt-6.1-sol""#, &format!(r#""model":"{model}""#));
@@ -318,6 +319,84 @@ fn cost_json_unknown_model_null_usd() {
         .expect("mystery-1 row");
     assert!(row["cost_usd"].is_null());
     assert!(row["usage"]["output"].as_u64().unwrap() > 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_absent_default_log_roots_do_not_mark_coverage() -> anyhow::Result<()> {
+    let tmp = sandbox(None);
+    let root = tmp.path();
+    fs::write(
+        root.join("home/providers.toml"),
+        "[accounts.win]\nenv='windows'\ntools=['codex','claude','agy']\n",
+    )?;
+    let scan = Command::new(env!("CARGO_BIN_EXE_agm"))
+        .args(["scan", "--json"])
+        .env("HOME", root)
+        .env("AGM_HOME", root.join("home"))
+        .env_remove("AGM_CODEX_DIR")
+        .env_remove("AGM_CLAUDE_DIR")
+        .env_remove("AGM_AGY_DIR")
+        .env_remove("AGM_RUN_ID")
+        .output()?;
+    assert_eq!(json(&scan)["skipped"], 3);
+    let store = agmag::store::Store::open(&root.join("home/agm.db"))?;
+    for provider in ["codex", "claude", "agy"] {
+        assert!(store.covered_since(provider)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_invalid_local_roots_do_not_block_wsl_or_mark_coverage() -> anyhow::Result<()> {
+    let tmp = sandbox(None);
+    let root = tmp.path();
+    fs::write(
+        root.join("home/providers.toml"),
+        r#"
+[accounts.win]
+env="windows"
+tools=["codex","claude","agy","opencode"]
+codex_dir=""
+agy_dir="  "
+[accounts.wsl]
+env="wsl"
+distro="Ubuntu-D"
+codex_dir="/codex"
+tools=["codex"]
+"#,
+    )?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agm"));
+    cmd.args(["scan", "--json"])
+        .env("AGM_HOME", root.join("home"))
+        .env("AGM_CLAUDE_DIR", "")
+        .env("AGM_OPENCODE_DB", "")
+        .env("AGM_WSL_ROOT", root)
+        .env("AGM_WSL_BIN", root.join("missing-wsl"))
+        .env_remove("AGM_RUN_ID");
+    let scan = cmd.output()?;
+    let stats = json(&scan);
+    assert_eq!(stats["skipped"], 4);
+    assert_eq!(stats["files"], 1);
+    let store = agmag::store::Store::open(&root.join("home/agm.db"))?;
+    for provider in ["codex", "claude", "agy", "opencode"] {
+        assert!(store.covered_since(provider)?.is_none());
+        assert!(String::from_utf8_lossy(&scan.stderr).contains(provider));
+    }
+    assert!(store.covered_since("codex@wsl")?.is_some());
+    fs::write(
+        root.join("home/providers.toml"),
+        "[accounts.win]\nenv='windows'\ntools=['codex','claude','agy']\ncodex_dir='missing'\nagy_dir='missing'\n",
+    )?;
+    let missing = cmd
+        .current_dir(root)
+        .env("AGM_CLAUDE_DIR", root.join("missing"))
+        .output()?;
+    assert_eq!(json(&missing)["skipped"], 3);
+    for provider in ["codex", "claude", "agy"] {
+        assert!(store.covered_since(provider)?.is_none());
+    }
+    Ok(())
 }
 
 #[test]

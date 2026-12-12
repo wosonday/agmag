@@ -1932,51 +1932,57 @@ fn scan_accounts(
         };
         for tool in &account.tools {
             let provider = Config::provider_for_account(tool, name);
-            let root = match tool.as_str() {
-                "codex" | "agy" => {
-                    let (source, dir) = if tool == "codex" {
-                        (Source::Codex, account.codex_dir.as_deref())
-                    } else {
-                        (Source::Agy, account.agy_dir.as_deref())
-                    };
-                    if wsl {
-                        match wsl_home(dir) {
-                            Ok(home) if source == Source::Codex => {
-                                wsl::resolve_wsl_codex_root(distro, home, dir)
-                            }
-                            Ok(home) => wsl::resolve_wsl_agy_root(distro, home, dir),
-                            Err(err) => {
-                                eprintln!("agm: skipped {provider}: {err:#}");
-                                stats.skipped += 1;
-                                continue;
-                            }
-                        }
-                    } else if let Some(dir) = dir {
-                        anyhow::ensure!(!dir.trim().is_empty(), "empty directory for {provider}");
-                        Some(PathBuf::from(dir))
-                    } else {
-                        Some(local_source_path(source)?)
-                    }
-                }
-                "claude" if name == DEFAULT_ACCOUNT => Some(local_source_path(Source::Claude)?),
-                "opencode" if name == DEFAULT_ACCOUNT => {
-                    let db = local_source_path(Source::OpenCode)?;
-                    match agmag::opencode::ingest_opencode(store, &db) {
-                        Ok(oc) => stats.add(&oc),
-                        Err(err) => {
-                            eprintln!("agm: skipped opencode.db: {err:#}");
-                            stats.skipped += 1;
-                        }
-                    }
-                    continue;
-                }
+            let (source, dir) = match tool.as_str() {
+                "codex" => (Source::Codex, account.codex_dir.as_deref()),
+                "agy" => (Source::Agy, account.agy_dir.as_deref()),
+                "claude" if name == DEFAULT_ACCOUNT => (Source::Claude, None),
+                "opencode" if name == DEFAULT_ACCOUNT => (Source::OpenCode, None),
                 _ => continue,
             };
-            let Some(root) = root.as_deref().filter(|p| !wsl || p.is_dir()) else {
-                eprintln!("agm: skipped {provider}: unavailable log directory");
-                stats.skipped += 1;
-                continue;
+            let path = if wsl {
+                match wsl_home(dir) {
+                    Ok(home) if source == Source::Codex => {
+                        wsl::resolve_wsl_codex_root(distro, home, dir)
+                    }
+                    Ok(home) => wsl::resolve_wsl_agy_root(distro, home, dir),
+                    Err(err) => {
+                        eprintln!("agm: skipped {provider}: {err:#}");
+                        stats.skipped += 1;
+                        continue;
+                    }
+                }
+                .context("unavailable log directory")
+            } else if let Some(dir) = dir {
+                (!dir.trim().is_empty())
+                    .then(|| PathBuf::from(dir))
+                    .context("unavailable log directory")
+            } else {
+                local_source_path(source)
             };
+            let root = match path.as_deref() {
+                // A missing directory is not evidence that the whole time range was scanned.
+                Ok(root) if tool != "opencode" && !root.is_dir() => {
+                    eprintln!("agm: skipped {provider}: unavailable log directory");
+                    stats.skipped += 1;
+                    continue;
+                }
+                Ok(root) => root,
+                Err(err) => {
+                    eprintln!("agm: skipped {provider}: {err:#}");
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            if tool == "opencode" {
+                match agmag::opencode::ingest_opencode(store, root) {
+                    Ok(oc) => stats.add(&oc),
+                    Err(err) => {
+                        eprintln!("agm: skipped opencode.db: {err:#}");
+                        stats.skipped += 1;
+                    }
+                }
+                continue;
+            }
             let result = match tool.as_str() {
                 "agy" => {
                     agmag::agy::ingest_agy_for_account(store, root, since_ms, name, account.env)

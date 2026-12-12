@@ -189,6 +189,7 @@ fn codex_quota_fixture() -> Result<(Store, Config)> {
         "worker-mid".into(),
         TemplateCfg {
             provider: Some("codex".into()),
+            account: None,
         },
     );
     budget(&store, CODEX_SCOPE, "percent", 80.0, 90.0, "block");

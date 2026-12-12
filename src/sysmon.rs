@@ -320,6 +320,9 @@ pub fn volume_id(mount: &str) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
     // The API requires a trailing backslash (`C:\`, `C:\mnt\folder\`); add one if missing.
     let mount = mount.trim_end_matches('\0');
+    if mount.contains('\0') {
+        return None; // Don't query a different mount by truncating at an interior NUL.
+    }
     let mut wide: Vec<u16> = mount.encode_utf16().collect();
     if !mount.ends_with(['\\', '/']) {
         wide.push(u16::from(b'\\'));
@@ -327,6 +330,7 @@ pub fn volume_id(mount: &str) -> Option<String> {
     wide.push(0);
     // Buffer: MAX GUID path is 49 chars including terminator; use 64 for margin.
     let mut buf = [0u16; 64];
+    // SAFETY: wide stays live and NUL-terminated; buf is distinct and writable for buf.len() u16s.
     let ok = unsafe {
         GetVolumeNameForVolumeMountPointW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
     };

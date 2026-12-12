@@ -640,11 +640,22 @@ pub fn write_atomic_with(
     text: &str,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
+    use std::io::Write;
+
     let n = LOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = file.with_file_name(format!("BRANCHES.md.tmp-{}-{n}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, text) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("ghi tệp tạm {}", tmp.display()));
+    // Chỉ dọn tệp do lần ghi này tạo ra.
+    let mut output = std::fs::File::create_new(&tmp)
+        .with_context(|| format!("tạo tệp tạm {}", tmp.display()))?;
+    let cleanup = |context: String| match std::fs::remove_file(&tmp) {
+        Ok(()) => context,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => context,
+        Err(e) => format!("{context} (không xóa được {}: {e})", tmp.display()),
+    };
+    let written = output.write_all(text.as_bytes());
+    drop(output);
+    if let Err(e) = written {
+        return Err(e).context(cleanup(format!("ghi tệp tạm {}", tmp.display())));
     }
     let mut retries = 0;
     loop {
@@ -660,8 +671,7 @@ pub fn write_atomic_with(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e).with_context(|| format!("không ghi được {}", file.display()));
+                return Err(e).context(cleanup(format!("không ghi được {}", file.display())));
             }
         }
     }
@@ -846,4 +856,28 @@ pub fn update(
         eprintln!("agm: không ghi được nhật ký branch: {e:#}");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_error_survives_missing_tmp_or_cleanup_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("BRANCHES.md");
+        for replace_with_dir in [false, true] {
+            let err = write_atomic_with(&file, "x", &|tmp, _| {
+                std::fs::remove_file(tmp)?;
+                if replace_with_dir {
+                    std::fs::create_dir(tmp)?;
+                }
+                Err(std::io::Error::other("rename failed"))
+            })
+            .unwrap_err();
+            assert_eq!(err.root_cause().to_string(), "rename failed");
+            assert_eq!(err.to_string().contains("không xóa được"), replace_with_dir);
+        }
+        Ok(())
+    }
 }

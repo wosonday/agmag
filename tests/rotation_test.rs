@@ -1739,8 +1739,11 @@ fn concurrent_start_inserts_one_rotation() -> Result<()> {
     type Schedule = (mpsc::Sender<()>, mpsc::Receiver<()>);
     const WAIT: Duration = Duration::from_secs(5);
 
+    // SAFETY: context must point to a live, aligned Schedule for every call. Only the
+    // worker thread may access its Receiver, and calls must not overlap or reenter.
     unsafe extern "C" fn on_busy(context: *mut c_void, attempts: c_int) -> c_int {
-        // SAFETY: the worker keeps Schedule alive until its connection is dropped.
+        // SAFETY: the registration below passes the original Schedule pointer and
+        // keeps it valid for this shared borrow. No reference escapes the callback.
         let (waiting, resume) = unsafe { &*context.cast::<Schedule>() };
         c_int::from(attempts == 0 && waiting.send(()).is_ok() && resume.recv_timeout(WAIT).is_ok())
     }
@@ -1762,7 +1765,9 @@ fn concurrent_start_inserts_one_rotation() -> Result<()> {
     let worker = std::thread::spawn(move || -> Result<bool> {
         let mut schedule: Schedule = (waiting, worker_resume);
         let other = Store::open(&db)?;
-        // SAFETY: the handler runs synchronously on this connection, with a live Schedule.
+        // SAFETY: SQLite invokes on_busy synchronously on this worker's private connection.
+        // The handler never calls SQLite. schedule stays in place and is otherwise unused,
+        // and reverse declaration order drops other before schedule even on early returns.
         let rc = unsafe {
             rusqlite::ffi::sqlite3_busy_handler(
                 other.conn().handle(),

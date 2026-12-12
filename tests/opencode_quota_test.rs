@@ -1,5 +1,7 @@
 use agmag::opencode_quota::parse_usage;
 use agmag::store::Store;
+use std::process::Command;
+use std::time::Instant;
 
 const SAMPLE: &str = r#"{
   "data": {
@@ -98,14 +100,17 @@ fn percent_out_of_range_clamped_and_bad_json_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
-use std::sync::Mutex;
-use std::time::Instant;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn fetch_usage_hanging_binary_times_out_and_kills_tree() -> anyhow::Result<()> {
-    let _guard = ENV_LOCK.lock().unwrap();
+    const TEST: &str = stringify!(fetch_usage_hanging_binary_times_out_and_kills_tree);
+    if std::env::var("AGM_OPENCODE_QUOTA_FIXTURE").as_deref() == Ok(TEST) {
+        // Reject missing or non-UTF-8 overrides before fetch_usage can fall back to PATH.
+        std::env::var("AGM_OPENCODE_BIN")?;
+        check_fetch_timeout()?;
+        eprintln!("completed {TEST}");
+        return Ok(());
+    }
+
     let dir = tempfile::tempdir()?;
     #[cfg(windows)]
     let (bin, content) = {
@@ -127,15 +132,27 @@ fn fetch_usage_hanging_binary_times_out_and_kills_tree() -> anyhow::Result<()> {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    let old = std::env::var_os("AGM_OPENCODE_BIN");
-    unsafe { std::env::set_var("AGM_OPENCODE_BIN", &bin) };
+    let output = Command::new(std::env::current_exe()?)
+        .args(["--exact", TEST, "--nocapture"])
+        .env("AGM_OPENCODE_QUOTA_FIXTURE", TEST)
+        .env("AGM_OPENCODE_BIN", bin)
+        .output()?;
+    // libtest also exits successfully when the filter matches zero tests.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let marker = format!("completed {TEST}");
+    assert!(
+        output.status.success() && stderr.lines().any(|line| line == marker),
+        "{TEST} did not complete ({})\n{}{stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(())
+}
+
+fn check_fetch_timeout() -> anyhow::Result<()> {
     let start = Instant::now();
     let err = agmag::opencode_quota::fetch_usage().expect_err("binary treo phải trả lỗi");
     let elapsed = start.elapsed();
-    match old {
-        Some(v) => unsafe { std::env::set_var("AGM_OPENCODE_BIN", v) },
-        None => unsafe { std::env::remove_var("AGM_OPENCODE_BIN") },
-    }
 
     assert!(
         elapsed.as_secs() <= 8,

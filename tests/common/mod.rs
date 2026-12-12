@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each integration test crate uses a different subset of these shared helpers"
+)]
 use std::cell::RefCell;
 
 use agmag::config::{Config, TemplateCfg};

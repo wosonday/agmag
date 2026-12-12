@@ -3,7 +3,6 @@
 //! Không gọi mạng mỗi vòng daemon; không phụ thuộc `~/.cache/opencode/models.json` (có thể cũ).
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::thread;
@@ -106,14 +105,12 @@ pub fn load_with(bin: &str) -> Result<ModelCatalog> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let (tx, rx) = std::sync::mpsc::channel();
-    // Read on a thread: the catalog exceeds a pipe buffer, so waiting for exit before reading would deadlock.
-    let reader = thread::spawn(move || {
-        let mut buf = String::new();
-        let read = stdout.read_to_string(&mut buf).map(|_| buf);
-        let _ = tx.send(read);
-    });
+    let Some(stdout) = child.stdout.take() else {
+        crate::proc::kill_child_tree(&mut child);
+        bail!("missing piped stdout from {bin}");
+    };
+    // Drain concurrently: output can exceed the pipe buffer before the process exits.
+    let rx = crate::spawn_result(move || std::io::read_to_string(stdout));
     let text = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(text)) => text,
         Ok(Err(err)) => {
@@ -141,7 +138,6 @@ pub fn load_with(bin: &str) -> Result<ModelCatalog> {
             }
         }
     };
-    let _ = reader.join();
     if !status.success() {
         bail!("`{bin} api GET /api/model` exited with {status}");
     }

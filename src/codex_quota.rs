@@ -192,20 +192,14 @@ pub fn fetch_usage_for_account(account: &AccountCfg) -> Result<String> {
 fn fetch_usage_inner(child: &mut Child, bin: &str, deadline: Instant) -> Result<String> {
     let mut stdin = child.stdin.take().context("stdin codex app-server")?;
     let stdout = child.stdout.take().context("stdout codex app-server")?;
-    let (tx, rx) = mpsc::channel::<Result<String>>();
+    // Buffer short bursts in order. Dropping rx on any exit releases a blocked sender.
+    let (tx, rx) = mpsc::sync_channel::<Result<String>>(32);
     thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
-            match line {
-                Ok(l) => {
-                    if tx.send(Ok(l)).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e.into()));
-                    break;
-                }
+            let failed = line.is_err();
+            if tx.send(line.map_err(Into::into)).is_err() || failed {
+                break;
             }
         }
     });
@@ -322,12 +316,8 @@ impl CodexQuotaPoller {
             .last_start_ms
             .is_none_or(|last| now_ms - last >= self.interval_ms);
         if due && self.pending.is_none() {
-            let (tx, rx) = mpsc::channel();
             let fetch = self.fetch.clone();
-            thread::spawn(move || {
-                let _ = tx.send(fetch());
-            });
-            self.pending = Some(rx);
+            self.pending = Some(crate::spawn_result(move || fetch()));
             self.last_start_ms = Some(now_ms);
         }
         Ok(())

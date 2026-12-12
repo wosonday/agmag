@@ -2,21 +2,54 @@
 
 use agmag::codex_quota::{FETCH_TIMEOUT, fetch_usage, parse_usage, record_usage};
 use agmag::store::Store;
-use std::sync::Mutex;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+fn with_fake_codex(
+    test: &str,
+    build: fn(&Path) -> anyhow::Result<PathBuf>,
+    check: fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if std::env::var("AGM_CODEX_QUOTA_FIXTURE").as_deref() == Ok(test) {
+        let bin = std::env::var("AGM_CODEX_BIN")?;
+        check(Path::new(&bin))?;
+        eprintln!("completed {test}");
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let bin = build(dir.path())?;
+    let output = Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env("AGM_CODEX_QUOTA_FIXTURE", test)
+        .env("AGM_CODEX_BIN", bin)
+        .output()?;
+    // libtest also exits successfully when the filter matches zero tests.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let marker = format!("completed {test}");
+    assert!(
+        output.status.success() && stderr.lines().any(|line| line == marker),
+        "{test} did not complete ({})\n{}{stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(())
+}
 
 #[test]
 fn fetch_usage_reaps_its_owned_app_server_that_ignores_eof() -> anyhow::Result<()> {
-    use std::{fs, process::Command};
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    with_fake_codex(
+        stringify!(fetch_usage_reaps_its_owned_app_server_that_ignores_eof),
+        build_app_server,
+        check_app_server_reaped,
+    )
+}
 
-    let dir = tempfile::tempdir()?;
-    let source = dir.path().join("fake.rs");
-    let bin = dir
-        .path()
-        .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+fn build_app_server(dir: &Path) -> anyhow::Result<PathBuf> {
+    let source = dir.join("fake.rs");
+    let bin = dir.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     // A native fixture keeps the exact process name and argv visible on Windows and Unix.
     fs::write(
         &source,
@@ -47,17 +80,13 @@ fn main() -> io::Result<()> {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let _guard = ENV_LOCK.lock().unwrap();
-    let old = std::env::var_os("AGM_CODEX_BIN");
-    // SAFETY: serialized by ENV_LOCK; test process only.
-    unsafe { std::env::set_var("AGM_CODEX_BIN", &bin) };
-    let result = fetch_usage();
-    match old {
-        Some(v) => unsafe { std::env::set_var("AGM_CODEX_BIN", v) },
-        None => unsafe { std::env::remove_var("AGM_CODEX_BIN") },
-    }
+    Ok(bin)
+}
 
-    assert_eq!(result?, "{}");
+fn check_app_server_reaped(bin: &Path) -> anyhow::Result<()> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    assert_eq!(fetch_usage()?, "{}");
     let pid = Pid::from_u32(fs::read_to_string(bin.with_extension("pid"))?.parse()?);
     let mut system = System::new()?;
     system.refresh_processes_specifics(
@@ -151,11 +180,17 @@ fn bad_input_records_nothing() -> anyhow::Result<()> {
 
 #[test]
 fn fetch_usage_hanging_binary_times_out() -> anyhow::Result<()> {
-    let _guard = ENV_LOCK.lock().unwrap();
-    let dir = tempfile::tempdir()?;
+    with_fake_codex(
+        stringify!(fetch_usage_hanging_binary_times_out),
+        build_hanging_codex,
+        |_| check_fetch_timeout(),
+    )
+}
+
+fn build_hanging_codex(dir: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(windows)]
     let (bin, content) = {
-        let p = dir.path().join("fake-codex.cmd");
+        let p = dir.join("fake-codex.cmd");
         // Treo giữ stdout mở, bỏ qua mọi đối số.
         (
             p,
@@ -164,26 +199,23 @@ fn fetch_usage_hanging_binary_times_out() -> anyhow::Result<()> {
     };
     #[cfg(not(windows))]
     let (bin, content) = {
-        let p = dir.path().join("fake-codex");
+        let p = dir.join("fake-codex");
         (p, "#!/bin/sh\nsleep 12\n")
     };
-    std::fs::write(&bin, content)?;
+    fs::write(&bin, content)?;
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
     }
 
-    let old = std::env::var_os("AGM_CODEX_BIN");
-    // SAFETY: serialized by ENV_LOCK; test process only.
-    unsafe { std::env::set_var("AGM_CODEX_BIN", &bin) };
+    Ok(bin)
+}
+
+fn check_fetch_timeout() -> anyhow::Result<()> {
     let start = Instant::now();
     let err = fetch_usage().expect_err("binary treo phải trả lỗi");
     let elapsed = start.elapsed();
-    match old {
-        Some(v) => unsafe { std::env::set_var("AGM_CODEX_BIN", v) },
-        None => unsafe { std::env::remove_var("AGM_CODEX_BIN") },
-    }
 
     // So sánh Duration, không as_secs(): as_secs() làm tròn xuống nên 8.99s vẫn là 8.
     // Biên trên 4s cho phép chi phí `taskkill`/`wait()` sau deadline trên máy tải cao.

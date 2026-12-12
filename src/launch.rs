@@ -45,21 +45,12 @@ pub fn parse_cmd_tokens(s: &str) -> Result<Vec<String>> {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
-            Some('"') => match c {
-                '"' => quote = None,
-                '\\' if matches!(chars.peek(), Some('"' | '\\')) => {
-                    cur.push(chars.next().unwrap());
-                }
-                other => cur.push(other),
-            },
-            Some('\'') => {
-                if c == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(c);
-                }
+            Some(delimiter) if c == delimiter => quote = None,
+            Some('"') if c == '\\' => {
+                let escaped = chars.next_if(|&next| matches!(next, '"' | '\\'));
+                cur.push(escaped.unwrap_or(c));
             }
-            Some(_) => unreachable!(),
+            Some(_) => cur.push(c),
             None => match c {
                 '"' | '\'' => {
                     quote = Some(c);
@@ -462,4 +453,19 @@ fn filter_claude(args: &[String]) -> Result<Vec<String>> {
         i += 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_quotes_only_escape_quotes_and_backslashes() -> Result<()> {
+        assert_eq!(
+            parse_cmd_tokens(r#"codex "a\"b\\c\q" 'd\"e' "" "#)?,
+            ["codex", r#"a"b\c\q"#, r#"d\"e"#, ""]
+        );
+        assert!(parse_cmd_tokens(r#"codex "unfinished\"#).is_err());
+        Ok(())
+    }
 }

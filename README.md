@@ -14,7 +14,7 @@
 
 It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.11.4** — see [CHANGELOG.md](CHANGELOG.md).
+> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.12.0** — see [CHANGELOG.md](CHANGELOG.md).
 >
 > Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
 
@@ -46,7 +46,7 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.11.4
+agm --version                   # agm 0.12.0
 ```
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
@@ -54,11 +54,11 @@ agm --version                   # agm 0.11.4
 
 > Before upgrading to 0.10.2 with `cargo install`, stop the daemon, TUI, board and every `agm mcp`. The directory locks in agm 0.9/0.10.1 do not interlock with the new file lock; do not run old and new writers together.
 
-> Upgrading to 0.11.4: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` reloads configuration but does not replace the installed binary. On Windows, `cargo install --path .` fails with os error 5 while the daemon runs, so stop it first. The interval is remembered in `daemon.json` and survives the upgrade; a 0.11.2 daemon has no such file and falls back to 10 s.
+> Before upgrading to 0.12.0, stop all AGM clients and the daemon, then back up `agm.db` and `providers.toml`. Use the same build for the CLI and daemon. To roll back, stop AGM and restore the backup to a clean AGM_HOME with the matching older binary. Upgrade sequence: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` reloads configuration but does not replace the installed binary. On Windows, `cargo install --path .` fails with os error 5 while the daemon runs, so stop it first. The interval is remembered in `daemon.json` and survives the upgrade; a 0.11.2 daemon has no such file and falls back to 10 s.
 
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
-> The database migrates automatically on first run (rolled back on error). Version 0.11.4 uses schema v14: nullable `provider_wait_ms` on `rotations` and `task_runs` (the provider-wait clock). Version 0.11.2 still opens a v14 database because it accepts `user_version >= 13`. Schema v13 (0.11.1) added the `lane_receipts` table for `agm gate run` receipts on manual lanes; schema v12 (0.10.3) added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
+> The database migrates automatically on first run (rolled back on error). Version 0.12.0 migrates to schema v15 and assigns existing sessions to `win`. Version 0.11.4 uses schema v14: nullable `provider_wait_ms` on `rotations` and `task_runs` (the provider-wait clock). Version 0.11.2 still opens a v14 database because it accepts `user_version >= 13`. Schema v13 (0.11.1) added the `lane_receipts` table for `agm gate run` receipts on manual lanes; schema v12 (0.10.3) added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
 
 ## 2. Up and running in 1 minute
 

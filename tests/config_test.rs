@@ -2,6 +2,15 @@ use agmag::config::{Billing, Config, Price, WorkflowCfg, context_pct, cost_usd};
 use agmag::model::{Source, Usage};
 
 #[test]
+fn embedded_catalogs_are_available_without_a_user_config() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::load(&dir.path().join("providers.toml"))?;
+    assert!(!cfg.providers.is_empty());
+    assert!(!agmag::config::builtin_prices().is_empty());
+    Ok(())
+}
+
+#[test]
 fn branches_require_verdict_defaults_true_and_can_be_disabled() {
     assert!(Config::builtin().branches.require_verdict);
     let dir = tempfile::tempdir().unwrap();

@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::iter::Peekable;
 use std::process::Stdio;
 use std::str::Lines;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,15 +37,12 @@ pub struct ShellGate;
 
 impl GateExec for ShellGate {
     fn start(&self, job: GateJob) -> Receiver<GateOutcome> {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let outcome = run_gate(&job).unwrap_or_else(|err| GateOutcome {
+        crate::spawn_result(move || {
+            run_gate(&job).unwrap_or_else(|err| GateOutcome {
                 ok: false,
                 output: format!("gate {}: {err:#}", job.task_id),
-            });
-            let _ = tx.send(outcome);
-        });
-        rx
+            })
+        })
     }
 }
 
@@ -148,11 +145,7 @@ fn cleanup_failure(mut output: String, report: Option<KillReport>) -> GateOutcom
 }
 
 fn start_reader(reader: impl Read + Send + 'static) -> Receiver<io::Result<String>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(read_tail(reader));
-    });
-    rx
+    crate::spawn_result(move || read_tail(reader))
 }
 
 fn read_tail(mut reader: impl Read) -> io::Result<String> {

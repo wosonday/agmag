@@ -48,9 +48,14 @@ struct PriceTable {
 pub fn builtin_prices() -> &'static BTreeMap<String, Price> {
     static TABLE: std::sync::OnceLock<BTreeMap<String, Price>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        toml::from_str::<PriceTable>(include_str!("../assets/prices.toml"))
-            .expect("embedded price table must be valid")
-            .prices
+        match toml::from_str::<PriceTable>(include_str!("../assets/prices.toml")) {
+            Ok(table) => table.prices,
+            Err(err) => {
+                // Unknown prices stay unknown. Explicit user prices still take precedence.
+                eprintln!("agm: invalid embedded prices.toml, list prices unavailable: {err}");
+                BTreeMap::new()
+            }
+        }
     })
 }
 
@@ -268,7 +273,7 @@ impl Default for TuiCfg {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -620,7 +625,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::builtin()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Self::load_builtin(),
             Err(err) => {
                 return Err(err).with_context(|| format!("Read config {}", path.display()));
             }
@@ -643,10 +648,16 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn builtin() -> Config {
-        // Embedded data is checked by config integration tests.
+    fn load_builtin() -> Result<Self> {
         toml::from_str(include_str!("../assets/providers.default.toml"))
-            .expect("embedded provider config must be valid")
+            .context("invalid embedded providers.default.toml")
+    }
+
+    pub fn builtin() -> Config {
+        Self::load_builtin().unwrap_or_else(|err| {
+            eprintln!("agm: {err:#}, using defaults without providers or delegated actions");
+            Self::default()
+        })
     }
 
     /// Looks up `name`, then (for OpenCode's `provider/id` keys) the id without its first segment, so

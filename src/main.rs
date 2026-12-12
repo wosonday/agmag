@@ -14,7 +14,7 @@ use agmag::config::{AccountEnv, Config, DEFAULT_ACCOUNT};
 use agmag::daemon_ctl::{self, DaemonPaths, DaemonState, StopOutcome};
 use agmag::gate_cmd::{GatePrecondition, GateRunReq, run_gate};
 use agmag::git::GitCli;
-use agmag::ingest::{Roots, ingest_source_for_account};
+use agmag::ingest::{ingest_source_for_account, local_source_path};
 use agmag::mcp::{self, McpCtx, UnknownSkill};
 use agmag::model::Source;
 use agmag::report::{
@@ -607,7 +607,10 @@ fn parse_run_tests(s: &str) -> Result<(i64, i64), String> {
 }
 
 // clap owns every arg value; boxing just to shrink the variant would complicate parsing.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "only one workflow command is parsed per invocation, so boxing saves little"
+)]
 #[derive(Subcommand)]
 enum WorkflowCmd {
     /// Submit a task to the workflow queue
@@ -811,21 +814,14 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn agm_home() -> PathBuf {
-    std::env::var_os("AGM_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".agmag"))
-}
-
-fn roots() -> Roots {
-    let mut r = Roots::from_home();
-    if let Some(p) = std::env::var_os("AGM_CODEX_DIR") {
-        r.codex = PathBuf::from(p);
+fn agm_home() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("AGM_HOME") {
+        anyhow::ensure!(!path.is_empty(), "AGM_HOME must not be empty");
+        return Ok(PathBuf::from(path));
     }
-    if let Some(p) = std::env::var_os("AGM_CLAUDE_DIR") {
-        r.claude = PathBuf::from(p);
-    }
-    r
+    Ok(dirs::home_dir()
+        .context("home directory is unavailable, set AGM_HOME")?
+        .join(".agmag"))
 }
 
 fn main() -> ExitCode {
@@ -835,7 +831,13 @@ fn main() -> ExitCode {
         cmd: HookCmd::Statusline,
     } = cli.cmd
     {
-        println!("{}", ops::hook_statusline(&agm_home(), now_ms()));
+        match agm_home() {
+            Ok(home) => println!("{}", ops::hook_statusline(&home, now_ms())),
+            Err(err) => {
+                eprintln!("agm: error: {err:#}");
+                println!("agm");
+            }
+        }
         return ExitCode::SUCCESS;
     }
     // No database needed: `agm ratchet report` only reads review files.
@@ -873,8 +875,8 @@ fn main() -> ExitCode {
     if let Cmd::Sys { check, samples } = cli.cmd {
         let json = cli.json || (!check && !std::io::stdout().is_terminal());
         if check {
-            let cfg_path = agm_home().join("providers.toml");
-            let mut cfg = match Config::load(&cfg_path) {
+            let config = agm_home().and_then(|home| Config::load(&home.join("providers.toml")));
+            let mut cfg = match config {
                 Ok(cfg) => cfg,
                 Err(e) => {
                     eprintln!("agm: error: {e:#}");
@@ -1014,7 +1016,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
         let status = wsl::spawn_command(distro, cd, account, argv)?.status()?;
         std::process::exit(status.code().unwrap_or(1));
     }
-    let home = agm_home();
+    let home = agm_home()?;
     let json = cli.json || !std::io::stdout().is_terminal();
     if let Cmd::Daemon(args) = &cli.cmd {
         return run_daemon(&home, args, json);
@@ -1075,11 +1077,15 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             cmd: HookCmd::Statusline,
         }
         | Cmd::Sys { .. }
-        | Cmd::Ratchet { .. } => unreachable!("xử lý trong main"),
+        | Cmd::Ratchet { .. }
+        | Cmd::Daemon(_)
+        | Cmd::WslExec(_) => anyhow::bail!(
+            "internal dispatch error: {} must be handled before opening the store",
+            matches.subcommand_name().unwrap_or("unknown command")
+        ),
         Cmd::Hook {
             cmd: HookCmd::Install,
         } => ops::hook_install(&std::env::current_exe()?),
-        Cmd::Daemon(_) | Cmd::WslExec(_) => unreachable!("handled before opening the store"),
         Cmd::Ps { all } => {
             #[derive(Serialize)]
             struct PsRow<'a> {
@@ -1907,70 +1913,76 @@ fn scan_accounts(
     accounts: &std::collections::BTreeMap<String, agmag::config::AccountCfg>,
     since_ms: i64,
 ) -> Result<agmag::ingest::IngestStats> {
-    let r = roots();
     let mut stats = agmag::ingest::IngestStats::default();
     for (name, account) in accounts {
         let wsl = account.env == AccountEnv::Wsl;
         let distro = account.distro.as_deref().unwrap_or_default();
-        let (codex, agy) = if wsl {
-            let home = match account
-                .home
-                .clone()
-                .map(Ok)
-                .unwrap_or_else(|| wsl::detect_wsl_home(distro))
-            {
-                Ok(home) => home,
+        let detected_home = std::cell::OnceCell::new();
+        let wsl_home = |dir: Option<&str>| {
+            // Both WSL resolvers ignore home for an explicit directory.
+            if dir.is_some() {
+                return Ok("");
+            }
+            if let Some(home) = account.home.as_deref() {
+                return Ok(home);
+            }
+            detected_home
+                .get_or_init(|| wsl::detect_wsl_home(distro))
+                .as_deref()
+        };
+        for tool in &account.tools {
+            let provider = Config::provider_for_account(tool, name);
+            let (source, dir) = match tool.as_str() {
+                "codex" => (Source::Codex, account.codex_dir.as_deref()),
+                "agy" => (Source::Agy, account.agy_dir.as_deref()),
+                "claude" if name == DEFAULT_ACCOUNT => (Source::Claude, None),
+                "opencode" if name == DEFAULT_ACCOUNT => (Source::OpenCode, None),
+                _ => continue,
+            };
+            let path = if wsl {
+                match wsl_home(dir) {
+                    Ok(home) if source == Source::Codex => {
+                        wsl::resolve_wsl_codex_root(distro, home, dir)
+                    }
+                    Ok(home) => wsl::resolve_wsl_agy_root(distro, home, dir),
+                    Err(err) => {
+                        eprintln!("agm: skipped {provider}: {err:#}");
+                        stats.skipped += 1;
+                        continue;
+                    }
+                }
+                .context("unavailable log directory")
+            } else if let Some(dir) = dir {
+                (!dir.trim().is_empty())
+                    .then(|| PathBuf::from(dir))
+                    .context("unavailable log directory")
+            } else {
+                local_source_path(source)
+            };
+            let root = match path.as_deref() {
+                // A missing directory is not evidence that the whole time range was scanned.
+                Ok(root) if tool != "opencode" && !root.is_dir() => {
+                    eprintln!("agm: skipped {provider}: unavailable log directory");
+                    stats.skipped += 1;
+                    continue;
+                }
+                Ok(root) => root,
                 Err(err) => {
-                    eprintln!("agm: skipped {name}: {err:#}");
+                    eprintln!("agm: skipped {provider}: {err:#}");
                     stats.skipped += 1;
                     continue;
                 }
             };
-            (
-                wsl::resolve_wsl_codex_root(distro, &home, account.codex_dir.as_deref()),
-                wsl::resolve_wsl_agy_root(distro, &home, account.agy_dir.as_deref()),
-            )
-        } else {
-            (
-                Some(
-                    account
-                        .codex_dir
-                        .as_ref()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| r.codex.clone()),
-                ),
-                Some(
-                    account
-                        .agy_dir
-                        .as_ref()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(agmag::agy::default_dir),
-                ),
-            )
-        };
-        for tool in &account.tools {
-            let provider = Config::provider_for_account(tool, name);
-            let root = match tool.as_str() {
-                "codex" => codex.as_deref(),
-                "agy" => agy.as_deref(),
-                "claude" if name == DEFAULT_ACCOUNT => Some(r.claude.as_path()),
-                "opencode" if name == DEFAULT_ACCOUNT => {
-                    match agmag::opencode::ingest_opencode(store, &agmag::opencode::default_db()) {
-                        Ok(oc) => stats.add(&oc),
-                        Err(err) => {
-                            eprintln!("agm: skipped opencode.db: {err:#}");
-                            stats.skipped += 1;
-                        }
+            if tool == "opencode" {
+                match agmag::opencode::ingest_opencode(store, root) {
+                    Ok(oc) => stats.add(&oc),
+                    Err(err) => {
+                        eprintln!("agm: skipped opencode.db: {err:#}");
+                        stats.skipped += 1;
                     }
-                    continue;
                 }
-                _ => continue,
-            };
-            let Some(root) = root.filter(|p| !wsl || p.is_dir()) else {
-                eprintln!("agm: skipped {provider}: unavailable log directory");
-                stats.skipped += 1;
                 continue;
-            };
+            }
             let result = match tool.as_str() {
                 "agy" => {
                     agmag::agy::ingest_agy_for_account(store, root, since_ms, name, account.env)

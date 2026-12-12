@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-12
+
+### Windows và WSL
+
+- Một daemon Windows có thể theo dõi cả tài khoản mặc định `win` và các tài khoản WSL. Khai báo distro và công cụ theo [hướng dẫn cấu hình](README_vi.md#10-cấu-hình). Máy chỉ chạy Windows giữ nguyên cấu hình cũ.
+- `agm spawn --account` và MCP `agm_spawn` chuyển đối số, thư mục làm việc và ID terminal sang WSL. Ghép phiên, hạn mức và ngân sách theo tài khoản.
+- `agm ls`, `agm ps` và dashboard hiển thị tài khoản. `agm cost --by account` nhóm chi phí, `agm quota --account wsl` lọc hạn mức và `agm sys --check` chẩn đoán từng distro.
+- Đường dẫn khai báo sẵn được ưu tiên khi không tìm thấy home. Khi thông báo ngân sách thất bại, daemon ghi lỗi và tiếp tục áp dụng chính sách.
+
+### Nâng cấp
+
+- Sao lưu `agm.db` và `providers.toml` khi AGM đã dừng. Lần mở đầu tiên chuyển schema v14 sang v15, thêm `sessions.account` mặc định `win` và chỉ mục tài khoản. Hướng dẫn khôi phục ở [mục 13](docs/AGM-0.4.0-GUIDE.md#13-agm-0120-trên-windows-và-wsl).
+- API Rust `Roots::from_home()` trả `Result<Self>`. Bên gọi cần xử lý lỗi hoặc dùng `?`. OpenCode dùng SQLite nên khi đọc theo dòng sẽ trả `ParseError::UnsupportedSource`.
+
 ## [0.11.4] - 2026-12-10
 
 ### Thêm mới

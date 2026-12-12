@@ -328,13 +328,13 @@ pub fn tick(store: &Store, cfg: &Config, hc: &dyn Hc, git: &dyn Git, now: i64) -
     }
     // 2. Tiến từng vòng đang chạy theo nhánh app tương ứng.
     for r in active(store)? {
-        let app = r
-            .app
-            .clone()
-            .or_else(|| store.terminal(&r.old).ok().flatten().and_then(|t| t.app));
+        let app = match &r.app {
+            Some(app) => Some(app.clone()),
+            None => store.terminal(&r.old)?.and_then(|t| t.app),
+        };
         match app.as_deref() {
-            Some("claude-code" | "codex") => {
-                advance_interactive(store, cfg, hc, &r, app.as_deref().unwrap(), now)?
+            Some(app @ ("claude-code" | "codex")) => {
+                advance_interactive(store, cfg, hc, &r, app, now)?
             }
             _ => advance_opencode(store, cfg, hc, git, &r, now)?,
         }
@@ -428,7 +428,10 @@ fn advance_opencode(
 }
 
 /// Bàn giao chưa xong (worktree bẩn, chưa có commit) → chờ tiếp tới hết hạn rồi mới báo thất bại.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "handoff checks use the current rotation, terminal and timeout alongside Git and hc"
+)]
 fn verify_and_respawn(
     store: &Store,
     cfg: &Config,

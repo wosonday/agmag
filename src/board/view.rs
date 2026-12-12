@@ -709,7 +709,10 @@ fn draw_orchestration(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "drawing a block updates both the visible card count and the hit map"
+)]
 fn draw_block(
     frame: &mut Frame,
     area: Rect,
@@ -993,7 +996,10 @@ impl ConnGlyphs {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "connector geometry comes from card layout while edge labels use live flow data"
+)]
 fn draw_connectors(
     frame: &mut Frame,
     area: Rect,

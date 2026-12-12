@@ -814,7 +814,10 @@ fn run_board_dispatch(
 
 /// Routes one mouse event: the board has its own handler, the overview acts on the hit map of the
 /// last frame. Ignoring an event must not force a redraw.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mouse routing needs both overview state and the board handler inputs"
+)]
 fn handle_mouse(
     mouse: event::MouseEvent,
     screen: &mut Screen,
@@ -874,7 +877,10 @@ fn handle_mouse(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "popup, command focus and output state gate calls to the board mouse handler"
+)]
 fn handle_board_mouse(
     mouse: event::MouseEvent,
     board: &mut Box<BoardScreen>,
@@ -899,7 +905,10 @@ fn handle_board_mouse(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keys can trigger board actions or dispatch commands from the bar or a popup"
+)]
 fn handle_board_key(
     key: KeyEvent,
     board: &mut Box<BoardScreen>,

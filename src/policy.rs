@@ -291,9 +291,12 @@ fn notify(
     let opened = store
         .open_inbox(None, "budget", Some(level), text, now)?
         .is_some();
-    if opened && let Some(mgr) = &cfg.policy.manager {
-        // Lỗi gửi đã được ghi trong bảng messages; không làm hỏng vòng policy.
-        let _ = actions::send(store, hc, POLICY_ACTOR, mgr, "ERROR", task, text, now);
+    // Delivery failures are recorded in messages, but the write itself can fail.
+    if opened
+        && let Some(mgr) = &cfg.policy.manager
+        && let Err(err) = actions::send(store, hc, POLICY_ACTOR, mgr, "ERROR", task, text, now)
+    {
+        eprintln!("agm policy: failed to notify manager {mgr} of {level} budget: {err:#}");
     }
     Ok(opened)
 }
@@ -440,4 +443,26 @@ pub fn tick(store: &Store, cfg: &Config, hc: &dyn Hc, now: i64) -> Result<()> {
     budgets_tick(store, cfg, hc, now)?;
     context_tick(store, cfg, now)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_message_write_failure_preserves_budget_notification() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.conn().execute_batch(
+            "CREATE TEMP TRIGGER reject_message BEFORE INSERT ON messages
+             BEGIN SELECT RAISE(ABORT, 'message write failed'); END;",
+        )?;
+        let mut cfg = Config::builtin();
+        cfg.policy.manager = Some("user".into());
+        let hc = crate::hc::HcCli::default();
+        assert!(notify(&store, &cfg, &hc, "hard", None, "over budget", 1)?);
+        let inbox = store.inbox(true)?;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].text, "over budget");
+        Ok(())
+    }
 }

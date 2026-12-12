@@ -6,10 +6,9 @@
 //! - `data: null` / thiếu `go` / thiếu trường / meter lạ → bỏ qua phần đó, đếm unknown,
 //!   **không ghi 0% hay 100%** thay dữ liệu thiếu. JSON hỏng → lỗi.
 
-use std::io::Read;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -141,16 +140,12 @@ fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("chạy `{bin} api GET /api/experimental/usage/limits`"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("stdout opencode usage/limits")?;
-    let (tx, rx) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut buf = String::new();
-        let read = stdout.read_to_string(&mut buf).map(|_| buf);
-        let _ = tx.send(read);
-    });
+    let Some(stdout) = child.stdout.take() else {
+        crate::proc::kill_child_tree(&mut child);
+        bail!("missing piped stdout from {bin}");
+    };
+    // Drain concurrently: output can exceed the pipe buffer before the process exits.
+    let rx = crate::spawn_result(move || std::io::read_to_string(stdout));
     let remaining = deadline.saturating_duration_since(Instant::now());
     let text = match rx.recv_timeout(remaining) {
         Ok(Ok(text)) => text,
@@ -184,7 +179,6 @@ fn fetch_with(bin: &str, deadline: Instant) -> Result<String> {
             }
         }
     };
-    let _ = reader.join();
     if !status.success() {
         bail!("`{bin} api GET /api/experimental/usage/limits` thoát với {status}");
     }
@@ -236,12 +230,8 @@ impl OpenCodeQuotaPoller {
             .last_start_ms
             .is_none_or(|last| now_ms - last >= self.interval_ms);
         if due && self.pending.is_none() {
-            let (tx, rx) = mpsc::channel();
             let fetch = self.fetch.clone();
-            thread::spawn(move || {
-                let _ = tx.send(fetch());
-            });
-            self.pending = Some(rx);
+            self.pending = Some(crate::spawn_result(move || fetch()));
             self.last_start_ms = Some(now_ms);
         }
         Ok(())

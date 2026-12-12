@@ -10,6 +10,8 @@ pub enum ParseError {
     BadJson(String),
     #[error("missing timestamp")]
     MissingTimestamp,
+    #[error("{0:?} does not support line-based log parsing")]
+    UnsupportedSource(Source),
 }
 
 pub trait LogParser {
@@ -18,11 +20,38 @@ pub trait LogParser {
     fn seed_last_ts(&mut self, _ts_ms: i64) {}
 }
 
+struct UnsupportedParser(Source);
+
+impl LogParser for UnsupportedParser {
+    fn parse_line(&mut self, _line: &str, _byte_offset: u64) -> Result<LineOutcome, ParseError> {
+        Err(ParseError::UnsupportedSource(self.0.clone()))
+    }
+
+    fn seed_model(&mut self, _model: &str) {}
+}
+
+/// OpenCode uses SQLite. Its parser returns [`ParseError::UnsupportedSource`] on every line.
 pub fn parser_for(source: Source) -> Box<dyn LogParser> {
     match source {
         Source::Codex => Box::new(codex::CodexParser::default()),
         Source::Claude => Box::new(claude::ClaudeParser::default()),
         Source::Agy => Box::new(agy::AgyParser::default()),
-        Source::OpenCode => unreachable!("nguồn này không đọc theo dòng log"),
+        Source::OpenCode => Box::new(UnsupportedParser(source)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_rejects_line_parsing_even_after_seeding() {
+        let mut parser = parser_for(Source::OpenCode);
+        parser.seed_model("model");
+        parser.seed_last_ts(42);
+        assert!(matches!(
+            parser.parse_line("{}", 12),
+            Err(ParseError::UnsupportedSource(Source::OpenCode))
+        ));
     }
 }

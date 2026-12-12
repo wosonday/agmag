@@ -189,6 +189,7 @@ fn codex_quota_fixture() -> Result<(Store, Config)> {
         "worker-mid".into(),
         TemplateCfg {
             provider: Some("codex".into()),
+            account: None,
         },
     );
     budget(&store, CODEX_SCOPE, "percent", 80.0, 90.0, "block");
@@ -219,6 +220,38 @@ fn insert_stale_codex_quota(store: &Store, cfg: &Config) -> Result<()> {
         10.0,
         QUOTA_NOW / 1000 + 86_400,
     )
+}
+
+#[test]
+fn template_checks_only_its_own_account_budget() -> Result<()> {
+    let (store, mut cfg) = codex_quota_fixture()?;
+    cfg.templates.get_mut("worker-mid").unwrap().account = Some("wsl".into());
+    insert_codex_quota(&store, QUOTA_NOW, 95., QUOTA_NOW / 1000 + 3600)?;
+    assert!(policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?.is_none());
+    budget(
+        &store,
+        "provider:codex@wsl:10080",
+        "percent",
+        80.,
+        90.,
+        "block",
+    );
+    cfg.policy.block_on_stale_quota = true;
+    assert!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?
+            .unwrap()
+            .contains("stale")
+    );
+    store
+        .conn()
+        .execute("UPDATE quota SET provider='codex@wsl'", [])?;
+    cfg.policy.block_on_stale_quota = false;
+    assert!(
+        policy::spawn_blocked_by_provider(&store, &cfg, "worker-mid", QUOTA_NOW)?
+            .unwrap()
+            .contains("codex@wsl")
+    );
+    Ok(())
 }
 
 #[test]

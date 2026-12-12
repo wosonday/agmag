@@ -2156,6 +2156,7 @@ mod tests {
             address: address.into(),
             name: name.into(),
             app: "claude".into(),
+            account: crate::config::DEFAULT_ACCOUNT.into(),
             status: "working".into(),
             task: String::new(),
             model: String::new(),

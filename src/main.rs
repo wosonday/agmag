@@ -10,20 +10,21 @@ use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_COND
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::Serialize;
 
-use agmag::config::Config;
+use agmag::config::{AccountEnv, Config, DEFAULT_ACCOUNT};
 use agmag::daemon_ctl::{self, DaemonPaths, DaemonState, StopOutcome};
 use agmag::gate_cmd::{GatePrecondition, GateRunReq, run_gate};
 use agmag::git::GitCli;
-use agmag::ingest::{Roots, ingest_source};
+use agmag::ingest::{Roots, ingest_source_for_account};
 use agmag::mcp::{self, McpCtx, UnknownSkill};
 use agmag::model::Source;
 use agmag::report::{
-    self, GroupBy, UsageSummary, UsageWindow, compute_local_bounds, coverage_status,
+    self, GroupBy, UsageSummary, UsageWindow, compute_local_bounds, coverage_status_with_config,
     days_from_civil, render_bar, sqlite_offset_at, window_since_ms,
 };
 use agmag::runs::{FinishReq, StartReq};
 use agmag::store::{RunFilter, Store};
 use agmag::workflow::gate::ShellGate;
+use agmag::wsl;
 
 mod ops;
 mod tui;
@@ -31,6 +32,8 @@ mod tui_cmd;
 
 #[derive(Serialize)]
 struct SysCheckJson<'a> {
+    #[serde(skip_serializing_if = "<[wsl::WslCheck]>::is_empty")]
+    wsl: &'a [wsl::WslCheck],
     status: &'static str,
     busy: &'a [String],
     warnings: &'a [String],
@@ -53,8 +56,49 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Args)]
+struct WslExecArgs {
+    #[arg(long)]
+    distro: String,
+    #[arg(long)]
+    cd: String,
+    #[arg(long)]
+    account: String,
+    #[arg(last = true, required = true)]
+    argv: Vec<String>,
+}
+
+#[derive(Args)]
+struct SpawnArgs {
+    /// Override the template account (default: win)
+    #[arg(long)]
+    account: Option<String>,
+    /// herdr-core template name
+    template: String,
+    /// Task ID for labels, budgets, and handoff records
+    #[arg(long)]
+    task: String,
+    /// Agent role label (for example `worker`)
+    #[arg(long, default_value = "worker")]
+    role: String,
+    /// Optional terminal name
+    #[arg(long)]
+    name: Option<String>,
+    /// Working directory for the spawned terminal
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Bypass RAM and disk pressure checks (interactive users only)
+    #[arg(long)]
+    ignore_health: bool,
+    /// Initial prompt or text passed after `--`
+    #[arg(last = true)]
+    text: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(hide = true)]
+    WslExec(WslExecArgs),
     /// Import new Codex/Claude/agy logs and OpenCode usage into the database
     Scan {
         /// Number of days of logs to scan
@@ -72,7 +116,7 @@ enum Cmd {
     },
     /// Group token totals and USD values (API-priced models) or show a usage summary
     Cost {
-        /// Group totals by model, local day, local month, source, or working directory
+        /// Group totals by account, model, local day, local month, source, or working directory
         #[arg(long, value_enum, default_value_t = GroupBy::Model)]
         by: GroupBy,
         /// Number of days of usage to include
@@ -86,7 +130,11 @@ enum Cmd {
         summary: bool,
     },
     /// Show subscription quotas by time window (displayed as remaining)
+    #[command(args_conflicts_with_subcommands = true)]
     Quota {
+        /// Scan, refresh and show only this account
+        #[arg(long)]
+        account: Option<String>,
         /// Refresh agy, Codex, and OpenCode quota data before printing (agy read can take ~3s)
         #[arg(long)]
         refresh: bool,
@@ -165,28 +213,7 @@ enum Cmd {
         text: Vec<String>,
     },
     /// Spawn an agent through hc with worker-limit and budget checks
-    Spawn {
-        /// herdr-core template name
-        template: String,
-        /// Task ID for labels, budgets, and handoff records
-        #[arg(long)]
-        task: String,
-        /// Agent role label (for example `worker`)
-        #[arg(long, default_value = "worker")]
-        role: String,
-        /// Optional terminal name
-        #[arg(long)]
-        name: Option<String>,
-        /// Working directory for the spawned terminal
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Bypass RAM and disk pressure checks (interactive users only)
-        #[arg(long)]
-        ignore_health: bool,
-        /// Initial prompt or text passed after `--`
-        #[arg(last = true)]
-        text: Vec<String>,
-    },
+    Spawn(SpawnArgs),
     /// Stop a terminal. Codex/Claude and unknown apps still require a user to type y
     Kill {
         /// Terminal address or target
@@ -847,19 +874,21 @@ fn main() -> ExitCode {
         let json = cli.json || (!check && !std::io::stdout().is_terminal());
         if check {
             let cfg_path = agm_home().join("providers.toml");
-            let mut policy = match Config::load(&cfg_path) {
-                Ok(cfg) => cfg.policy,
+            let mut cfg = match Config::load(&cfg_path) {
+                Ok(cfg) => cfg,
                 Err(e) => {
                     eprintln!("agm: error: {e:#}");
                     return ExitCode::from(1);
                 }
             };
             if let Some(n) = samples {
-                policy.spawn_cpu_samples = n;
+                cfg.policy.spawn_cpu_samples = n;
             }
-            let snapshot = agmag::sysmon::sample_health_snapshot(&policy);
+            let snapshot = agmag::sysmon::sample_health_snapshot(&cfg.policy);
+            let checks = wsl::check_accounts(&cfg);
             let health = &snapshot.health;
             let payload = SysCheckJson {
+                wsl: &checks,
                 status: if health.is_busy() { "busy" } else { "ok" },
                 busy: &health.busy,
                 warnings: &health.warnings,
@@ -874,6 +903,14 @@ fn main() -> ExitCode {
                     println!("ok");
                 } else {
                     println!("ok (warn: {})", health.warnings.join(", "));
+                }
+                for check in &checks {
+                    print!("WSL {} ({}): ", check.account, check.distro);
+                    if check.warnings.is_empty() {
+                        println!("ok");
+                    } else {
+                        println!("warn: {}", check.warnings.join(", "));
+                    }
                 }
             };
             return match emit(json, &payload, human) {
@@ -967,6 +1004,16 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             .map_or_else(|| name.to_owned(), |sub| format!("{name} {sub}"));
         anyhow::bail!("headless run {party} may not use '{name}'");
     }
+    if let Cmd::WslExec(WslExecArgs {
+        distro,
+        cd,
+        account,
+        argv,
+    }) = &cli.cmd
+    {
+        let status = wsl::spawn_command(distro, cd, account, argv)?.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     let home = agm_home();
     let json = cli.json || !std::io::stdout().is_terminal();
     if let Cmd::Daemon(args) = &cli.cmd {
@@ -1004,7 +1051,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 *summary,
                 now,
             );
-            let need_backfill = coverage_status(&store, target_since)?.1;
+            let need_backfill = coverage_status_with_config(&store, &cfg_loaded, target_since)?.1;
             let default_since = now - SCAN_DAYS * DAY_MS;
             Some(if need_backfill {
                 target_since.min(default_since)
@@ -1012,14 +1059,13 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 default_since
             })
         }
-        Cmd::Quota { cmd: None, .. }
-        | Cmd::Log {
+        Cmd::Log {
             session: Some(_), ..
         } => Some(now - SCAN_DAYS * DAY_MS),
         _ => None,
     };
     let stats = if let Some(since_ms) = scan_since_ms {
-        scan(&store, since_ms)?
+        scan(&store, &cfg()?, since_ms)?
     } else {
         Default::default()
     };
@@ -1033,10 +1079,23 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
         Cmd::Hook {
             cmd: HookCmd::Install,
         } => ops::hook_install(&std::env::current_exe()?),
-        Cmd::Daemon(_) => unreachable!("handled before opening the store"),
+        Cmd::Daemon(_) | Cmd::WslExec(_) => unreachable!("handled before opening the store"),
         Cmd::Ps { all } => {
-            let rows = store.terminals(!all)?;
-            emit(json, &rows, || print_terminals(&rows))
+            #[derive(Serialize)]
+            struct PsRow<'a> {
+                account: &'a str,
+                #[serde(flatten)]
+                terminal: &'a agmag::store::TerminalRow,
+            }
+            let terminals = store.terminals(!all)?;
+            let rows: Vec<_> = terminals
+                .iter()
+                .map(|terminal| PsRow {
+                    account: terminal.account(),
+                    terminal,
+                })
+                .collect();
+            emit(json, &rows, || print_terminals(&terminals))
         }
         Cmd::Send {
             to,
@@ -1140,7 +1199,8 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             }
         }
         Cmd::Reply { id, text } => ops::reply(&store, id, &text.join(" "), now),
-        Cmd::Spawn {
+        Cmd::Spawn(SpawnArgs {
+            account,
             template,
             task,
             role,
@@ -1148,10 +1208,11 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             cwd,
             ignore_health,
             text,
-        } => ops::spawn(
+        }) => ops::spawn(
             &store,
             &cfg()?,
             &agmag::actions::SpawnReq {
+                account,
                 template,
                 task,
                 role,
@@ -1402,9 +1463,10 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             emit(json, &out, || println!("{text}"))
         }
         Cmd::Tui { refresh, plain } => {
-            let cfg = cfg()?;
-            let recent = |s: &Store| scan(s, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ());
-            let backfill = |s: &Store, since: i64| scan(s, since).map(|_| ());
+            let cfg = std::sync::Arc::new(cfg()?);
+            let recent = |s: &Store| scan(s, &cfg, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ());
+            let backfill_cfg = std::sync::Arc::clone(&cfg);
+            let backfill = move |s: &Store, since: i64| scan(s, &backfill_cfg, since).map(|_| ());
             if plain {
                 tui::run(&store, &db_path, &cfg, refresh, recent, backfill)
             } else {
@@ -1426,7 +1488,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 None => None,
             };
             agmag::board::run(&store, &cfg_loaded, &hc, key, refresh, &mut |s: &Store| {
-                scan(s, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ())
+                scan(s, &cfg_loaded, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ())
             })
         }
         Cmd::Scan { .. } => emit(json, &stats_json(&stats), || {
@@ -1468,52 +1530,86 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 || println!("forgot quota provider {provider} ({rows} rows)"),
             )
         }
-        Cmd::Quota { refresh, cmd: None } => {
+        Cmd::Quota {
+            refresh,
+            account: filter,
+            cmd: None,
+        } => {
+            let cfg_loaded = cfg()?;
+            let mut accounts = cfg_loaded.effective_accounts();
+            if let Some(name) = filter.as_deref() {
+                anyhow::ensure!(accounts.contains_key(name), "unknown account: {name}");
+                accounts.retain(|key, _| key == name);
+            }
+            scan_accounts(&store, &accounts, now - SCAN_DAYS * DAY_MS)?;
             if refresh {
-                // Lỗi agy (chưa cài, mất mạng, chưa đăng nhập) không chặn việc in hạn mức Codex/Claude.
-                match agmag::agy_quota::fetch_usage()
-                    .and_then(|out| agmag::agy_quota::record_usage(&store, &out, now))
-                {
-                    Ok(p) if p.unknown > 0 => {
-                        let ids = if p.unknown_ids.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", p.unknown_ids.join(", "))
-                        };
-                        eprintln!(
-                            "agm: skipped {} unrecognized agy quota bucket(s){ids}",
-                            p.unknown
-                        );
+                for (name, account) in accounts {
+                    for tool in &account.tools {
+                        match tool.as_str() {
+                            "agy" => match agmag::agy_quota::fetch_usage_for_account(&account)
+                                .and_then(|out| {
+                                    agmag::agy_quota::record_usage_for_account(
+                                        &store, &out, now, &name,
+                                    )
+                                }) {
+                                Ok(p) if p.unknown > 0 => {
+                                    let ids = if p.unknown_ids.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(": {}", p.unknown_ids.join(", "))
+                                    };
+                                    eprintln!(
+                                        "agm: skipped {} unrecognized agy quota bucket(s){ids}",
+                                        p.unknown
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    eprintln!("agm: could not read agy quota ({name}): {e:#}")
+                                }
+                            },
+                            "codex" => match agmag::codex_quota::fetch_usage_for_account(&account)
+                                .and_then(|out| {
+                                    agmag::codex_quota::record_usage_for_account(
+                                        &store, &out, now, &name,
+                                    )
+                                }) {
+                                Ok(_) => {}
+                                Err(e) => {
+                                    eprintln!("agm: could not read codex quota ({name}): {e:#}")
+                                }
+                            },
+                            "opencode" if name == DEFAULT_ACCOUNT => {
+                                match agmag::opencode_quota::fetch_usage().and_then(|out| {
+                                    agmag::opencode_quota::record_usage(&store, &out, now)
+                                }) {
+                                    Ok(p) if p.unknown > 0 => eprintln!(
+                                        "agm: skipped {} unrecognized opencode-go quota meter(s)",
+                                        p.unknown
+                                    ),
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        eprintln!("agm: could not read opencode-go quota: {e:#}")
+                                    }
+                                }
+                            }
+
+                            _ => {}
+                        }
                     }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("agm: could not read agy quota: {e:#}"),
-                }
-                match agmag::codex_quota::fetch_usage()
-                    .and_then(|out| agmag::codex_quota::record_usage(&store, &out, now))
-                {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("agm: could not read codex quota: {e:#}"),
-                }
-                match agmag::opencode_quota::fetch_usage()
-                    .and_then(|out| agmag::opencode_quota::record_usage(&store, &out, now))
-                {
-                    Ok(p) if p.unknown > 0 => eprintln!(
-                        "agm: skipped {} unrecognized opencode-go quota meter(s)",
-                        p.unknown
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("agm: could not read opencode-go quota: {e:#}"),
                 }
             }
-            let cfg_loaded = cfg()?;
             let now_s = now / 1000;
             // Read the visible and hidden lists from the same SQLite snapshot.
             let snapshot = store.conn().unchecked_transaction()?;
-            let rows = report::quota_with_config(&store, &cfg_loaded, now_s)?;
+            let mut rows = report::quota_with_config(&store, &cfg_loaded, now_s)?;
+            if let Some(name) = filter.as_deref() {
+                rows.retain(|r| Config::split_account_provider(&r.provider).1 == name);
+            }
             let footer = if json {
                 None
             } else {
-                quota_footer(&store, &cfg_loaded, now_s)?
+                quota_footer(&store, &cfg_loaded, now_s, filter.as_deref())?
             };
             snapshot.commit()?;
             emit(json, &rows, || {
@@ -1802,36 +1898,99 @@ fn parse_local_date_ms(s: &str, conn: &rusqlite::Connection) -> Result<i64> {
 
 /// Quét log Codex/Claude/agy (theo tệp) và OpenCode (theo CSDL). Một nguồn lỗi không làm hỏng nguồn khác.
 /// Chỉ tiến mốc `covered_since` cho từng nguồn tệp khi nguồn đó quét xong với `skipped == 0`.
-fn scan(store: &Store, since_ms: i64) -> Result<agmag::ingest::IngestStats> {
+fn scan(store: &Store, cfg: &Config, since_ms: i64) -> Result<agmag::ingest::IngestStats> {
+    scan_accounts(store, &cfg.effective_accounts(), since_ms)
+}
+
+fn scan_accounts(
+    store: &Store,
+    accounts: &std::collections::BTreeMap<String, agmag::config::AccountCfg>,
+    since_ms: i64,
+) -> Result<agmag::ingest::IngestStats> {
     let r = roots();
     let mut stats = agmag::ingest::IngestStats::default();
-    for (src_name, src, root) in [
-        ("codex", Source::Codex, &r.codex),
-        ("claude", Source::Claude, &r.claude),
-    ] {
-        let s = ingest_source(store, src, root, since_ms)?;
-        if s.skipped == 0 {
-            store.update_covered_since(src_name, since_ms)?;
-        }
-        stats.add(&s);
-    }
-    match agmag::opencode::ingest_opencode(store, &agmag::opencode::default_db()) {
-        Ok(oc) => stats.add(&oc),
-        Err(err) => {
-            eprintln!("agm: skipped opencode.db: {err:#}");
-            stats.skipped += 1;
-        }
-    }
-    match agmag::agy::ingest_agy(store, &agmag::agy::default_dir(), since_ms) {
-        Ok(ag) => {
-            if ag.skipped == 0 {
-                store.update_covered_since("agy", since_ms)?;
+    for (name, account) in accounts {
+        let wsl = account.env == AccountEnv::Wsl;
+        let distro = account.distro.as_deref().unwrap_or_default();
+        let (codex, agy) = if wsl {
+            let home = match account
+                .home
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(|| wsl::detect_wsl_home(distro))
+            {
+                Ok(home) => home,
+                Err(err) => {
+                    eprintln!("agm: skipped {name}: {err:#}");
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            (
+                wsl::resolve_wsl_codex_root(distro, &home, account.codex_dir.as_deref()),
+                wsl::resolve_wsl_agy_root(distro, &home, account.agy_dir.as_deref()),
+            )
+        } else {
+            (
+                Some(
+                    account
+                        .codex_dir
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| r.codex.clone()),
+                ),
+                Some(
+                    account
+                        .agy_dir
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(agmag::agy::default_dir),
+                ),
+            )
+        };
+        for tool in &account.tools {
+            let provider = Config::provider_for_account(tool, name);
+            let root = match tool.as_str() {
+                "codex" => codex.as_deref(),
+                "agy" => agy.as_deref(),
+                "claude" if name == DEFAULT_ACCOUNT => Some(r.claude.as_path()),
+                "opencode" if name == DEFAULT_ACCOUNT => {
+                    match agmag::opencode::ingest_opencode(store, &agmag::opencode::default_db()) {
+                        Ok(oc) => stats.add(&oc),
+                        Err(err) => {
+                            eprintln!("agm: skipped opencode.db: {err:#}");
+                            stats.skipped += 1;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(root) = root.filter(|p| !wsl || p.is_dir()) else {
+                eprintln!("agm: skipped {provider}: unavailable log directory");
+                stats.skipped += 1;
+                continue;
+            };
+            let result = match tool.as_str() {
+                "agy" => {
+                    agmag::agy::ingest_agy_for_account(store, root, since_ms, name, account.env)
+                }
+                "codex" => ingest_source_for_account(store, Source::Codex, root, since_ms, name),
+                _ => ingest_source_for_account(store, Source::Claude, root, since_ms, name),
+            };
+            match result {
+                Ok(part) => {
+                    if part.skipped == 0 {
+                        store.update_covered_since(&provider, since_ms)?;
+                    }
+                    stats.add(&part);
+                }
+                Err(err) if wsl || tool == "agy" => {
+                    eprintln!("agm: skipped {provider}: {err:#}");
+                    stats.skipped += 1;
+                }
+                Err(err) => return Err(err),
             }
-            stats.add(&ag);
-        }
-        Err(err) => {
-            eprintln!("agm: skipped agy: {err:#}");
-            stats.skipped += 1;
         }
     }
     Ok(stats)
@@ -1839,11 +1998,12 @@ fn scan(store: &Store, since_ms: i64) -> Result<agmag::ingest::IngestStats> {
 
 fn print_terminals(rows: &[agmag::store::TerminalRow]) {
     let mut t = table(&[
-        "terminal", "name", "agent", "status", "task", "role", "session", "where",
+        "terminal", "account", "name", "agent", "status", "task", "role", "session", "where",
     ]);
     for r in rows {
         t.add_row(vec![
             r.address.clone(),
+            r.account().to_owned(),
             r.name.clone().unwrap_or_default(),
             r.app.clone().unwrap_or_else(|| "?".into()),
             format!(
@@ -1944,14 +2104,28 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         Ok((store, cfg))
     })?;
     // Hạn mức agy: gọi `agy --print /usage` thưa và trên luồng riêng; lỗi chỉ cảnh báo.
-    let mut agy_quota = agmag::agy_quota::AgyQuotaPoller::new(
-        cfg.policy.agy_quota_poll_min,
-        std::sync::Arc::new(agmag::agy_quota::fetch_usage),
-    );
-    let mut codex_quota = agmag::codex_quota::CodexQuotaPoller::new(
-        cfg.policy.codex_quota_poll_min,
-        std::sync::Arc::new(agmag::codex_quota::fetch_usage),
-    );
+    let mut agy_quota = Vec::new();
+    let mut codex_quota = Vec::new();
+    let mut opencode_enabled = false;
+    for (name, account) in cfg.effective_accounts() {
+        for tool in &account.tools {
+            let acct = account.clone();
+            match tool.as_str() {
+                "agy" => agy_quota.push(agmag::agy_quota::AgyQuotaPoller::new_for_account(
+                    cfg.policy.agy_quota_poll_min,
+                    name.clone(),
+                    std::sync::Arc::new(move || agmag::agy_quota::fetch_usage_for_account(&acct)),
+                )),
+                "codex" => codex_quota.push(agmag::codex_quota::CodexQuotaPoller::new_for_account(
+                    cfg.policy.codex_quota_poll_min,
+                    name.clone(),
+                    std::sync::Arc::new(move || agmag::codex_quota::fetch_usage_for_account(&acct)),
+                )),
+                "opencode" if name == DEFAULT_ACCOUNT => opencode_enabled = true,
+                _ => {}
+            }
+        }
+    }
     let mut opencode_quota = agmag::opencode_quota::OpenCodeQuotaPoller::new(
         cfg.policy.opencode_quota_poll_min,
         std::sync::Arc::new(agmag::opencode_quota::fetch_usage),
@@ -1961,10 +2135,17 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         &cfg,
         interval,
         |s| {
-            scan(s, now_ms() - SCAN_DAYS * DAY_MS)?;
-            agy_quota.tick(s, now_ms())?;
-            codex_quota.tick(s, now_ms())?;
-            opencode_quota.tick(s, now_ms())
+            scan(s, &cfg, now_ms() - SCAN_DAYS * DAY_MS)?;
+            for poller in &mut agy_quota {
+                poller.tick(s, now_ms())?;
+            }
+            for poller in &mut codex_quota {
+                poller.tick(s, now_ms())?;
+            }
+            if opencode_enabled {
+                opencode_quota.tick(s, now_ms())?;
+            }
+            Ok(())
         },
         || daemon_ctl::stop_requested(&paths),
     )
@@ -2060,6 +2241,7 @@ pub(crate) fn hhmm(ts_ms: i64) -> String {
 
 fn print_sessions(rows: &[report::SessionRow]) {
     let mut t = table(&[
+        "account",
         "source",
         "session",
         "model",
@@ -2071,6 +2253,7 @@ fn print_sessions(rows: &[report::SessionRow]) {
     ]);
     for r in rows {
         t.add_row(vec![
+            r.account.clone(),
             r.source.as_str().to_string(),
             r.session_id
                 .as_deref()
@@ -2097,6 +2280,7 @@ same usage would cost on the API. ≥ = some tokens have no known price; ? = no 
 
 fn print_cost(rows: &[report::CostRow], by: GroupBy) {
     let key = match by {
+        GroupBy::Account => "account",
         GroupBy::Model => "model",
         GroupBy::Day => "day (local)",
         GroupBy::Month => "month (local)",
@@ -2329,8 +2513,16 @@ fn quota_table(rows: &[report::QuotaRow], now_s: i64) -> Table {
     t
 }
 
-fn quota_footer(store: &Store, cfg: &Config, now_s: i64) -> Result<Option<String>> {
-    let hidden = report::retired_quota(store, cfg, now_s)?;
+fn quota_footer(
+    store: &Store,
+    cfg: &Config,
+    now_s: i64,
+    account: Option<&str>,
+) -> Result<Option<String>> {
+    let mut hidden = report::retired_quota(store, cfg, now_s)?;
+    if let Some(name) = account {
+        hidden.retain(|row| Config::split_account_provider(&row.provider).1 == name);
+    }
     if hidden.is_empty() {
         return Ok(None);
     }
@@ -2461,7 +2653,7 @@ mod tests {
             }],
         })?;
         assert_eq!(
-            quota_footer(&store, &cfg, now_s)?.as_deref(),
+            quota_footer(&store, &cfg, now_s, None)?.as_deref(),
             Some(
                 "hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>"
             )

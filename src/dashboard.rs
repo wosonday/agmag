@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::actions::{KINDS, LEGACY_KINDS, canonical_kind, kind_to_english};
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_ACCOUNT};
 use crate::policy::{budget_value, enabled, session_context_pct};
 use crate::report::{QuotaRow, UsageBucket, UsageSummary, spark_bar, usage_summary};
 use crate::runs::{STALE_AFTER_MS, run_party};
@@ -39,6 +39,8 @@ pub struct TermView {
     pub address: String,
     pub name: String,
     pub app: String,
+    /// Account environment (`win` default, or e.g. `wsl` from terminal label `agm.account`).
+    pub account: String,
     pub status: String,
     pub task: String,
     /// Model of the linked session ("" when unknown), without an effort suffix.
@@ -382,10 +384,12 @@ pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
         if t.handoff_state == "handed_off" {
             status.push_str(" [HANDED OFF]");
         }
+        let account = t.account().to_owned();
         terminals.push(TermView {
             address: t.address,
             name: t.name.unwrap_or_default(),
             app: t.app.unwrap_or_else(|| "?".into()),
+            account,
             status,
             task: t.task.unwrap_or_default(),
             model,
@@ -520,21 +524,66 @@ pub(crate) fn section(icon: &str, title: &str, width: usize) -> String {
     format!("{CYAN}── {BOLD_CYAN}{icon} {clean_title}{RESET} {GRAY}{line}{RESET}\n")
 }
 
-fn terminals_table(width: usize) -> Table {
+fn terminals_table(width: usize, terminals: &[TermView]) -> (Table, bool) {
+    let show_account = terminals.iter().any(|v| v.account != DEFAULT_ACCOUNT);
     let mut t = Table::new();
     t.load_style(UTF8_FULL_CONDENSED)
         .set_content_arrangement(ContentArrangement::Dynamic)
         .enforce_styling()
         .set_width(width.saturating_sub(1) as u16);
+    let mut headers = vec!["name"];
+    if show_account {
+        headers.push("acct");
+    }
+    headers.extend([
+        "agent", "model", "effort", "where", "task", "tokens", "ctx", "last msg", "status",
+    ]);
     t.set_header(
-        [
-            "name", "agent", "model", "effort", "where", "task", "tokens", "ctx", "last msg",
-            "status",
-        ]
-        .into_iter()
-        .map(|h| Cell::new(h).fg(Color::Cyan).add_attribute(Attribute::Bold)),
+        headers
+            .into_iter()
+            .map(|h| Cell::new(h).fg(Color::Cyan).add_attribute(Attribute::Bold)),
     );
-    t
+    (t, show_account)
+}
+
+const ACCT_CELLS: usize = 12;
+
+pub(crate) fn account_label(account: &str) -> String {
+    let clean = sanitize_one_line(account);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        DEFAULT_ACCOUNT.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn account_cell(account: &str) -> Cell {
+    let label = one_line(&account_label(account), ACCT_CELLS);
+    if label == DEFAULT_ACCOUNT {
+        Cell::new(label).fg(Color::DarkGrey)
+    } else {
+        Cell::new(label)
+            .fg(Color::Magenta)
+            .add_attribute(Attribute::Bold)
+    }
+}
+
+fn paint_quota_provider(provider: &str, width: usize) -> String {
+    let prov = one_line(provider, width);
+    let pad = " ".repeat(width.saturating_sub(prov.width()));
+    if let Some((base, account)) = prov.split_once('@')
+        && !base.is_empty()
+        && !account.is_empty()
+    {
+        format!(
+            "{}{}{pad}",
+            paint(WHITE, base),
+            paint(BRIGHT_MAGENTA, &format!("@{account}")),
+        )
+    } else {
+        paint(WHITE, &format!("{prov}{pad}"))
+    }
 }
 
 fn app_cell(app: &str) -> Cell {
@@ -1511,6 +1560,22 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                     out += &format!("{}\n", paint(GRAY, &l));
                 }
             }
+            // 11 cols fits local `opencode-go` at 60 cols; widen up to 24 at >=80 cols so `@wsl`
+            // and other account-suffixed providers stay intact without truncation.
+            let prov_cap = if max_w >= 79 {
+                24
+            } else if max_w >= 65 {
+                16
+            } else {
+                11
+            };
+            let prov_w = s
+                .quota
+                .iter()
+                .map(|q| sanitize_one_line(&q.provider).width())
+                .max()
+                .unwrap_or(11)
+                .clamp(11, prov_cap);
             for q in &s.quota {
                 let win = if q.window_minutes == 43200 {
                     "mo".to_string()
@@ -1528,8 +1593,7 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         &format!("resets in {}h{:02}m", left / 3600, left % 3600 / 60),
                     )
                 };
-                // 11 cột: đủ cho `opencode-go`; vẫn gọn ở 60 cột.
-                let prov = one_line(&q.provider, 11);
+                let prov_col = paint_quota_provider(&q.provider, prov_w);
                 let empty_bar = paint(GRAY, "░░░░░░░░░░");
                 let limited_tag = if q.limited {
                     format!(" {}", paint(BRIGHT_RED, "limited"))
@@ -1539,8 +1603,7 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                 if q.stale {
                     let age = format_age_s(q.observed_age_s);
                     out += &format!(
-                        "  {} {}  {} {}{limited_tag}  {reset}\n",
-                        paint(WHITE, &pad_cells(&prov, 11)),
+                        "  {prov_col} {}  {} {}{limited_tag}  {reset}\n",
                         paint(CYAN, &format!("{:>3}", win)),
                         empty_bar,
                         paint(GRAY, &format!("stale · seen {age} ago")),
@@ -1550,15 +1613,13 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                     let col = pct_color(100.0 - q.left_percent);
                     let pct_str = paint(col, &format!("{:>3.0}% left", q.left_percent));
                     out += &format!(
-                        "  {} {}  {} {pct_str}{limited_tag}  {reset}\n",
-                        paint(WHITE, &pad_cells(&prov, 11)),
+                        "  {prov_col} {}  {} {pct_str}{limited_tag}  {reset}\n",
                         paint(CYAN, &format!("{:>3}", win)),
                         colored_bar(q.left_percent, col),
                     );
                 } else {
                     out += &format!(
-                        "  {} {}  {} {}{limited_tag}  {reset}\n",
-                        paint(WHITE, &pad_cells(&prov, 11)),
+                        "  {prov_col} {}  {} {}{limited_tag}  {reset}\n",
                         paint(CYAN, &format!("{:>3}", win)),
                         empty_bar,
                         paint(GRAY, "   ?"),
@@ -1685,7 +1746,7 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
             if s.terminals.is_empty() {
                 out += &format!("  {}\n", paint(GRAY, "(no active terminals)"));
             } else {
-                let mut t = terminals_table(width);
+                let (mut t, show_account) = terminals_table(width, &s.terminals);
                 for v in &s.terminals {
                     // Like `hc`: a colored dot for the state, then the terminal name (address when unnamed).
                     let name_clean = sanitize_one_line(&v.name);
@@ -1720,8 +1781,11 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         None => Cell::new("?").fg(Color::DarkGrey),
                     }
                     .set_alignment(CellAlignment::Right);
-                    t.add_row(vec![
-                        name_cell,
+                    let mut row = vec![name_cell];
+                    if show_account {
+                        row.push(account_cell(&v.account));
+                    }
+                    row.extend([
                         app_cell(&v.app),
                         dash_or(&v.model, Color::White),
                         effort_cell(&v.effort),
@@ -1735,6 +1799,7 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
                         last_msg_cell(v.last_msg.as_ref()),
                         status_cell(&v.status),
                     ]);
+                    t.add_row(row);
                 }
                 out += &format!("{t}\n");
             }

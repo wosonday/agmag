@@ -99,6 +99,7 @@ fn fallback_child() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = TemplateHc::default();
     let mut req = SpawnReq {
+        account: None,
         template: "auditor".into(),
         task: "probe".into(),
         role: "probe".into(),

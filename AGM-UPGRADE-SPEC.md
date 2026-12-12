@@ -1,5 +1,9 @@
 # Đặc tả nâng cấp `agm` (`agmag` v0.2.0 → v0.7.0): MCP Server + Durable Workflow Engine
 
+> **Cập nhật 12/12/2026 · AGM 0.12.0 đang phát triển**
+>
+> [Đặc tả Windows và WSL](docs/superpowers/specs/2026-12-12-agm-0.12.0-windows-wsl-design.md) · [Kế hoạch A1–A6 và tiêu chí nghiệm thu](docs/superpowers/plans/2026-12-12-agm-0.12.0-plan.md). Các giai đoạn bên dưới lưu lại thiết kế từ 0.2 đến 0.8.
+
 **Ngày:** 2026-11-22 · **Trạng thái:** Phase 1 (`agm mcp` + `agm branch`) đã triển khai thành `agm 0.4.0` ([docs/AGM-0.4.0-GUIDE.md](docs/AGM-0.4.0-GUIDE.md)); Phase 2 đã triển khai thành `agm 0.6.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase2-workflow-design.md)); Phase 3 đã triển khai thành `agm 0.7.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase3-skills-mcp-design.md), các mục Phase 3b được liệt kê trong thiết kế đó); Phase 4 (các mục Phase 2b/3b) đã phát hành thành `agm 0.8.0` ([thiết kế](docs/superpowers/specs/2026-11-30-agm-phase4-design.md)).
 
 **Đã hoãn:** Phase 2b — gate shell chọn được (`pwsh`), tự cập nhật `BRANCHES.md` khi `ready`, chạy lại gate sau docs, FTS5, tự resume `paused`. Phase 3b — skill vận hành built-in (`agm-*`), percent-decoding URI `skill://`, `resources/subscribe`/`listChanged`, suy ra provider từ `command:`, MCP `prompts`, chặn provider cho phiên kế nhiệm Claude/Codex. Chi tiết ở hai thiết kế 2026-11-30.

@@ -98,6 +98,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Spawn a new terminal from a template for a task (respects max_workers and the task budget).",
             json!({
                 "template": {"type": "string"},
+                "account": {"type": "string"},
                 "task": {"type": "string"},
                 "role": {"type": "string"},
                 "name": {"type": "string"},
@@ -280,6 +281,7 @@ fn call_tool(ctx: &McpCtx, name: &str, args: &Value) -> Result<Value, ToolError>
         }
         "agm_spawn" => {
             let req = crate::actions::SpawnReq {
+                account: opt_str(args, "account")?.map(String::from),
                 template: req_str(args, "template")?.into(),
                 task: req_str(args, "task")?.into(),
                 role: opt_str(args, "role")?.unwrap_or("worker").into(),

@@ -12,6 +12,7 @@ use crate::store::Store;
 
 #[derive(Debug, Serialize)]
 pub struct SessionRow {
+    pub account: String,
     pub source: Source,
     pub session_id: Option<String>,
     pub path: String,
@@ -27,6 +28,7 @@ pub struct SessionRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum GroupBy {
+    Account,
     Model,
     Day,
     Month,
@@ -170,7 +172,7 @@ pub fn sessions(store: &Store, cfg: &Config, since_ms: i64) -> Result<Vec<Sessio
                 s.unknown_lines, s.bad_lines,
                 (SELECT COUNT(*) FROM turns t WHERE t.session = s.id),
                 (SELECT COUNT(*) FROM usage u WHERE u.session = s.id),
-                {USAGE_SUMS}
+                s.account, {USAGE_SUMS}
          FROM sessions s LEFT JOIN usage u ON u.session = s.id
          WHERE COALESCE(s.last_ms, 0) >= ?1
          GROUP BY s.id
@@ -191,7 +193,8 @@ pub fn sessions(store: &Store, cfg: &Config, since_ms: i64) -> Result<Vec<Sessio
             r.get::<_, i64>(9)?,
             r.get::<_, i64>(10)?,
             r.get::<_, i64>(11)?,
-            usage_at(r, 12)?,
+            r.get::<_, String>(12)?,
+            usage_at(r, 13)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -209,6 +212,7 @@ pub fn sessions(store: &Store, cfg: &Config, since_ms: i64) -> Result<Vec<Sessio
             bad,
             turns,
             usages,
+            account,
             usage,
         ) = row?;
         let source = source_from(&source)?;
@@ -225,6 +229,7 @@ pub fn sessions(store: &Store, cfg: &Config, since_ms: i64) -> Result<Vec<Sessio
             None
         };
         out.push(SessionRow {
+            account,
             source,
             session_id,
             path,
@@ -497,30 +502,37 @@ pub fn cost_with_offset(
     since_ms: i64,
     offset_at: &mut dyn FnMut(i64) -> i64,
 ) -> Result<Vec<CostRow>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT u.model, u.ts_ms, s.source, s.cwd,
+    // Only decode the grouping column requested, especially for sessions with long paths.
+    let column = match by {
+        GroupBy::Source => "s.source",
+        GroupBy::Cwd => "s.cwd",
+        GroupBy::Account => "s.account",
+        _ => "NULL",
+    };
+    let mut stmt = store.conn().prepare(&format!(
+        "SELECT u.model, u.ts_ms, {column},
                 u.input_uncached, u.cache_read, u.cache_write, u.output, u.reasoning
          FROM usage u JOIN sessions s ON s.id = u.session
-         WHERE u.ts_ms >= ?1",
-    )?;
+         WHERE u.ts_ms >= ?1"
+    ))?;
     let rows = stmt.query_map(params![since_ms], |r| {
         Ok((
             r.get::<_, Option<String>>(0)?,
             r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            usage_at(r, 4)?,
+            r.get::<_, Option<String>>(2)?,
+            usage_at(r, 3)?,
         ))
     })?;
     let mut groups: BTreeMap<String, CostAcc> = BTreeMap::new();
     for row in rows {
-        let (model, ts_ms, source, cwd, usage) = row?;
+        let (model, ts_ms, group, usage) = row?;
         let key = match by {
             GroupBy::Model => model.clone().unwrap_or_else(|| "?".into()),
             GroupBy::Day => local_day_key(ts_ms, offset_at),
             GroupBy::Month => local_month_key(ts_ms, offset_at),
-            GroupBy::Source => source,
-            GroupBy::Cwd => cwd.unwrap_or_else(|| "?".into()),
+            GroupBy::Source | GroupBy::Account | GroupBy::Cwd => {
+                group.unwrap_or_else(|| "?".into())
+            }
         };
         let (billing, row_cost, row_value) = price_row(cfg, model.as_deref(), &usage);
         groups
@@ -632,7 +644,7 @@ pub fn usage_summary_with_offset(
         .collect();
 
     let (covered_since_ms, incomplete_coverage) =
-        coverage_status(store, bounds.four_months_start_ms)?;
+        coverage_status_with_config(store, cfg, bounds.four_months_start_ms)?;
     Ok(UsageSummary {
         now_ms,
         offset_label: bounds.offset_label,
@@ -649,17 +661,31 @@ pub fn usage_summary_with_offset(
 
 /// Kiểm tra độ phủ log tệp (`codex`, `claude`, `agy`); `opencode` đọc CSDL nên luôn đủ.
 pub fn coverage_status(store: &Store, required_since_ms: i64) -> Result<(Option<i64>, bool)> {
+    coverage_status_with_config(store, &Config::builtin(), required_since_ms)
+}
+
+pub fn coverage_status_with_config(
+    store: &Store,
+    cfg: &Config,
+    required_since_ms: i64,
+) -> Result<(Option<i64>, bool)> {
     let mut max_covered: Option<i64> = None;
     let mut incomplete = false;
-    for src in ["codex", "claude", "agy"] {
-        match store.covered_since(src)? {
-            Some(c) => {
-                if c > required_since_ms {
-                    incomplete = true;
-                }
-                max_covered = Some(max_covered.map_or(c, |m| m.max(c)));
+    for (name, account) in cfg.effective_accounts() {
+        for tool in account.tools {
+            if tool == "opencode" || (tool == "claude" && name != crate::config::DEFAULT_ACCOUNT) {
+                continue;
             }
-            None => incomplete = true,
+            let src = Config::provider_for_account(&tool, &name);
+            match store.covered_since(&src)? {
+                Some(c) => {
+                    if c > required_since_ms {
+                        incomplete = true;
+                    }
+                    max_covered = Some(max_covered.map_or(c, |m| m.max(c)));
+                }
+                None => incomplete = true,
+            }
         }
     }
     Ok((max_covered, incomplete))
@@ -795,6 +821,7 @@ fn package_has_usage_after(
     provider: &str,
     observed_ms: i64,
 ) -> bool {
+    let (provider, account) = crate::config::Config::split_account_provider(provider);
     let is_codex = provider == "codex";
     let is_claude = provider == "claude";
     let is_opencode_go = provider == "opencode-go";
@@ -802,12 +829,12 @@ fn package_has_usage_after(
         return false;
     }
     let mut stmt = match store.conn().prepare(
-        "SELECT s.source, u.model, u.ts_ms FROM usage u JOIN sessions s ON s.id = u.session WHERE u.ts_ms > ?1",
+        "SELECT s.source, u.model FROM usage u JOIN sessions s ON s.id = u.session WHERE u.ts_ms > ?1 AND s.account = ?2",
     ) {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let rows = stmt.query_map([observed_ms], |r| {
+    let rows = stmt.query_map(rusqlite::params![observed_ms, account], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     });
     let Ok(rows) = rows else { return false };

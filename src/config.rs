@@ -119,14 +119,118 @@ impl SkillsCfg {
     }
 }
 
+/// Account used when none is configured, and the local Windows environment.
+pub const DEFAULT_ACCOUNT: &str = "win";
+
+/// Tools an account may declare (`[accounts.<name>].tools`).
+const ACCOUNT_TOOLS: [&str; 4] = ["agy", "codex", "claude", "opencode"];
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountEnv {
+    Windows,
+    Wsl,
+}
+
+fn default_account_tools() -> Vec<String> {
+    ACCOUNT_TOOLS.iter().map(|tool| tool.to_string()).collect()
+}
+
+/// One spawn environment (a local Windows account or a WSL distro) (`[accounts.<name>]`).
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccountCfg {
+    pub env: AccountEnv,
+    #[serde(default)]
+    pub distro: Option<String>,
+    #[serde(default)]
+    pub home: Option<String>,
+    #[serde(default)]
+    pub agy_dir: Option<String>,
+    #[serde(default)]
+    pub codex_dir: Option<String>,
+    #[serde(default = "default_account_tools")]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn valid_account_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn validate_accounts(accounts: &BTreeMap<String, AccountCfg>) -> Result<()> {
+    for (name, account) in accounts {
+        if !valid_account_name(name) {
+            anyhow::bail!(
+                "accounts.{name}: names must be 1-32 chars of [a-z0-9-], starting with a letter or digit"
+            );
+        }
+        if account.tools.is_empty() {
+            anyhow::bail!("accounts.{name}.tools must not be empty");
+        }
+        for (index, tool) in account.tools.iter().enumerate() {
+            if !ACCOUNT_TOOLS.contains(&tool.as_str()) {
+                anyhow::bail!("accounts.{name}.tools: unknown tool {tool:?}");
+            }
+            if account.tools[..index].contains(tool) {
+                anyhow::bail!("accounts.{name}.tools: duplicate tool {tool:?}");
+            }
+        }
+        match account.env {
+            AccountEnv::Windows => {
+                if account.distro.is_some() {
+                    anyhow::bail!("accounts.{name}.distro must not be set when env = \"windows\"");
+                }
+            }
+            AccountEnv::Wsl => {
+                anyhow::ensure!(
+                    name != DEFAULT_ACCOUNT,
+                    "accounts.win is reserved for local tools"
+                );
+                let distro = account.distro.as_deref().unwrap_or_default();
+                if distro.is_empty() {
+                    anyhow::bail!("accounts.{name}.distro is required when env = \"wsl\"");
+                }
+                if !crate::wsl::valid_distro(distro) {
+                    anyhow::bail!("accounts.{name}.distro = {distro:?} contains unsafe characters");
+                }
+                if let Some(home) = &account.home
+                    && !crate::wsl::safe_linux_path(home)
+                {
+                    anyhow::bail!(
+                        "accounts.{name}.home = {home:?} must be an absolute Linux path without '..' or control characters"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Template → quota-provider mapping used by the provider hard block (`[templates."<name>"]`).
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TemplateCfg {
     pub provider: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
-fn validate_templates(templates: &BTreeMap<String, TemplateCfg>) -> Result<()> {
+fn validate_templates(
+    templates: &BTreeMap<String, TemplateCfg>,
+    accounts: &BTreeMap<String, AccountCfg>,
+) -> Result<()> {
     for (name, template) in templates {
         if let Some(provider) = &template.provider
             && (provider.trim().is_empty() || provider.chars().any(char::is_whitespace))
@@ -134,6 +238,16 @@ fn validate_templates(templates: &BTreeMap<String, TemplateCfg>) -> Result<()> {
             anyhow::bail!(
                 "templates.{name}.provider = {provider:?} must be non-blank with no whitespace"
             );
+        }
+        if let Some(account) = &template.account {
+            if !valid_account_name(account) {
+                anyhow::bail!("templates.{name}.account = {account:?} is not a valid account name");
+            }
+            if account != DEFAULT_ACCOUNT && !accounts.contains_key(account) {
+                anyhow::bail!(
+                    "templates.{name}.account = {account:?} is not declared in [accounts]"
+                );
+            }
         }
     }
     Ok(())
@@ -175,6 +289,8 @@ pub struct Config {
     pub skills: SkillsCfg,
     #[serde(default)]
     pub templates: BTreeMap<String, TemplateCfg>,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccountCfg>,
     /// Danh mục model OpenCode (chỉ đọc, cache trong tiến trình). Không nằm trong providers.toml.
     #[serde(skip)]
     pub opencode_models: Option<crate::opencode_models::ModelCatalog>,
@@ -520,7 +636,9 @@ impl Config {
         cfg.skills
             .validate()
             .with_context(|| format!("Invalid [skills] in {}", path.display()))?;
-        validate_templates(&cfg.templates)
+        validate_accounts(&cfg.accounts)
+            .with_context(|| format!("Invalid [accounts] in {}", path.display()))?;
+        validate_templates(&cfg.templates, &cfg.accounts)
             .with_context(|| format!("Invalid [templates] in {}", path.display()))?;
         Ok(cfg)
     }
@@ -590,6 +708,41 @@ impl Config {
             Source::Claude => "claude",
             Source::OpenCode => "opencode",
             Source::Agy => "agy",
+        }
+    }
+
+    /// Configured accounts plus the implicit local `win` account (never overrides an explicit one).
+    pub fn effective_accounts(&self) -> BTreeMap<String, AccountCfg> {
+        let mut accounts = self.accounts.clone();
+        accounts
+            .entry(DEFAULT_ACCOUNT.to_string())
+            .or_insert_with(|| AccountCfg {
+                env: AccountEnv::Windows,
+                distro: None,
+                home: None,
+                agy_dir: None,
+                codex_dir: None,
+                tools: default_account_tools(),
+                label: None,
+                note: None,
+            });
+        accounts
+    }
+
+    /// Quota/model provider name for an account: the local account keeps the base name, others get `@<account>`.
+    pub fn provider_for_account(base_provider: &str, account: &str) -> String {
+        if account == DEFAULT_ACCOUNT {
+            base_provider.to_string()
+        } else {
+            format!("{base_provider}@{account}")
+        }
+    }
+
+    /// Inverse of [`Config::provider_for_account`]; malformed names fall back to the local account.
+    pub fn split_account_provider(provider: &str) -> (&str, &str) {
+        match provider.split_once('@') {
+            Some((base, account)) if !base.is_empty() && !account.is_empty() => (base, account),
+            _ => (provider, DEFAULT_ACCOUNT),
         }
     }
 }

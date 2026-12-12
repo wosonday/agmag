@@ -1206,6 +1206,7 @@ fn attempt_spawn(
         _ => bail!("unknown spawn role: {role}"),
     };
     let req = SpawnReq {
+        account: None,
         template: template.into(),
         task: run.task_id.clone(),
         role: role.into(),

@@ -204,6 +204,21 @@ pub fn spawn_blocked_by_provider(
     template: &str,
     now_ms: i64,
 ) -> Result<Option<String>> {
+    let account = cfg
+        .templates
+        .get(template)
+        .and_then(|t| t.account.as_deref())
+        .unwrap_or(crate::config::DEFAULT_ACCOUNT);
+    spawn_blocked_for_account(store, cfg, template, account, now_ms)
+}
+
+pub(crate) fn spawn_blocked_for_account(
+    store: &Store,
+    cfg: &Config,
+    template: &str,
+    account: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
     let Some(provider) = cfg
         .templates
         .get(template)
@@ -211,9 +226,10 @@ pub fn spawn_blocked_by_provider(
     else {
         return Ok(None);
     };
-    let mut reason = provider_budget_exceeded(store, cfg, provider, now_ms)?;
+    let provider = Config::provider_for_account(provider, account);
+    let mut reason = provider_budget_exceeded(store, cfg, &provider, now_ms)?;
     if reason.is_none() && cfg.policy.block_on_stale_quota {
-        reason = provider_quota_unknown(store, cfg, provider, now_ms)?;
+        reason = provider_quota_unknown(store, cfg, &provider, now_ms)?;
     }
     Ok(reason.map(|reason| format!("{reason} (template {template} is blocked)")))
 }

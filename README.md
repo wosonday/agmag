@@ -317,9 +317,9 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 
 | Command | Purpose |
 |---|---|
-| `agm quota [--refresh]` · `agm quota forget <provider>` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`). `forget` deletes every quota row of the provider plus its `quota_limited` and retired-warning flags, and is refused while a `provider:<p>:<minutes>` budget exists (run `agm budget rm` first) or when the provider has no rows (`no quota data for provider <p>`); user-only |
+| `agm quota [--account <name>] [--refresh]` · `agm quota forget <provider>` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`). `forget` deletes every quota row of the provider plus its `quota_limited` and retired-warning flags, and is refused while a `provider:<p>:<minutes>` budget exists (run `agm budget rm` first) or when the provider has no rows (`no quota data for provider <p>`); user-only |
 | `agm ls [--days N]` | Sessions: source, model, tokens, % context, warnings |
-| `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
+| `agm cost [--by model\|day\|month\|source\|cwd\|account] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits). `--grep` patterns of 3+ characters use the FTS5 trigram index and match case-insensitively across Unicode; shorter patterns use `LIKE` as before |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Scan Codex/Claude/agy/OpenCode logs now (view commands scan automatically) |
 | `agm daemon [--interval 10] [--replay <file>]` · `agm daemon --bg [--interval N]` · `agm daemon status` · `agm daemon stop [--timeout 30]` | Background: hc events, log scanning, terminal↔session matching, budgets, rotation (`--replay`: load events from a file, for debugging; takes no lock). `--bg`: detached daemon with stdout/stderr in `daemon.log`; `status`: running or not, plus a stale pid file; `stop`: graceful stop request, then a verified forced stop after the timeout. `stop` and `--bg` are user-only; `status` is read-only. See [section 4](#4-background-daemon-and-dashboard) |
@@ -331,7 +331,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 | `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Delete old messages and resolved inbox items (user only, `y` confirmation; keeps open inbox items and messages of running runs / active workflow tasks) |
 | `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Inbox; answer an agent's question; dismiss inbox item(s) |
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
-| `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
+| `agm spawn <template> --task <ID> [--account <name>] [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
 | `agm gate run --worktree WT --base REV --gates "CMD" [--shell S] [--entry REPO/SLUG] [--task ID]` | Manual-lane gate. Requires a clean worktree and a `--base` that is an ancestor of HEAD (HEAD itself is allowed). Checks the diff for lint bypasses and checks commit prefixes when enabled with `--task`. Then runs the `;`-separated gate commands. Exit 0 on pass, 1 on a guard/gate failure, 2 on a bad precondition. With `--entry` it upserts a lane receipt for HEAD (pass or fail) that `ready` can require; without it the guard and gate still run and nothing is stored. CLI only. Refuses headless runs (`AGM_RUN_ID` set) and terminals with role `worker` |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true`. Since 0.10.1 submit also checks the task file. `skills:` must be one CSV line. `work_type: mechanical` needs an empty `skills:`. `snc: S/N/C` (each 0–2) plus `touches_hotspot:` must not resolve to a tier above the submitted one (C = 2 or a hotspot needs `strong`). `phase:` must be a known phase. `files_allowed:` is a comma-separated list of repo-relative globs (`*`, `?`, `**`, `dir/`), stored in the database at submit; the gate then fails if the diff touches any path outside it except `.agents/`. All of these fields are optional; `[workflow].strict_brief = true` makes the 12 harness brief fields mandatory |
@@ -433,6 +433,33 @@ Since 0.10.3, rotation start is atomic: only one active rotation per source term
 `[policy].provider_wait_max_min` defaults to `0` (no deadline, today's behaviour). When it is on, a pending interactive rotation (`successor_blocked`), the `handoff_ready` precheck and a workflow run in `spawning` move to `needs_attention` with `provider blocked for more than N min: <reason>`. The clock starts at the first provider block in the row's current state or stage and is cleared by any state or stage change, so a block that lifts at the deadline proceeds normally; busy and worker-slot waits inside the same state still count. Resume as today (`agm workflow resume`, a new rotation request) — the cleared clock means it waits again instead of stopping on the first tick. No source session is ever killed or interrupted.
 
 ## 10. Configuration
+
+### Windows with WSL
+
+Run AGM on Windows. To include Agy and Codex sessions from Ubuntu-D, add this section to the Windows `~/.agmag/providers.toml` and restart the daemon if running.
+
+```toml
+[accounts.wsl]
+env = "wsl"
+distro = "Ubuntu-D"
+tools = ["agy", "codex"]
+```
+
+```powershell
+agm sys --check --json
+agm scan --days 1
+agm ls --json
+agm ps --json
+agm cost --by account --days 7
+agm quota --account wsl --refresh
+agm spawn codex --account wsl --task review --cwd D:\Project\agmag
+```
+
+`agm ls` and `agm ps` include `account` in text and JSON. The dashboard adds an `acct` column when a non-default terminal is present. Filtered quota refreshes scan and poll only the requested account. Use the complete provider name with `quota forget`. With WSL accounts configured, `sys --check --json` adds a `wsl` array with the distro, home, executable paths, log roots and warnings. A WSL warning alone does not cause the machine-busy exit code 7.
+
+AGM discovers the Linux home directory and supports Snap's Agy data directory. Optional overrides are `home`, `agy_dir` (the parent of `brain`) and `codex_dir` (the sessions directory). Give each account distinct log roots. Scans and quota refreshes can start the distro. Schema v15 assigns existing sessions to `win`. Use the same AGM build for the CLI and daemon.
+
+`--account` overrides `account` in `[templates.<name>]` and defaults to `win` when neither is set. For a template with `provider = "codex"`, use `provider:codex@wsl:10080` for the WSL weekly budget and `provider:codex:10080` for Windows. The `max_workers` limit applies across accounts.
 
 `~/.agmag/providers.toml` (no file → defaults from [assets/providers.default.toml](assets/providers.default.toml)):
 

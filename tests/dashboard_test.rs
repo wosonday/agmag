@@ -1578,3 +1578,151 @@ fn plain_hides_old_messages() -> anyhow::Result<()> {
     assert!(plain.contains("fresh-visible"), "{plain}");
     Ok(())
 }
+
+#[test]
+fn snapshot_reads_terminal_account_label_with_win_default() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    store.upsert_terminal(&TerminalRow {
+        address: "t1".into(),
+        app: Some("codex".into()),
+        cwd: Some(r"D:\Project\agmag".into()),
+        state: "live".into(),
+        ..Default::default()
+    })?;
+    let mut blank_labels = std::collections::BTreeMap::new();
+    blank_labels.insert("agm.account".to_string(), "   ".to_string());
+    store.upsert_terminal(&TerminalRow {
+        address: "t2".into(),
+        app: Some("codex".into()),
+        cwd: Some(r"D:\Project\agmag".into()),
+        labels: blank_labels,
+        state: "live".into(),
+        ..Default::default()
+    })?;
+    let mut wsl_labels = std::collections::BTreeMap::new();
+    wsl_labels.insert("agm.account".to_string(), "wsl".to_string());
+    store.upsert_terminal(&TerminalRow {
+        address: "t3".into(),
+        app: Some("codex".into()),
+        cwd: Some(r"D:\Project\agmag".into()),
+        labels: wsl_labels,
+        state: "live".into(),
+        ..Default::default()
+    })?;
+
+    let snap = snapshot(&store, &Config::builtin(), 1_000_000)?;
+    let acct = |addr: &str| {
+        snap.terminals
+            .iter()
+            .find(|t| t.address == addr)
+            .expect(addr)
+            .account
+            .as_str()
+    };
+    assert_eq!(acct("t1"), "win");
+    assert_eq!(acct("t2"), "win");
+    assert_eq!(acct("t3"), "wsl");
+    Ok(())
+}
+
+#[test]
+fn render_distinguishes_win_and_wsl_terminals_and_quota_at_80_and_110() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    for (provider, used) in [
+        ("codex", 22.0),
+        ("codex@wsl", 36.0),
+        ("agy-gemini", 10.0),
+        ("agy-gemini@wsl", 45.0),
+        ("agy-3p@wsl", 60.0),
+    ] {
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: 900_000,
+            windows: vec![QuotaWindow {
+                window_minutes: 300,
+                used_percent: used,
+                resets_at_s: 2_000,
+            }],
+        })?;
+    }
+    store.upsert_terminal(&TerminalRow {
+        address: "t1".into(),
+        app: Some("codex".into()),
+        cwd: Some(r"D:\Project\agmag".into()),
+        state: "live".into(),
+        status: Some("working".into()),
+        ..Default::default()
+    })?;
+    let mut wsl_labels = std::collections::BTreeMap::new();
+    wsl_labels.insert("agm.account".to_string(), "wsl".to_string());
+    store.upsert_terminal(&TerminalRow {
+        address: "t2".into(),
+        app: Some("codex".into()),
+        cwd: Some(r"D:\Project\agmag".into()),
+        labels: wsl_labels,
+        state: "live".into(),
+        status: Some("working".into()),
+        ..Default::default()
+    })?;
+    let win_sid = store.session_id_for_path(Source::Codex, "codex://win-1")?;
+    store.set_model(win_sid, "gpt-6.1-sol")?;
+    store.set_effort(win_sid, "high")?;
+    store.link_terminal("t1", win_sid, "manual")?;
+    let wsl_sid = store.session_id_for_path_in_account(Source::Codex, "codex://wsl-1", "wsl")?;
+    store.set_model(wsl_sid, "gpt-6.1-sol")?;
+    store.set_effort(wsl_sid, "high")?;
+    store.link_terminal("t2", wsl_sid, "manual")?;
+
+    let snap = snapshot(&store, &Config::builtin(), 1_000_000)?;
+    assert_eq!(snap.terminals.len(), 2);
+    for width in [80usize, 110usize] {
+        let raw = render_view(&snap, width, &[Section::Quota, Section::Terminals], None);
+        assert!(
+            raw.contains("\x1b[95m@wsl"),
+            "width {width}: @wsl quota suffix should be highlighted:\n{raw}"
+        );
+        let plain = strip_ansi(&raw);
+        for provider in [
+            "codex",
+            "codex@wsl",
+            "agy-gemini",
+            "agy-gemini@wsl",
+            "agy-3p@wsl",
+        ] {
+            assert!(
+                plain.contains(provider),
+                "width {width}: missing quota provider {provider:?}:\n{plain}"
+            );
+        }
+        assert!(
+            !plain.contains("agy-gemini…"),
+            "width {width}: agy-gemini@wsl was truncated:\n{plain}"
+        );
+        let header = plain
+            .lines()
+            .find(|l| l.contains("name") && l.contains("acct"))
+            .unwrap_or_else(|| panic!("width {width}: missing acct header:\n{plain}"));
+        assert!(
+            header.find("name") < header.find("acct"),
+            "width {width}: {header}"
+        );
+        let t1_row = plain
+            .lines()
+            .find(|l| l.contains("● t1"))
+            .unwrap_or_else(|| panic!("width {width}: missing t1 row:\n{plain}"));
+        let t2_row = plain
+            .lines()
+            .find(|l| l.contains("● t2"))
+            .unwrap_or_else(|| panic!("width {width}: missing t2 row:\n{plain}"));
+        assert!(t1_row.contains(" win "), "width {width}: {t1_row}");
+        assert!(t2_row.contains(" wsl "), "width {width}: {t2_row}");
+        for line in plain.lines() {
+            assert!(
+                line.width() < width,
+                "width {width}: line overflow ({} cells): {line}",
+                line.width()
+            );
+        }
+    }
+    Ok(())
+}

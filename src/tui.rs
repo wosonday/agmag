@@ -18,7 +18,7 @@ use agmag::dashboard::{
 use agmag::hc::HcCli;
 use agmag::project::{self, ProjectKey, RootCache};
 use agmag::project_render;
-use agmag::report::{compute_local_bounds, coverage_status, sqlite_offset_at};
+use agmag::report::{compute_local_bounds, coverage_status_with_config, sqlite_offset_at};
 use agmag::store::Store;
 
 use agmag::board::cmd::{NoteKind, Outcome};
@@ -197,7 +197,7 @@ fn start_backfill(
         compute_local_bounds(now0, cfg.policy.stats_months, &mut off)
     };
     if matches!(
-        coverage_status(store, bounds0.four_months_start_ms),
+        coverage_status_with_config(store, cfg, bounds0.four_months_start_ms),
         Ok((_, true))
     ) {
         let path_owned = db_path.to_path_buf();

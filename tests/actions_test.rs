@@ -509,6 +509,44 @@ fn spawn_precheck_refuses_blocked_template() -> Result<()> {
 }
 
 #[test]
+fn wsl_spawn_preserves_raw_args_and_rejects_unknown_account() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let hc = FakeHc::default();
+    let mut cfg = Config::builtin();
+    cfg.accounts.insert(
+        "wsl".into(),
+        toml::from_str("env='wsl'\ndistro='Ubuntu-D'")?,
+    );
+    let mut req = SpawnReq {
+        template: "codex".into(),
+        task: "test".into(),
+        role: "worker".into(),
+        cwd: Some(r"D:\Project\agmag".into()),
+        account: Some("ghost".into()),
+        text: vec!["hi & %PATH% $HOME ' |".into()],
+        ..Default::default()
+    };
+    assert!(actions::spawn(&store, &hc, &cfg, &req, 1).is_err());
+    assert!(hc.calls.borrow().is_empty());
+    req.account = Some("wsl".into());
+    actions::spawn(&store, &hc, &cfg, &req, 1)?;
+    let call = hc.calls.borrow()[0].clone();
+    for part in [
+        "wsl-exec",
+        "Ubuntu-D",
+        "/mnt/d/Project/agmag",
+        "agm.account",
+        "agm.app",
+        "codex",
+        "hi & %PATH% $HOME ' |",
+    ] {
+        assert!(call.contains(part), "{call}");
+    }
+    assert!(!call.contains("cmd.exe"));
+    Ok(())
+}
+
+#[test]
 fn spawn_sets_labels_name_and_records_terminal() -> Result<()> {
     let store = Store::open_in_memory()?;
     let hc = FakeHc::default();

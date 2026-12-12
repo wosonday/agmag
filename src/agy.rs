@@ -10,8 +10,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::ask::ask_workdir;
+use crate::config::{AccountEnv, DEFAULT_ACCOUNT};
 use crate::correlate::norm_cwd;
-use crate::ingest::{IngestStats, ingest_file, path_key};
+use crate::ingest::{IngestStats, ingest_file_for_account, path_key};
 use crate::model::Source;
 use crate::store::Store;
 
@@ -68,12 +69,22 @@ pub fn discover(root: &Path, since_ms: i64) -> Vec<(String, PathBuf)> {
 /// Quét các phiên `agy` gần đây.
 /// Bỏ qua phiên `agm ask` (đã ghi dạng `agy://...` hoặc chạy trong `ask_workdir()`) để tránh đếm trùng.
 pub fn ingest_agy(store: &Store, root: &Path, since_ms: i64) -> Result<IngestStats> {
+    ingest_agy_for_account(store, root, since_ms, DEFAULT_ACCOUNT, AccountEnv::Windows)
+}
+
+pub fn ingest_agy_for_account(
+    store: &Store,
+    root: &Path,
+    since_ms: i64,
+    account: &str,
+    env: AccountEnv,
+) -> Result<IngestStats> {
     let logs = discover(root, since_ms);
     let summaries = root.join("conversation_summaries.db");
     if logs.is_empty() && !summaries.exists() {
         return Ok(IngestStats::default());
     }
-    let cwds = load_cwds(&summaries);
+    let cwds = load_cwds(&summaries, env);
     // agy có thể ghi summary SAU dòng cuối của transcript: bổ sung cwd cho phiên đã quét mà transcript không
     // còn đổi (không lọt vào `discover` nữa), để vẫn ghép được với terminal.
     for (conv_id, cwd) in &cwds {
@@ -81,18 +92,19 @@ pub fn ingest_agy(store: &Store, root: &Path, since_ms: i64) -> Result<IngestSta
             // Chỉ phiên dạng tệp: phiên `agm ask` (`agy://…`) chạy trong thư mục tạm, không được thành ứng viên
             // ghép terminal theo cwd.
             "UPDATE sessions SET cwd = ?2
-             WHERE source = 'agy' AND session_id = ?1 AND cwd IS NULL AND path NOT LIKE 'agy://%'",
-            [conv_id, cwd],
+             WHERE source = 'agy' AND session_id = ?1 AND account = ?3 AND cwd IS NULL AND path NOT LIKE 'agy://%'",
+            [conv_id, cwd, account],
         )?;
     }
     let ask_cwd = norm_cwd(&ask_workdir().to_string_lossy());
     let mut total = IngestStats::default();
     for (conv_id, path) in logs {
         let cwd = cwds.get(&conv_id).map(String::as_str);
-        if cwd.is_some_and(|c| norm_cwd(c) == ask_cwd) || has_ask_session(store, &conv_id)? {
+        if cwd.is_some_and(|c| norm_cwd(c) == ask_cwd) || has_ask_session(store, &conv_id, account)?
+        {
             continue;
         }
-        let stats = match ingest_file(store, Source::Agy, &path) {
+        let stats = match ingest_file_for_account(store, Source::Agy, &path, account) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("agm: bỏ qua {}: {err:#}", path.display());
@@ -100,13 +112,13 @@ pub fn ingest_agy(store: &Store, root: &Path, since_ms: i64) -> Result<IngestSta
                 continue;
             }
         };
-        let sid = store.session_id_for_path(Source::Agy, &path_key(&path))?;
+        let sid = store.session_id_for_path_in_account(Source::Agy, &path_key(&path), account)?;
         store.set_session_identity(sid, &conv_id, cwd)?;
-        if has_ask_session(store, &conv_id)? {
+        if has_ask_session(store, &conv_id, account)? {
             let ask_path = format!("agy://{conv_id}");
             if let Ok(ask_sid) = store.conn().query_row(
-                "SELECT id FROM sessions WHERE source = 'agy' AND path = ?1",
-                [&ask_path],
+                "SELECT id FROM sessions WHERE source = 'agy' AND path = ?1 AND account = ?2",
+                [&ask_path, account],
                 |r| r.get::<_, i64>(0),
             ) {
                 store.dedupe_agy_ask_session(ask_sid, &conv_id)?;
@@ -122,18 +134,18 @@ pub fn ingest_agy(store: &Store, root: &Path, since_ms: i64) -> Result<IngestSta
     Ok(total)
 }
 
-fn has_ask_session(store: &Store, conv_id: &str) -> Result<bool> {
+fn has_ask_session(store: &Store, conv_id: &str, account: &str) -> Result<bool> {
     Ok(store.conn().query_row(
         // Chỉ phiên ask CÓ usage mới thay được transcript; ask thiếu `usage` thì transcript là nguồn duy nhất.
         "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.source = 'agy' AND s.session_id = ?1 AND s.path LIKE 'agy://%'
-                       AND EXISTS (SELECT 1 FROM usage u WHERE u.session = s.id))",
-        [conv_id],
+                       AND s.account = ?2 AND EXISTS (SELECT 1 FROM usage u WHERE u.session = s.id))",
+        [conv_id,account],
         |r| r.get(0),
     )?)
 }
 
-fn load_cwds(db: &Path) -> HashMap<String, String> {
-    match try_load_cwds(db) {
+fn load_cwds(db: &Path, env: AccountEnv) -> HashMap<String, String> {
+    match try_load_cwds(db, env) {
         Ok(map) => map,
         Err(err) => {
             eprintln!("agm: cảnh báo đọc {}: {err:#}", db.display());
@@ -142,10 +154,23 @@ fn load_cwds(db: &Path) -> HashMap<String, String> {
     }
 }
 
-fn try_load_cwds(db: &Path) -> Result<HashMap<String, String>> {
+fn try_load_cwds(db: &Path, env: AccountEnv) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
     if !db.exists() {
         return Ok(out);
+    }
+    if env == AccountEnv::Wsl {
+        // Keep SQLite locking local when reading summaries over the WSL share.
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("conversation_summaries.db");
+        std::fs::copy(db, &local)?;
+        for ext in ["db-wal", "db-shm"] {
+            let sidecar = db.with_extension(ext);
+            if sidecar.try_exists()? {
+                std::fs::copy(sidecar, local.with_extension(ext))?;
+            }
+        }
+        return try_load_cwds(&local, AccountEnv::Windows);
     }
     let src = Connection::open_with_flags(
         db,
@@ -194,7 +219,7 @@ pub fn file_uri_to_path(uri: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(if cfg!(windows) {
+    Some(if cfg!(windows) && !trimmed.starts_with('/') {
         trimmed.replace('/', "\\")
     } else {
         trimmed.to_string()

@@ -2,7 +2,7 @@
 //! Quy tắc của người dùng (2026-11-18): Codex và Claude chỉ bị kill/ngắt khi **người dùng** ra lệnh;
 //! agent (vd Codex quản lý) chỉ được kill/ngắt thợ không phải Codex/Claude (thực tế là OpenCode).
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::{Config, HARD_PROHIBITED_ACTIONS};
 use crate::hc::{Hc, RunSpec, terminal_row_from};
@@ -722,6 +722,7 @@ pub fn reply(store: &Store, hc: &dyn Hc, inbox_id: i64, text: &str, now: i64) ->
 
 #[derive(Debug, Clone, Default)]
 pub struct SpawnReq {
+    pub account: Option<String>,
     pub template: String,
     pub task: String,
     /// worker | audit | research | … (nhãn agm.role).
@@ -729,6 +730,15 @@ pub struct SpawnReq {
     pub name: Option<String>,
     pub cwd: Option<String>,
     pub text: Vec<String>,
+}
+
+impl SpawnReq {
+    fn account_name<'a>(&'a self, cfg: &'a Config) -> &'a str {
+        self.account
+            .as_deref()
+            .or_else(|| cfg.templates.get(&self.template)?.account.as_deref())
+            .unwrap_or(crate::config::DEFAULT_ACCOUNT)
+    }
 }
 
 fn normalize_role(role: &str) -> Result<String> {
@@ -787,7 +797,12 @@ pub fn spawn_precheck(
     if let Some(reason) = crate::policy::spawn_blocked_by_budget(store, &req.task)? {
         bail!("{reason}");
     }
-    if let Some(reason) = crate::policy::spawn_blocked_by_provider(store, cfg, &req.template, now)?
+    let account = req.account_name(cfg);
+    if account != crate::config::DEFAULT_ACCOUNT && !cfg.accounts.contains_key(account) {
+        bail!("unknown account: {account}");
+    }
+    if let Some(reason) =
+        crate::policy::spawn_blocked_for_account(store, cfg, &req.template, account, now)?
     {
         return Err(ProviderBlocked(reason).into());
     }
@@ -1014,7 +1029,7 @@ pub(crate) fn spawn_checked(
     } else {
         argv.extend(req.text.iter().cloned());
     }
-    let spec = RunSpec {
+    let mut spec = RunSpec {
         argv,
         name: Some(name.clone()),
         cwd: req.cwd.clone(),
@@ -1025,8 +1040,43 @@ pub(crate) fn spawn_checked(
         .into(),
     };
     let mut brief = None;
+    let account = req.account_name(cfg);
+    if account != crate::config::DEFAULT_ACCOUNT {
+        spec.labels.insert("agm.account".into(), account.into());
+    }
+    let wsl = cfg
+        .accounts
+        .get(account)
+        .filter(|a| a.env == crate::config::AccountEnv::Wsl);
+    if let Some(acct) = wsl {
+        let distro = acct.distro.as_deref().context("missing WSL distro")?;
+        if is_template {
+            let template = crate::hc::load_template(&req.template)?;
+            spec.argv = template.argv;
+            brief = Some((
+                format!("{}\n\n{}", template.body, req.text.join(" ")),
+                crate::hc::app_from_argv(&spec.argv),
+            ));
+        }
+        if let Some(app) = crate::hc::app_from_argv(&spec.argv) {
+            spec.labels.insert("agm.app".into(), app);
+        }
+        let cwd = crate::wsl::win_to_wsl_path(req.cwd.as_deref().unwrap_or("/tmp"))
+            .context("invalid WSL working directory")?;
+        if cfg!(windows) {
+            spec.cwd = crate::wsl::wsl_to_win_path(distro, &cwd);
+            anyhow::ensure!(spec.cwd.is_some(), "invalid WSL working directory");
+        }
+        spec.argv = crate::wsl::build_wsl_spawn_argv(
+            &std::env::current_exe()?.to_string_lossy(),
+            distro,
+            &cwd,
+            account,
+            spec.argv,
+        );
+    }
     let res = match hc.run(&spec) {
-        Err(e) if cfg!(windows) && is_template && crate::hc::is_missing_sh(&e) => {
+        Err(e) if wsl.is_none() && cfg!(windows) && is_template && crate::hc::is_missing_sh(&e) => {
             let template = crate::hc::load_template(&req.template)?;
             let direct = RunSpec {
                 argv: template.argv,
@@ -1054,6 +1104,7 @@ pub(crate) fn spawn_checked(
     if row.address.is_empty() {
         bail!("hc run không trả địa chỉ terminal: {v}");
     }
+    row.labels.extend(spec.labels);
     row.template = Some(req.template.clone());
     row.task.get_or_insert(req.task.clone());
     row.role.get_or_insert(role);

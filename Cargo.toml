@@ -2,6 +2,15 @@
 name = "agmag"
 version = "0.12.0"
 edition = "2024"
+description = "Monitor agent sessions, quotas and terminal workflows across Windows and WSL"
+repository = "https://github.com/wosonday/agmag"
+include = [
+    "/src/**/*.rs", "/src/store/*.sql", "/assets/*.toml", "/assets/skills/*/SKILL.md",
+    "/tests/**/*.rs", "/tests/fixtures/*/*.jsonl", "/templates/*.md", "/templates/*.py",
+    "/scripts/agm-run.sh", "/tools/sanitize_fixture.py",
+    "/README*.md", "/CHANGELOG.md", "/docs/AGM-0.4.0-GUIDE.md",
+    "/AGENTS-TUTORIAL.md", "/AGM-UPGRADE-SPEC.md", "/BOT-CEO.md", "/HERDR-CORE-BOT.md",
+]
 
 [dependencies]
 tempfile = "3.27.0"

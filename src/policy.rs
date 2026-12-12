@@ -241,12 +241,23 @@ pub fn successor_blocked(
     app: &str,
     now_ms: i64,
 ) -> Result<Option<String>> {
+    successor_blocked_for_account(store, cfg, app, crate::config::DEFAULT_ACCOUNT, now_ms)
+}
+
+pub(crate) fn successor_blocked_for_account(
+    store: &Store,
+    cfg: &Config,
+    app: &str,
+    account: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
     let provider = match app {
         "claude-code" => "claude",
         "codex" => "codex",
         _ => return Ok(None),
     };
-    Ok(provider_budget_exceeded(store, cfg, provider, now_ms)?
+    let provider = Config::provider_for_account(provider, account);
+    Ok(provider_budget_exceeded(store, cfg, &provider, now_ms)?
         .map(|reason| format!("{reason} (successor session for {app} is blocked)")))
 }
 

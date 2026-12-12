@@ -306,7 +306,16 @@ pub fn terminal_row_from(v: &Value) -> TerminalRow {
     TerminalRow {
         address: str_of("address").unwrap_or_default(),
         name: str_of("name"),
-        app: reported_app.or_else(|| app_from_argv(&argv)),
+        app: reported_app.or_else(|| {
+            if let [exe, sub, args @ ..] = argv.as_slice()
+                && sub == "wsl-exec"
+                && std::env::current_exe().is_ok_and(|path| path == std::path::Path::new(exe))
+                && let Some(separator) = args.iter().position(|arg| arg == "--")
+            {
+                return app_from_argv(&args[separator + 1..]);
+            }
+            app_from_argv(&argv)
+        }),
         cwd: str_of("cwd"),
         task: labels.get("agm.task").cloned(),
         role: labels.get("agm.role").cloned(),

@@ -732,6 +732,82 @@ fn claude_managed_rotation_done_status_handoff_no_kill_and_inherits_launch() -> 
 }
 
 #[test]
+fn wsl_codex_rotation_respects_weekly_limit_and_keeps_old_session_on_failure() -> Result<()> {
+    let (store, sid, tmp) = managed_at("codex", Source::Codex, 90)?;
+    let mut t = store.terminal("t1")?.unwrap();
+    t.labels.insert("agm.account".into(), "wsl".into());
+    store.upsert_terminal(&t)?;
+    store
+        .conn()
+        .execute("UPDATE sessions SET account='wsl' WHERE id=?1", [sid])?;
+    let mut cfg = Config::builtin();
+    cfg.accounts.insert(
+        "wsl".into(),
+        toml::from_str("env='wsl'\ndistro='Ubuntu-D'")?,
+    );
+    let hc = interactive_hc("codex", "idle");
+    let git = FakeGit::default();
+    let tick = |now| rotation::tick(&store, &cfg, &hc, &git, now);
+    let quota = |provider: &str, ts_ms, used_percent| {
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms,
+            windows: vec![QuotaWindow {
+                window_minutes: 10080,
+                used_percent,
+                resets_at_s: 604800,
+            }],
+        })
+    };
+    for provider in ["codex", "codex@wsl"] {
+        store.set_budget(&BudgetRow {
+            scope: format!("provider:{provider}:10080"),
+            unit: "percent".into(),
+            soft: 80.,
+            hard: 95.,
+            action: "block".into(),
+        })?;
+    }
+    quota("codex", 1000, 10.)?;
+    quota("codex@wsl", 1000, 95.)?;
+    go_idle(&store, 5);
+    tick(1000)?;
+    assert_eq!(state(&store), "pending");
+    assert!(hc.calls.borrow().is_empty());
+    quota("codex", 2000, 99.)?;
+    quota("codex@wsl", 2000, 94.)?;
+    tick(2000)?;
+    assert_eq!(state(&store), "requested");
+    let rel: String = store
+        .conn()
+        .query_row("SELECT handoff_path FROM rotations", [], |r| r.get(0))?;
+    std::fs::write(
+        tmp.path().join(rel),
+        "rotation_id: 1\nContinue work in the same Ubuntu-D directory.\n<!-- agm:handoff-done -->\n",
+    )?;
+    go_idle(&store, 6);
+    quota("codex@wsl", 3000, 95.)?;
+    tick(3000)?;
+    assert_eq!(state(&store), "handoff_ready");
+    assert_eq!(hc.calls.borrow().len(), 1);
+    quota("codex@wsl", 4000, 0.)?;
+    tick(4000)?;
+    assert_eq!(state(&store), "awaiting_link");
+    let next = store.terminal("t99")?.unwrap();
+    assert_eq!(next.account(), "wsl");
+    assert_eq!(next.app.as_deref(), Some("codex"));
+    assert!(hc.calls.borrow()[1].contains(r#""wsl-exec", "--distro", "Ubuntu-D""#));
+    store.finish_terminal("t99", Some(1), 4500)?;
+    tick(5000)?;
+    assert_eq!(state(&store), "needs_attention");
+    let old = store.terminal("t1")?.unwrap();
+    assert_eq!(old.state, "live");
+    assert_eq!(old.session, Some(sid));
+    assert_eq!(old.handoff_state, "active");
+    Ok(())
+}
+
+#[test]
 fn managed_rotation_waits_while_successor_provider_blocked() -> Result<()> {
     let (store, _, tmp) = managed_at("claude-code", Source::Claude, 80)?;
     go_idle(&store, 5);

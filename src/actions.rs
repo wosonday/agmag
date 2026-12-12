@@ -852,7 +852,13 @@ pub fn spawn_successor_precheck(
     {
         bail!("{reason}");
     }
-    if let Some(reason) = crate::policy::successor_blocked(store, cfg, &spec.app, now)? {
+    let old = store.terminal(old_addr)?;
+    let account = old
+        .as_ref()
+        .map_or(crate::config::DEFAULT_ACCOUNT, |t| t.account());
+    if let Some(reason) =
+        crate::policy::successor_blocked_for_account(store, cfg, &spec.app, account, now)?
+    {
         return Err(ProviderBlocked(reason).into());
     }
     let live_names: std::collections::HashSet<String> = store
@@ -1008,6 +1014,37 @@ pub(crate) fn check_spawn_health(
     })
 }
 
+pub(crate) fn apply_run_account(spec: &mut RunSpec, cfg: &Config, account: &str) -> Result<()> {
+    if account == crate::config::DEFAULT_ACCOUNT {
+        return Ok(());
+    }
+    let acct = cfg
+        .accounts
+        .get(account)
+        .with_context(|| format!("unknown account: {account}"))?;
+    spec.labels.insert("agm.account".into(), account.into());
+    if acct.env == crate::config::AccountEnv::Wsl {
+        let distro = acct.distro.as_deref().context("missing WSL distro")?;
+        if let Some(app) = crate::hc::app_from_argv(&spec.argv) {
+            spec.labels.insert("agm.app".into(), app);
+        }
+        let cwd = crate::wsl::win_to_wsl_path(spec.cwd.as_deref().unwrap_or("/tmp"))
+            .context("invalid WSL working directory")?;
+        if cfg!(windows) {
+            spec.cwd = crate::wsl::wsl_to_win_path(distro, &cwd);
+            anyhow::ensure!(spec.cwd.is_some(), "invalid WSL working directory");
+        }
+        spec.argv = crate::wsl::build_wsl_spawn_argv(
+            &std::env::current_exe()?.to_string_lossy(),
+            distro,
+            &cwd,
+            account,
+            std::mem::take(&mut spec.argv),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn spawn_checked(
     store: &Store,
     hc: &dyn Hc,
@@ -1044,42 +1081,21 @@ pub(crate) fn spawn_checked(
     };
     let mut brief = None;
     let account = req.account_name(cfg);
-    if account != crate::config::DEFAULT_ACCOUNT {
-        spec.labels.insert("agm.account".into(), account.into());
-    }
     let wsl = cfg
         .accounts
         .get(account)
-        .filter(|a| a.env == crate::config::AccountEnv::Wsl);
-    if let Some(acct) = wsl {
-        let distro = acct.distro.as_deref().context("missing WSL distro")?;
-        if is_template {
-            let template = crate::hc::load_template(&req.template)?;
-            spec.argv = template.argv;
-            brief = Some((
-                format!("{}\n\n{}", template.body, req.text.join(" ")),
-                crate::hc::app_from_argv(&spec.argv),
-            ));
-        }
-        if let Some(app) = crate::hc::app_from_argv(&spec.argv) {
-            spec.labels.insert("agm.app".into(), app);
-        }
-        let cwd = crate::wsl::win_to_wsl_path(req.cwd.as_deref().unwrap_or("/tmp"))
-            .context("invalid WSL working directory")?;
-        if cfg!(windows) {
-            spec.cwd = crate::wsl::wsl_to_win_path(distro, &cwd);
-            anyhow::ensure!(spec.cwd.is_some(), "invalid WSL working directory");
-        }
-        spec.argv = crate::wsl::build_wsl_spawn_argv(
-            &std::env::current_exe()?.to_string_lossy(),
-            distro,
-            &cwd,
-            account,
-            spec.argv,
-        );
+        .is_some_and(|a| a.env == crate::config::AccountEnv::Wsl);
+    if wsl && is_template {
+        let template = crate::hc::load_template(&req.template)?;
+        spec.argv = template.argv;
+        brief = Some((
+            format!("{}\n\n{}", template.body, req.text.join(" ")),
+            crate::hc::app_from_argv(&spec.argv),
+        ));
     }
+    apply_run_account(&mut spec, cfg, account)?;
     let res = match hc.run(&spec) {
-        Err(e) if wsl.is_none() && cfg!(windows) && is_template && crate::hc::is_missing_sh(&e) => {
+        Err(e) if !wsl && cfg!(windows) && is_template && crate::hc::is_missing_sh(&e) => {
             let template = crate::hc::load_template(&req.template)?;
             let direct = RunSpec {
                 argv: template.argv,

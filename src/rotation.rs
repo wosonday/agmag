@@ -16,7 +16,8 @@ use crate::git::{self, Git};
 use crate::hc::{Hc, RunSpec, terminal_row_from};
 use crate::launch::{LaunchSpec, build_successor_argv};
 use crate::policy::{
-    POLICY_ACTOR, enabled, provider_wait_expired, session_context_pct, successor_blocked,
+    POLICY_ACTOR, enabled, provider_wait_expired, session_context_pct,
+    successor_blocked_for_account,
 };
 use crate::store::{Store, TerminalRow};
 
@@ -631,7 +632,8 @@ fn advance_interactive(
             let Some(fresh) = fresh_idle_status(hc, &t) else {
                 return warn_waiting_idle(store, cfg, r, now);
             };
-            if let Some(reason) = successor_blocked(store, cfg, app, now)? {
+            if let Some(reason) = successor_blocked_for_account(store, cfg, app, t.account(), now)?
+            {
                 // The source is idle here: the wait is on the provider, not on the agent (R3 is busy-only).
                 return rotation_wait(store, cfg, r, &reason, now);
             }
@@ -852,14 +854,17 @@ fn advance_interactive(
                 }
                 Err(e) => return Err(e),
             };
-            health.record_warnings(store, &new_name, now)?;
-            set_state(store, r.id, "spawning", Some("đang mở phiên kế nhiệm"), now)?;
-            let run_spec = RunSpec {
+            let mut run_spec = RunSpec {
                 argv,
-                name: Some(new_name),
+                name: Some(new_name.clone()),
                 cwd: Some(spec.cwd.clone()),
                 labels,
             };
+            if let Err(e) = actions::apply_run_account(&mut run_spec, cfg, t.account()) {
+                return needs_attention(store, r, &e.to_string(), now);
+            }
+            health.record_warnings(store, &new_name, now)?;
+            set_state(store, r.id, "spawning", Some("đang mở phiên kế nhiệm"), now)?;
             let res = hc.run(&run_spec);
             let spec_saved = spec.to_json()?;
             match res {
@@ -873,6 +878,7 @@ fn advance_interactive(
                             now,
                         );
                     }
+                    row.labels.extend(run_spec.labels);
                     row.app.get_or_insert_with(|| app.to_string());
                     row.cwd.get_or_insert_with(|| spec.cwd.clone());
                     row.task = row.task.or_else(|| r.task.clone());

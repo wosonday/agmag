@@ -8,6 +8,7 @@
 
 - Một daemon Windows có thể theo dõi cả tài khoản mặc định `win` và các tài khoản WSL. Khai báo distro và công cụ theo [hướng dẫn cấu hình](README_vi.md#10-cấu-hình). Máy chỉ chạy Windows giữ nguyên cấu hình cũ.
 - `agm spawn --account` và MCP `agm_spawn` chuyển đối số, thư mục làm việc và ID terminal sang WSL. Ghép phiên, hạn mức và ngân sách theo tài khoản.
+- Khi chuyển phiên Codex, AGM kiểm tra ngân sách của tài khoản nguồn trước khi yêu cầu bàn giao và trước khi mở phiên kế nhiệm. Phiên WSL tiếp tục trong cùng distro và giữ phiên cũ nếu phiên mới lỗi.
 - `agm ls`, `agm ps` và dashboard hiển thị tài khoản. `agm cost --by account` nhóm chi phí, `agm quota --account wsl` lọc hạn mức và `agm sys --check` chẩn đoán từng distro.
 - Đường dẫn khai báo sẵn được ưu tiên khi không tìm thấy home. Khi thông báo ngân sách thất bại, daemon ghi lỗi và tiếp tục áp dụng chính sách.
 

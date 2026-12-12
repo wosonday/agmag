@@ -23,6 +23,34 @@ fn fixtures() -> anyhow::Result<Store> {
 }
 
 #[test]
+fn coverage_accounts_for_only_enabled_log_sources() -> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let mut cfg = Config::builtin();
+    cfg.accounts.insert(
+        "win".into(),
+        toml::from_str("env='windows'\ntools=['codex']")?,
+    );
+    cfg.accounts.insert(
+        "wsl".into(),
+        toml::from_str("env='wsl'\ndistro='Ubuntu-D'")?,
+    );
+    store.update_covered_since("codex", 5)?;
+    store.update_covered_since("codex@wsl", 9)?;
+    assert!(report::coverage_status_with_config(&store, &cfg, 10)?.1);
+    store.update_covered_since("agy@wsl", 12)?;
+    assert_eq!(
+        report::coverage_status_with_config(&store, &cfg, 10)?,
+        (Some(12), true)
+    );
+    store.update_covered_since("agy@wsl", 4)?;
+    assert_eq!(
+        report::coverage_status_with_config(&store, &cfg, 10)?,
+        (Some(9), false)
+    );
+    Ok(())
+}
+
+#[test]
 fn sessions_rows() -> anyhow::Result<()> {
     let store = fixtures()?;
     let rows = report::sessions(&store, &Config::builtin(), 0)?;

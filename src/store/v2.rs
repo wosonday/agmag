@@ -62,6 +62,16 @@ pub struct TerminalRow {
     pub launch_spec: Option<String>,
 }
 
+impl TerminalRow {
+    pub fn account(&self) -> &str {
+        self.labels
+            .get("agm.account")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::config::DEFAULT_ACCOUNT)
+    }
+}
+
 impl Default for TerminalRow {
     fn default() -> Self {
         Self {

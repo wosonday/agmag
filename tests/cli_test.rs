@@ -321,6 +321,96 @@ fn cost_json_unknown_model_null_usd() {
 }
 
 #[test]
+fn cli_account_reports_filter_sources_and_keep_totals() -> anyhow::Result<()> {
+    use agmag::store::{Store, TerminalRow};
+    let tmp = sandbox(None);
+    let root = tmp.path();
+    let wsl = root.join("linux/home/test/.codex/sessions");
+    fs::create_dir_all(&wsl)?;
+    fs::write(
+        wsl.join("rollout-b.jsonl"),
+        fs::read("tests/fixtures/codex/mini.jsonl")?,
+    )?;
+    fs::write(
+        root.join("home/providers.toml"),
+        r#"
+[accounts.win]
+env="windows"
+tools=["codex"]
+[accounts.wsl]
+env="wsl"
+distro="Ubuntu-D"
+home="/home/test"
+tools=["codex"]
+"#,
+    )?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agm"))
+            .args(args)
+            .env("AGM_HOME", root.join("home"))
+            .env("AGM_CODEX_DIR", root.join("codex"))
+            .env("AGM_WSL_ROOT", root.join("linux"))
+            .env_remove("AGM_RUN_ID")
+            .output()
+            .unwrap()
+    };
+    let cost = json(&run(&["cost", "--by", "account", "--days", "36500"]));
+    let all = json(&run(&["cost", "--by", "model", "--days", "36500"]));
+    assert_eq!(cost[0]["key"], "win");
+    assert_eq!(cost[1]["key"], "wsl");
+    assert_eq!(cost[0]["usage"], cost[1]["usage"]);
+    assert_eq!(
+        cost[0]["usage"]["output"].as_u64().unwrap() * 2,
+        all[0]["usage"]["output"]
+    );
+    assert_eq!(
+        cost[0]["value_usd"].as_f64().unwrap() * 2.,
+        all[0]["value_usd"]
+    );
+    let ls = json(&run(&["ls", "--days", "36500"]));
+    let store = Store::open(&root.join("home/agm.db"))?;
+    assert_eq!(ls.as_array().unwrap().len(), 2);
+    for (id, name, provider) in [("t1", "win", "codex"), ("t2", "wsl", "codex@wsl")] {
+        assert!(ls.as_array().unwrap().iter().any(|s| s["account"] == name));
+        seed_cli_quota(&store, provider, 300, 0);
+        let mut t = TerminalRow {
+            address: id.into(),
+            state: "live".into(),
+            ..Default::default()
+        };
+        if name == "wsl" {
+            t.labels.insert("agm.account".into(), name.into());
+        }
+        store.upsert_terminal(&t)?;
+    }
+    let ps = json(&run(&["ps"]));
+    for (name, provider) in [("win", "codex"), ("wsl", "codex@wsl")] {
+        assert!(ps.as_array().unwrap().iter().any(|t| t["account"] == name));
+        let rows = json(&run(&["quota", "--account", name]));
+        assert!(!rows.as_array().unwrap().is_empty());
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|q| q["provider"] == provider)
+        );
+    }
+    assert!(!run(&["quota", "--account", "ghost"]).status.success());
+    assert!(
+        !run(&["quota", "--account", "win", "forget", "codex@wsl"])
+            .status
+            .success()
+    );
+    assert!(quota_count(&store, "codex@wsl") > 0);
+    // A local-only query must not probe an unavailable distro or scan its log root.
+    fs::rename(&wsl, root.join("offline"))?;
+    let local = run(&["quota", "--account", "win"]);
+    assert!(local.status.success());
+    assert!(!String::from_utf8_lossy(&local.stderr).contains("codex@wsl"));
+    Ok(())
+}
+
+#[test]
 fn cli_quota_json() {
     let tmp = sandbox(None);
     fs::write(
@@ -2519,6 +2609,42 @@ fn cli_sys_check_human_output_without_json() {
         stdout.starts_with("ok") || stdout.starts_with("busy:"),
         "expected human verdict, got: {stdout}"
     );
+}
+
+#[test]
+fn cli_sys_unavailable_wsl_is_separate_from_host_pressure() {
+    let tmp = sandbox(None);
+    let home = tmp.path().join("home");
+    fs::write(
+        home.join("providers.toml"),
+        "[accounts.wsl]\nenv='wsl'\ndistro='Offline'\n",
+    )
+    .unwrap();
+    for json in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agm"));
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd
+            .args(["sys", "--check", "--samples", "1"])
+            .env("AGM_HOME", &home)
+            .env("AGM_WSL_BIN", tmp.path().join("missing-wsl"))
+            .output()
+            .unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 7)));
+        if json {
+            let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(payload["wsl"][0]["account"], "wsl");
+            assert_eq!(payload["wsl"][0]["distro"], "Offline");
+            assert!(!payload["wsl"][0]["warnings"].as_array().unwrap().is_empty());
+            assert_eq!(
+                payload["busy"].as_array().unwrap().is_empty(),
+                out.status.success()
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("WSL wsl (Offline): warn"));
+        }
+    }
 }
 
 #[test]

@@ -16,6 +16,7 @@ pub fn provider_block_config() -> Config {
         "worker-mid".into(),
         TemplateCfg {
             provider: Some("opencode-go".into()),
+            account: None,
         },
     );
     cfg

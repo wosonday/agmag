@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::config::{Config, DEFAULT_ACCOUNT};
 use anyhow::Result;
 
 use crate::model::{LineOutcome, ParseEvent, Source};
@@ -85,6 +86,16 @@ pub fn ingest_source(
     root: &Path,
     since_ms: i64,
 ) -> Result<IngestStats> {
+    ingest_source_for_account(store, source, root, since_ms, DEFAULT_ACCOUNT)
+}
+
+pub fn ingest_source_for_account(
+    store: &Store,
+    source: Source,
+    root: &Path,
+    since_ms: i64,
+    account: &str,
+) -> Result<IngestStats> {
     let (paths, dir_errors) = discover_source(source.clone(), root, since_ms);
     let mut total = IngestStats {
         skipped: dir_errors,
@@ -92,7 +103,7 @@ pub fn ingest_source(
     };
     for path in paths {
         // Một tệp lỗi (bị khóa, bị xóa giữa chừng) không được làm hỏng cả lần quét.
-        let stats = match ingest_file(store, source.clone(), &path) {
+        let stats = match ingest_file_for_account(store, source.clone(), &path, account) {
             Ok(stats) => stats,
             Err(err) => {
                 eprintln!("agm: bỏ qua {}: {err:#}", path.display());
@@ -162,6 +173,15 @@ pub fn path_key(path: &Path) -> String {
 }
 
 pub fn ingest_file(store: &Store, source: Source, path: &Path) -> Result<IngestStats> {
+    ingest_file_for_account(store, source, path, DEFAULT_ACCOUNT)
+}
+
+pub fn ingest_file_for_account(
+    store: &Store,
+    source: Source,
+    path: &Path,
+    account: &str,
+) -> Result<IngestStats> {
     let mut reader = BufReader::new(File::open(path)?);
     let metadata = reader.get_ref().metadata()?;
     let size = metadata.len();
@@ -172,7 +192,7 @@ pub fn ingest_file(store: &Store, source: Source, path: &Path) -> Result<IngestS
         .try_into()?;
     let path_key = path_key(path);
     let tx = store.conn().unchecked_transaction()?;
-    let sid = store.session_id_for_path(source.clone(), &path_key)?;
+    let sid = store.session_id_for_path_in_account(source.clone(), &path_key, account)?;
     let saved = store.cursor(&path_key)?;
     let mut head = Vec::new();
     reader.by_ref().take(4096).read_to_end(&mut head)?;
@@ -225,7 +245,10 @@ pub fn ingest_file(store: &Store, source: Source, path: &Path) -> Result<IngestS
                         ParseEvent::Model(model) => store.set_model(sid, &model)?,
                         ParseEvent::Effort(effort) => store.set_effort(sid, &effort)?,
                         ParseEvent::Usage(usage) => store.upsert_usage(sid, &usage)?,
-                        ParseEvent::Quota(quota) => store.insert_quota(&quota)?,
+                        ParseEvent::Quota(mut quota) => {
+                            quota.provider = Config::provider_for_account(&quota.provider, account);
+                            store.insert_quota(&quota)?;
+                        }
                         ParseEvent::Context(context) => store.set_context(sid, &context)?,
                         ParseEvent::Turn(turn) => store.insert_turn(sid, &turn)?,
                     }

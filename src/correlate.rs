@@ -37,6 +37,22 @@ pub fn norm_cwd(p: &str) -> String {
     }
 }
 
+pub fn canonical_cwd(p: &str) -> String {
+    let Some(path) = crate::wsl::win_to_wsl_path(p) else {
+        return norm_cwd(p);
+    };
+    let path = path.trim_end_matches('/');
+    if let Some(rest) = path.strip_prefix("/mnt/")
+        && matches!(rest.as_bytes(),[drive] | [drive,b'/',..] if drive.is_ascii_alphabetic())
+    {
+        path.to_lowercase()
+    } else if path.is_empty() {
+        "/".into()
+    } else {
+        path.into()
+    }
+}
+
 fn source_for_app(app: &str) -> Option<&'static str> {
     match app {
         "codex" => Some("codex"),
@@ -56,7 +72,17 @@ pub fn link_all(store: &Store) -> Result<usize> {
         if t.labels.contains_key("agm.parent_rotation") {
             continue;
         }
-        let (Some(app), Some(cwd)) = (t.app.as_deref(), t.cwd.as_deref()) else {
+        let app = t
+            .app
+            .as_deref()
+            .filter(|a| source_for_app(a).is_some())
+            .or_else(|| t.labels.get("agm.app").map(String::as_str));
+        let account = t
+            .labels
+            .get("agm.account")
+            .map(String::as_str)
+            .unwrap_or(crate::config::DEFAULT_ACCOUNT);
+        let (Some(app), Some(cwd)) = (app, t.cwd.as_deref()) else {
             continue;
         };
         let Some(source) = source_for_app(app) else {
@@ -79,7 +105,7 @@ pub fn link_all(store: &Store) -> Result<usize> {
             ),
             Some(_) => continue,
         };
-        let want = norm_cwd(cwd);
+        let want = canonical_cwd(cwd);
         let until = if multi {
             i64::MAX
         } else {
@@ -87,7 +113,7 @@ pub fn link_all(store: &Store) -> Result<usize> {
         };
         let mut stmt = store.conn().prepare(
             "SELECT s.id, s.cwd FROM sessions s
-             WHERE s.source = ?1 AND s.started_ms BETWEEN ?2 AND ?3 AND s.started_ms > ?4
+             WHERE s.source = ?1 AND s.account = ?5 AND s.started_ms BETWEEN ?2 AND ?3 AND s.started_ms > ?4
                AND NOT EXISTS (SELECT 1 FROM terminals x WHERE x.session = s.id)
              ORDER BY s.started_ms DESC, s.id DESC",
         )?;
@@ -97,12 +123,13 @@ pub fn link_all(store: &Store) -> Result<usize> {
                     source,
                     t.created_ms - BEFORE_MS,
                     until,
-                    newer_than.unwrap_or(i64::MIN)
+                    newer_than.unwrap_or(i64::MIN),
+                    account
                 ],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
             )?
             .filter_map(|r| r.ok())
-            .filter(|(_, c)| c.as_deref().map(norm_cwd).as_deref() == Some(want.as_str()))
+            .filter(|(_, c)| c.as_deref().map(canonical_cwd).as_deref() == Some(want.as_str()))
             .map(|(id, _)| id)
             .collect();
         if multi {
@@ -138,7 +165,11 @@ pub fn link_codex_rotation(
     cwd: &str,
     requested_ms: i64,
 ) -> Result<Option<i64>> {
-    let want = norm_cwd(cwd);
+    let want = canonical_cwd(cwd);
+    let account = store
+        .terminal(terminal_addr)?
+        .and_then(|t| t.labels.get("agm.account").cloned())
+        .unwrap_or_else(|| crate::config::DEFAULT_ACCOUNT.into());
     let tag = format!("[agm-rot:{rot_id}]");
     let tx = store.conn().unchecked_transaction()?;
     let already: Option<i64> = tx
@@ -156,7 +187,7 @@ pub fn link_codex_rotation(
         "SELECT DISTINCT s.id, s.cwd
          FROM sessions s
          JOIN turns t ON t.session = s.id
-         WHERE s.source = 'codex'
+         WHERE s.source = 'codex' AND s.account=?3
            AND COALESCE(s.started_ms, 0) >= ?1
            AND t.role = 'user'
            AND t.ts_ms >= ?1
@@ -164,11 +195,11 @@ pub fn link_codex_rotation(
            AND NOT EXISTS (SELECT 1 FROM terminals x WHERE x.session = s.id)",
     )?;
     let matches: Vec<i64> = stmt
-        .query_map(params![requested_ms, tag], |r| {
+        .query_map(params![requested_ms, tag, account], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
         })?
         .filter_map(|r| r.ok())
-        .filter(|(_, c)| c.as_deref().map(norm_cwd).as_deref() == Some(want.as_str()))
+        .filter(|(_, c)| c.as_deref().map(canonical_cwd).as_deref() == Some(want.as_str()))
         .map(|(id, _)| id)
         .collect();
     drop(stmt);

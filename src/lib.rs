@@ -35,3 +35,4 @@ pub mod skills;
 pub mod store;
 pub mod sysmon;
 pub mod workflow;
+pub mod wsl;

@@ -464,6 +464,7 @@ fn verify_and_respawn(
         return wait_or_fail(&format!("không có commit mới chạm .agents/log/{task}.md"));
     };
     let mut req = SpawnReq {
+        account: t.labels.get("agm.account").cloned(),
         template,
         task: task.clone(),
         role: t

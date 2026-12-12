@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::config::{AccountCfg, AccountEnv, Config, DEFAULT_ACCOUNT};
 use crate::model::{QuotaSnapshot, QuotaWindow};
 use crate::proc::quiet_command;
 use crate::store::Store;
@@ -30,6 +31,11 @@ pub struct UsageParse {
 
 /// Đọc kết quả JSON-RPC của `account/rateLimits/read` (phần `result`).
 pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
+    parse_usage_for_account(stdout, now_ms, DEFAULT_ACCOUNT)
+}
+
+/// Đọc kết quả JSON-RPC `account/rateLimits/read` cho một tài khoản cụ thể (`win` giữ `codex`, tài khoản khác dùng `codex@<account>`).
+pub fn parse_usage_for_account(stdout: &str, now_ms: i64, account: &str) -> Result<UsageParse> {
     let v: Value =
         serde_json::from_str(stdout.trim()).context("codex app-server không trả JSON")?;
     // Chấp nhận cả phản hồi JSON-RPC đầy đủ hoặc chỉ phần result.
@@ -81,7 +87,7 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
         bail!("codex app-server không có cửa sổ hạn mức hợp lệ");
     }
     let snapshots = vec![QuotaSnapshot {
-        provider: "codex".into(),
+        provider: Config::provider_for_account("codex", account),
         ts_ms: now_ms,
         windows,
     }];
@@ -93,7 +99,16 @@ pub fn parse_usage(stdout: &str, now_ms: i64) -> Result<UsageParse> {
 }
 
 pub fn record_usage(store: &Store, stdout: &str, now_ms: i64) -> Result<UsageParse> {
-    let parsed = parse_usage(stdout, now_ms)?;
+    record_usage_for_account(store, stdout, now_ms, DEFAULT_ACCOUNT)
+}
+
+pub fn record_usage_for_account(
+    store: &Store,
+    stdout: &str,
+    now_ms: i64,
+    account: &str,
+) -> Result<UsageParse> {
+    let parsed = parse_usage_for_account(stdout, now_ms, account)?;
     for snap in &parsed.snapshots {
         store.insert_quota(snap)?;
     }
@@ -129,6 +144,49 @@ pub fn fetch_usage() -> Result<String> {
         });
     }
     res
+}
+
+/// Đọc hạn mức Codex cho một tài khoản Windows hoặc WSL (`timeout 15` phía Linux tránh tiến trình mồ côi).
+pub fn fetch_usage_for_account(account: &AccountCfg) -> Result<String> {
+    match account.env {
+        AccountEnv::Windows => fetch_usage(),
+        AccountEnv::Wsl => {
+            let distro = account
+                .distro
+                .as_deref()
+                .filter(|d| {
+                    !d.is_empty()
+                        && d.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                })
+                .context(
+                    "WSL account thiếu hoặc có tên distro không hợp lệ để đọc hạn mức codex",
+                )?;
+            let deadline = Instant::now() + FETCH_TIMEOUT;
+            let label = format!("{} -d {distro}", crate::wsl::wsl_bin());
+            let mut child = crate::wsl::build_wsl_command(
+                distro,
+                Some("/tmp"),
+                "timeout 15 codex app-server --stdio",
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("chạy codex app-server trong WSL {distro}"))?;
+
+            let res = fetch_usage_inner(&mut child, &label, deadline);
+            // Linux `timeout 15` bounds the inner codex process; clean up the Windows `wsl.exe` wrapper here.
+            crate::proc::kill_child_tree(&mut child);
+            #[cfg(unix)]
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = thread::Builder::new().spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            res
+        }
+    }
 }
 
 fn fetch_usage_inner(child: &mut Child, bin: &str, deadline: Instant) -> Result<String> {
@@ -214,6 +272,7 @@ fn wait_for_id(
 pub type Fetch = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
 pub struct CodexQuotaPoller {
+    account: String,
     interval_ms: i64,
     fetch: Fetch,
     last_start_ms: Option<i64>,
@@ -223,10 +282,15 @@ pub struct CodexQuotaPoller {
 
 impl CodexQuotaPoller {
     pub fn new(interval_min: u64, fetch: Fetch) -> Self {
+        Self::new_for_account(interval_min, DEFAULT_ACCOUNT.to_string(), fetch)
+    }
+
+    pub fn new_for_account(interval_min: u64, account: String, fetch: Fetch) -> Self {
         let interval_ms = i64::try_from(interval_min)
             .unwrap_or(i64::MAX / 60_000)
             .saturating_mul(60_000);
         CodexQuotaPoller {
+            account,
             interval_ms,
             fetch,
             last_start_ms: None,
@@ -243,7 +307,9 @@ impl CodexQuotaPoller {
             match rx.try_recv() {
                 Ok(res) => {
                     self.pending = None;
-                    match res.and_then(|out| record_usage(store, &out, now_ms)) {
+                    match res.and_then(|out| {
+                        record_usage_for_account(store, &out, now_ms, &self.account)
+                    }) {
                         Ok(_) => self.last_error = None,
                         Err(e) => self.warn(format!("{e:#}")),
                     }
@@ -269,7 +335,11 @@ impl CodexQuotaPoller {
 
     fn warn(&mut self, msg: String) {
         if self.last_error.as_deref() != Some(msg.as_str()) {
-            eprintln!("agm: cảnh báo hạn mức codex: {msg}");
+            if self.account == DEFAULT_ACCOUNT {
+                eprintln!("agm: cảnh báo hạn mức codex: {msg}");
+            } else {
+                eprintln!("agm: cảnh báo hạn mức codex@{}: {msg}", self.account);
+            }
             self.last_error = Some(msg);
         }
     }

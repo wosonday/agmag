@@ -308,9 +308,9 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 
 | Lệnh | Việc |
 |---|---|
-| `agm quota [--refresh]` · `agm quota forget <provider>` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`). `forget` xóa mọi dòng hạn mức của provider cùng cờ `quota_limited` và cờ cảnh báo quota nghỉ, bị từ chối khi còn budget `provider:<p>:<phút>` (chạy `agm budget rm` trước) hoặc khi provider không có dòng nào (`no quota data for provider <p>`); chỉ người dùng tương tác |
+| `agm quota [--account <name>] [--refresh]` · `agm quota forget <provider>` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`). `forget` xóa mọi dòng hạn mức của provider cùng cờ `quota_limited` và cờ cảnh báo quota nghỉ, bị từ chối khi còn budget `provider:<p>:<phút>` (chạy `agm budget rm` trước) hoặc khi provider không có dòng nào (`no quota data for provider <p>`); chỉ người dùng tương tác |
 | `agm ls [--days N]` | Các phiên: nguồn, model, token, % ngữ cảnh, cảnh báo |
-| `agm cost [--by model\|day\|month\|source\|cwd] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Tổng token, có hàng **SUM** in đậm; tóm tắt 24h/hôm nay/tháng này + bar chart 4 tháng theo giờ máy. **USD** = token × giá API niêm yết của từng model, tính cho mọi model (kể cả gói tháng, như số tiền nếu dùng qua API); `≥ $x` khi có token chưa biết giá, `?` khi không token nào có giá. Cột `billed (API)` trong `--summary` là tiền thực trả của model tính theo API |
+| `agm cost [--by model\|day\|month\|source\|cwd\|account] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Tổng token, có hàng **SUM** in đậm; tóm tắt 24h/hôm nay/tháng này + bar chart 4 tháng theo giờ máy. **USD** = token × giá API niêm yết của từng model, tính cho mọi model (kể cả gói tháng, như số tiền nếu dùng qua API); `≥ $x` khi có token chưa biết giá, `?` khi không token nào có giá. Cột `billed (API)` trong `--summary` là tiền thực trả của model tính theo API |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude); hoặc tìm nhanh qua actions, tin nhắn và lỗi workflow (`--json`: mảng kết quả). Mẫu `--grep` từ 3 ký tự dùng chỉ mục FTS5 trigram và không phân biệt hoa thường theo Unicode; mẫu ngắn hơn vẫn dùng `LIKE` như trước |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Quét log Codex/Claude/agy/OpenCode ngay (các lệnh xem tự quét) |
 | `agm daemon [--interval 10] [--replay <tệp>]` · `agm daemon --bg [--interval N]` · `agm daemon status` · `agm daemon stop [--timeout 30]` | Chạy nền: sự kiện hc, quét log, ghép terminal↔phiên, ngân sách, xoay vòng (`--replay`: nạp sự kiện từ tệp để gỡ lỗi; không lấy khóa). `--bg`: daemon tách nền, stdout/stderr vào `daemon.log`; `status`: đang chạy hay không, kèm pid file cũ; `stop`: xin dừng nhẹ nhàng, quá hạn thì dừng cưỡng bức sau khi kiểm danh tính. `stop` và `--bg` chỉ dành cho người dùng; `status` chỉ đọc. Xem [mục 4](#4-chạy-nền-và-bảng-điều-khiển) |
@@ -322,7 +322,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 | `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Xóa tin cũ và mục hộp thư đã xử lý (chỉ người dùng, xác nhận `y`; giữ mục hộp thư còn mở và tin của lượt chạy/workflow đang hoạt động) |
 | `agm inbox [--all]` • `agm reply <#> <text>` • `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Hộp thư; trả lời câu hỏi của agent; đóng một hoặc nhiều mục |
 | `agm send <đích> --type <LOẠI> [--task ID] <tin>` | Gửi tin có ghi lại; đích `user` → hộp thư |
-| `agm spawn <template> --task <ID> [--role worker] [--name …] [--cwd …] [--ignore-health] -- <đối số…>` | Sinh agent (`hc run --bg --outlive-parent`), giữ nguyên từng đối số sau `--`; nếu `<template>` là template của hc, các đối số được gộp thành một chuỗi nhiệm vụ. Trên Windows, khi `hc run <template>` lỗi `cannot start "sh"`, agm dự phòng chạy thẳng `command:` của template và gửi thân template cùng nhiệm vụ vào terminal; nếu không gửi được brief đó (agent chưa sẵn sàng sau 20 giây, terminal đã thoát), brief vào hộp thư (`brief_failed`), địa chỉ vẫn được in và agm thoát mã **3** — terminal vẫn chạy, nên không dọn worktree và không spawn lại. Kiểm `max_workers`, ngân sách và sức khỏe máy: RAM/đĩa quá ngưỡng → từ chối (`machine busy: …`), CPU cao chỉ cảnh báo. `--ignore-health` chỉ có tác dụng với người dùng ở TTY — MCP/workflow/xoay vòng không bao giờ bypass được; xem verdict bằng `agm sys --check` |
+| `agm spawn <template> --task <ID> [--account <name>] [--role worker] [--name …] [--cwd …] [--ignore-health] -- <đối số…>` | Sinh agent (`hc run --bg --outlive-parent`), giữ nguyên từng đối số sau `--`; nếu `<template>` là template của hc, các đối số được gộp thành một chuỗi nhiệm vụ. Trên Windows, khi `hc run <template>` lỗi `cannot start "sh"`, agm dự phòng chạy thẳng `command:` của template và gửi thân template cùng nhiệm vụ vào terminal; nếu không gửi được brief đó (agent chưa sẵn sàng sau 20 giây, terminal đã thoát), brief vào hộp thư (`brief_failed`), địa chỉ vẫn được in và agm thoát mã **3** — terminal vẫn chạy, nên không dọn worktree và không spawn lại. Kiểm `max_workers`, ngân sách và sức khỏe máy: RAM/đĩa quá ngưỡng → từ chối (`machine busy: …`), CPU cao chỉ cảnh báo. `--ignore-health` chỉ có tác dụng với người dùng ở TTY — MCP/workflow/xoay vòng không bao giờ bypass được; xem verdict bằng `agm sys --check` |
 | `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Đọc / cập nhật một mục của `BRANCHES.md` dưới khóa, ghi nguyên tử |
 | `agm gate run --worktree WT --base REV --gates "CMD" [--shell S] [--entry REPO/SLUG] [--task ID]` | Gate cho lane thủ công. Yêu cầu worktree sạch và `--base` là tổ tiên của HEAD (có thể dùng chính HEAD). Guard kiểm tra lint-bypass trên diff và kiểm tra tiền tố commit khi bật quy tắc và có `--task`. Sau đó lệnh chạy các gate cách nhau bằng `;`. Mã thoát 0 khi đạt, 1 khi guard/gate lỗi, 2 khi điều kiện đầu vào sai. Có `--entry` thì upsert biên nhận lane cho HEAD (đạt hay lỗi) để `ready` có thể yêu cầu; không có thì vẫn chạy guard và gate nhưng không lưu. Chỉ dành cho CLI. Từ chối lượt chạy headless (đã đặt `AGM_RUN_ID`) và terminal có vai trò `worker` |
 | `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Gửi việc cho engine workflow (worktree + branch do daemon tạo); in bản ghi `TaskRun`. `--gate-shell` mặc định lấy `[workflow].gate_shell`, rồi shell nền tảng, và chỉ người dùng tương tác mới chọn được. `--branch-entry` chọn mục `BRANCHES.md` và cần `[workflow].update_branches = true`. Từ 0.10.1, submit còn kiểm task file. `skills:` phải nằm trên một dòng CSV. `work_type: mechanical` cần `skills:` rỗng. `snc: S/N/C` (mỗi số 0–2) cùng `touches_hotspot:` không được cho ra tier cao hơn tier đã gửi (C = 2 hoặc hotspot cần `strong`). `phase:` phải là phase đã biết. `files_allowed:` là danh sách glob tương đối với repo, cách nhau bằng dấu phẩy (`*`, `?`, `**`, `thư-mục/`), được lưu vào CSDL lúc submit; sau đó gate thất bại nếu diff chạm đường dẫn nằm ngoài danh sách, trừ `.agents/`. Các trường này đều tùy chọn; `[workflow].strict_brief = true` bắt buộc đủ 12 trường brief của harness |
@@ -424,6 +424,33 @@ Từ 0.10.3, khởi tạo xoay vòng là nguyên tử: mỗi terminal nguồn ch
 `[policy].provider_wait_max_min` mặc định `0` (không hạn, hành vi cũ). Khi bật, rotation tương tác còn `pending` (`successor_blocked`), precheck `handoff_ready` và bước workflow `spawning` quá hạn chuyển `needs_attention` với lý do `provider blocked for more than N min: <reason>`. Đồng hồ bắt đầu ở lần chặn đầu trong state/stage hiện tại và bị xóa mỗi lần đổi state/stage, nên block được gỡ đúng lúc thì lượt chạy tiếp tục; chờ bận và chờ slot thợ trong cùng state vẫn tính. Mở lại như cũ (`agm workflow resume`, yêu cầu rotation mới) — đồng hồ đã xóa nên không hết hạn ngay tick đầu. Không bao giờ kill hay interrupt phiên nguồn.
 
 ## 10. Cấu hình
+
+### Dùng AGM trên Windows với WSL
+
+Chạy AGM từ Windows. Để đọc thêm phiên Agy và Codex của Ubuntu-D, thêm vào `~/.agmag/providers.toml` trên Windows rồi khởi động lại daemon nếu đang dùng.
+
+```toml
+[accounts.wsl]
+env = "wsl"
+distro = "Ubuntu-D"
+tools = ["agy", "codex"]
+```
+
+```powershell
+agm sys --check --json
+agm scan --days 1
+agm ls --json
+agm ps --json
+agm cost --by account --days 7
+agm quota --account wsl --refresh
+agm spawn codex --account wsl --task review --cwd D:\Project\agmag
+```
+
+`agm ls` và `agm ps` có trường `account` ở cả dạng bảng và JSON. Dashboard thêm cột `acct` khi có terminal ngoài tài khoản mặc định. Lọc quota chỉ quét và làm mới tài khoản được chọn. Dùng tên provider đầy đủ cho `quota forget`. Khi có cấu hình WSL, `sys --check --json` thêm mảng `wsl` gồm distro, home, đường dẫn công cụ, thư mục log và cảnh báo. Riêng cảnh báo WSL không làm lệnh trả mã 7 báo máy bận.
+
+AGM tự tìm thư mục home, kể cả dữ liệu Agy cài qua Snap. Có thể đặt `home`, `agy_dir` (thư mục chứa `brain`) và `codex_dir` (thư mục sessions). Mỗi tài khoản cần thư mục log riêng. Quét hoặc làm mới hạn mức có thể khởi động distro. Schema v15 gán phiên cũ cho `win`. Nên dùng cùng một bản AGM cho CLI và daemon.
+
+`--account` ưu tiên hơn `account` trong `[templates.<tên>]`. Mặc định là `win`. Với template có `provider = "codex"`, ngân sách tuần của WSL dùng `provider:codex@wsl:10080`, còn Windows dùng `provider:codex:10080`. Giới hạn `max_workers` áp dụng chung.
 
 `~/.agmag/providers.toml` (không có tệp → dùng mặc định trong [assets/providers.default.toml](assets/providers.default.toml)):
 

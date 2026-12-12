@@ -457,7 +457,7 @@ fn migrates_v13_to_v14_adds_provider_wait_columns() -> anyhow::Result<()> {
     let version: i64 = store
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(version, 14);
+    assert_eq!(version, agmag::store::SCHEMA_VERSION);
     let rotation_clock: Option<i64> = store.conn().query_row(
         "SELECT provider_wait_ms FROM rotations WHERE old_terminal = 't1' AND state = 'pending'",
         [],

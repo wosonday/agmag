@@ -165,6 +165,7 @@ fn empty_terminal(address: &str, name: &str) -> TermView {
         address: address.into(),
         name: name.into(),
         app: String::new(),
+        account: agmag::config::DEFAULT_ACCOUNT.into(),
         status: String::new(),
         task: String::new(),
         model: String::new(),
@@ -183,6 +184,7 @@ fn terminal(address: &str, name: &str) -> TermView {
         address: address.into(),
         name: name.into(),
         app: "claude".into(),
+        account: agmag::config::DEFAULT_ACCOUNT.into(),
         status: "working".into(),
         task: "build the app".into(),
         model: "opus".into(),
@@ -2538,4 +2540,106 @@ fn output_overlay_on_a_single_tab() {
         [(Rect::new(0, 15, 110, 1), BorderId::OutputTop)]
     );
     assert_eq!(hit(&map, 5, 16), Some(Hit::Panel(HitPanel::Output)));
+}
+
+#[test]
+fn global_board_distinguishes_win_and_wsl_terminals_and_quota_at_80_and_110() {
+    let mut d = data(&[Section::Quota, Section::Terminals]);
+    let snap = d.snap.as_mut().unwrap();
+    snap.quota.push(quota("codex", 300, 78.0));
+    snap.quota.push(quota("codex@wsl", 300, 64.0));
+    snap.quota.push(quota("agy-gemini", 300, 90.0));
+    snap.quota.push(quota("agy-gemini@wsl", 300, 55.0));
+    snap.quota.push(quota("agy-3p@wsl", 10_080, 40.0));
+    snap.terminals.push(TermView {
+        app: "codex".into(),
+        account: "win".into(),
+        model: "gpt-6.1-sol".into(),
+        effort: "high".into(),
+        cwd: "D:/Project/agmag".into(),
+        ..terminal("t1", "codex-a")
+    });
+    snap.terminals.push(TermView {
+        app: "codex".into(),
+        account: "wsl".into(),
+        model: "gpt-6.1-sol".into(),
+        effort: "high".into(),
+        cwd: "D:/Project/agmag".into(),
+        ..terminal("t2", "codex-b")
+    });
+
+    let state = GlobalState::new(ThemeName::CatppuccinMocha);
+    let th = theme(state.theme);
+    for size in [(80, 30), (110, 30)] {
+        let buf = render(size, &state, &d, false);
+        for provider in [
+            "codex",
+            "codex@wsl",
+            "agy-gemini",
+            "agy-gemini@wsl",
+            "agy-3p@wsl",
+        ] {
+            assert!(
+                has(&buf, provider),
+                "{size:?}: missing quota provider {provider:?}:\n{}",
+                text(&buf)
+            );
+        }
+        // Window columns align across short (`codex`) and long (`agy-gemini@wsl`) providers.
+        let codex_row = row_text(&buf, find(&buf, "codex ").1);
+        let wsl_row = row_text(&buf, find(&buf, "agy-gemini@wsl").1);
+        assert_eq!(
+            codex_row
+                .find(" 5h ")
+                .map(|b| codex_row[..b].chars().count()),
+            wsl_row.find(" 5h ").map(|b| wsl_row[..b].chars().count()),
+            "{size:?}: quota columns misaligned:\n{codex_row}\n{wsl_row}"
+        );
+        let (at_x, at_y) = find(&buf, "@wsl");
+        assert_eq!(buf[(at_x, at_y)].fg, th.accent);
+        assert!(buf[(at_x, at_y)].modifier.contains(Modifier::BOLD));
+
+        let headers = terminals_header_tokens(&buf);
+        let order = ["name", "acct", "app", "model"];
+        let pos: Vec<usize> = order
+            .iter()
+            .map(|h| {
+                headers
+                    .iter()
+                    .position(|t| t == h)
+                    .unwrap_or_else(|| panic!("{size:?}: missing {h:?} in {headers:?}"))
+            })
+            .collect();
+        assert!(
+            pos.windows(2).all(|w| w[0] < w[1]),
+            "{size:?}: wrong header order: {headers:?}"
+        );
+
+        let (_, win_row_y) = find(&buf, "codex-a");
+        let (_, wsl_row_y) = find(&buf, "codex-b");
+        assert!(
+            row_text(&buf, win_row_y).contains(" win "),
+            "{size:?}: missing win account on codex-a:\n{}",
+            text(&buf)
+        );
+        assert!(
+            row_text(&buf, wsl_row_y).contains(" wsl "),
+            "{size:?}: missing wsl account on codex-b:\n{}",
+            text(&buf)
+        );
+        let (win_x, _) = find(&buf, " win ");
+        assert_eq!(buf[(win_x + 1, win_row_y)].fg, th.muted);
+        let (wsl_x, _) = find(&buf, " wsl ");
+        assert_eq!(buf[(wsl_x + 1, wsl_row_y)].fg, th.accent);
+        assert!(
+            buf[(wsl_x + 1, wsl_row_y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    // ASCII mode keeps account labels intact without Unicode glyphs.
+    let ascii_buf = render((80, 30), &state, &d, true);
+    assert!(has(&ascii_buf, "agy-gemini@wsl"), "{}", text(&ascii_buf));
+    assert!(has(&ascii_buf, " wsl "), "{}", text(&ascii_buf));
 }

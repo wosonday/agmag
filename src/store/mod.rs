@@ -20,7 +20,7 @@ pub struct Store {
 }
 
 /// `PRAGMA user_version` mà mã này tạo ra.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -185,6 +185,18 @@ impl Store {
                 Self::add_column_if_missing(&conn, "task_runs", "provider_wait_ms", "INTEGER")?;
                 conn.execute_batch("PRAGMA user_version = 14;")?;
             }
+            if version < 15 {
+                Self::add_column_if_missing(
+                    &conn,
+                    "sessions",
+                    "account",
+                    "TEXT NOT NULL DEFAULT 'win'",
+                )?;
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account);
+                                    PRAGMA user_version = 15;",
+                )?;
+            }
             Ok(())
         };
         if let Err(err) = migrate() {
@@ -211,15 +223,24 @@ impl Store {
     }
 
     pub fn session_id_for_path(&self, source: Source, path: &str) -> Result<i64> {
+        self.session_id_for_path_in_account(source, path, crate::config::DEFAULT_ACCOUNT)
+    }
+
+    pub fn session_id_for_path_in_account(
+        &self,
+        source: Source,
+        path: &str,
+        account: &str,
+    ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO sessions(source, path) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
-            params![source.as_str(), path],
+            "INSERT INTO sessions(source, path, account) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO NOTHING",
+            params![source.as_str(), path, account],
         )?;
-        Ok(self
-            .conn
-            .query_row("SELECT id FROM sessions WHERE path=?1", [path], |row| {
-                row.get(0)
-            })?)
+        Ok(self.conn.query_row(
+            "SELECT id FROM sessions WHERE path=?1 AND account=?2",
+            [path, account],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn set_meta(&self, sid: i64, meta: &SessionMeta) -> Result<()> {
@@ -261,7 +282,7 @@ impl Store {
     pub fn dedupe_agy_ask_session(&self, keep_sid: i64, conv_id: &str) -> Result<()> {
         self.with_savepoint(|tx| {
             let mut stmt = tx.prepare(
-                "SELECT id FROM sessions WHERE source = 'agy' AND session_id = ?1 AND id != ?2",
+                "SELECT id FROM sessions WHERE source = 'agy' AND session_id = ?1 AND id != ?2 AND account = (SELECT account FROM sessions WHERE id = ?2)",
             )?;
             let old_ids: Vec<i64> = stmt
                 .query_map(params![conv_id, keep_sid], |r| r.get(0))?

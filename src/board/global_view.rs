@@ -24,9 +24,10 @@ use super::sysline::{Tone, spans_width, sys_line, sys_widths};
 use super::theme::Theme;
 use super::topbar::{TabCounts, ViewTab, plan_top_bar};
 use crate::actions::kind_to_english;
+use crate::config::DEFAULT_ACCOUNT;
 use crate::dashboard::{
-    Section, Snapshot, TermView, messages_notice, render_section_body, sanitize_one_line,
-    visible_messages, workflows_title,
+    Section, Snapshot, TermView, account_label, messages_notice, render_section_body,
+    sanitize_one_line, visible_messages, workflows_title,
 };
 use crate::project_render::age_label;
 use crate::report::QuotaRow;
@@ -785,13 +786,36 @@ fn draw_section(
     }
 }
 
-fn pad_cells(text: &str, width: usize) -> String {
-    let mut out = text.to_string();
-    let used = text.width();
-    if used < width {
-        out.push_str(&" ".repeat(width - used));
+fn quota_provider_width(quota: &[QuotaRow]) -> usize {
+    quota
+        .iter()
+        .map(|q| sanitize_one_line(&q.provider).width())
+        .max()
+        .unwrap_or(0)
+        .max(11)
+}
+
+fn quota_provider_spans(provider: &str, width: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let clean = sanitize_one_line(provider);
+    let pad = " ".repeat(width.saturating_sub(clean.width()) + 1);
+    if let Some((base, account)) = clean.split_once('@')
+        && !base.is_empty()
+        && !account.is_empty()
+    {
+        vec![
+            Span::styled(base.to_string(), Style::new().fg(theme.title)),
+            Span::styled(
+                format!("@{account}"),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(pad),
+        ]
+    } else {
+        vec![Span::styled(
+            format!("{clean}{pad}"),
+            Style::new().fg(theme.title),
+        )]
     }
-    out
 }
 
 fn window_label(minutes: u32) -> String {
@@ -821,9 +845,10 @@ fn quota_panel_width(data: &GlobalData, ctx: Ctx, max_width: u16) -> u16 {
         .snap
         .as_ref()
         .map(|snap| {
+            let provider_w = quota_provider_width(&snap.quota);
             snap.quota
                 .iter()
-                .map(|q| quota_line(q, snap.now_s, ctx).width() + 2)
+                .map(|q| quota_line(q, snap.now_s, provider_w, ctx).width() + 2)
                 .max()
                 .unwrap_or(0)
         })
@@ -850,9 +875,10 @@ fn draw_quota(frame: &mut Frame, area: Rect, data: &GlobalData, ctx: Ctx) {
         render_text(frame, inner, "-", Style::new().fg(ctx.theme.muted));
         return;
     }
+    let provider_w = quota_provider_width(&snap.quota);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for q in &snap.quota {
-        lines.push(quota_line(q, snap.now_s, ctx));
+        lines.push(quota_line(q, snap.now_s, provider_w, ctx));
         if lines.len() as u16 >= inner.height {
             break;
         }
@@ -860,8 +886,7 @@ fn draw_quota(frame: &mut Frame, area: Rect, data: &GlobalData, ctx: Ctx) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn quota_line(q: &QuotaRow, now_s: i64, ctx: Ctx) -> Line<'static> {
-    let provider = pad_cells(&sanitize_one_line(&q.provider), 11);
+fn quota_line(q: &QuotaRow, now_s: i64, provider_w: usize, ctx: Ctx) -> Line<'static> {
     let color = left_color(q.left_percent, ctx.theme);
     let (full, empty) = if ctx.ascii {
         ('#', '-')
@@ -878,8 +903,8 @@ fn quota_line(q: &QuotaRow, now_s: i64, ctx: Ctx) -> Line<'static> {
     } else {
         "   ?".to_string()
     };
-    let mut spans = vec![
-        Span::styled(format!("{provider} "), Style::new().fg(ctx.theme.title)),
+    let mut spans = quota_provider_spans(&q.provider, provider_w, ctx.theme);
+    spans.extend([
         Span::styled(
             format!("{:>3} ", window_label(q.window_minutes)),
             Style::new().fg(ctx.theme.working),
@@ -890,7 +915,7 @@ fn quota_line(q: &QuotaRow, now_s: i64, ctx: Ctx) -> Line<'static> {
             Style::new().fg(ctx.theme.muted),
         ),
         Span::styled(format!(" {pct}"), Style::new().fg(color)),
-    ];
+    ]);
     if q.limited {
         spans.push(Span::styled(
             " limited".to_string(),
@@ -996,8 +1021,12 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
 
     let width = inner.width;
     let terms = &ordered;
+    let has_non_default_acct = terms
+        .iter()
+        .any(|t| account_label(&t.account) != DEFAULT_ACCOUNT);
     let values = |header: &'static str| -> Vec<String> {
         match header {
+            "acct" => terms.iter().map(|t| account_label(&t.account)).collect(),
             "app" => terms.iter().map(|t| dash_value(&t.app)).collect(),
             "model" => terms.iter().map(|t| model_label(t)).collect(),
             "dir" => terms
@@ -1024,11 +1053,22 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
             _ => Vec::new(),
         }
     };
-    let has_data = |header: &'static str| values(header).iter().any(|v| v != "-");
+    let has_data = |header: &'static str| {
+        if header == "acct" {
+            has_non_default_acct
+        } else {
+            values(header).iter().any(|v| v != "-")
+        }
+    };
 
     // Size name/model from their content first (with generous caps); the `task` column, when it
     // exists, shows all dashes and is dropped, otherwise it takes the leftover width.
     let name_w = content_width(terms.iter().map(|t| display_name(t).width()), 4, 32);
+    let acct_w = content_width(
+        terms.iter().map(|t| account_label(&t.account).width()),
+        4,
+        12,
+    );
     let app_w = content_width(terms.iter().map(|t| dash_value(&t.app).width()), 3, 12);
     let model_w = content_width(terms.iter().map(|t| model_label(t).width()), 5, 32);
     let status_w = content_width(
@@ -1045,6 +1085,7 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
     let reserve = if show_task { 1 + TASK_MIN } else { 0 };
     let mut columns: Vec<(&'static str, u16)> = vec![("", 1), ("name", name_w)];
     let optional = [
+        ("acct", acct_w),
         ("app", app_w),
         ("model", model_w),
         ("st", status_w),
@@ -1079,11 +1120,13 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
                 .iter()
                 .position(|(h, _)| *h == "model")
                 .or_else(|| columns.iter().position(|(h, _)| *h == "app"))
+                .or_else(|| columns.iter().position(|(h, _)| *h == "acct"))
                 .map_or(2, |i| i + 1);
             columns.insert(pos, ("dir", dir_w));
         }
     }
 
+    let show_acct = columns.iter().any(|(h, _)| *h == "acct");
     let show_app = columns.iter().any(|(h, _)| *h == "app");
     let show_model = columns.iter().any(|(h, _)| *h == "model");
     let show_dir = columns.iter().any(|(h, _)| *h == "dir");
@@ -1095,6 +1138,9 @@ fn draw_terminals(frame: &mut Frame, area: Rect, state: &GlobalState, data: &Glo
     let mut rows: Vec<Row<'static>> = Vec::new();
     for t in &ordered {
         let mut cells = vec![status_cell(t, ctx), Cell::from(display_name(t))];
+        if show_acct {
+            cells.push(account_cell(&t.account, ctx));
+        }
         if show_app {
             cells.push(Cell::from(dash_value(&t.app)));
         }
@@ -1174,6 +1220,18 @@ fn display_name(t: &TermView) -> String {
     } else {
         name
     }
+}
+
+fn account_cell(account: &str, ctx: Ctx) -> Cell<'static> {
+    let label = account_label(account);
+    let style = if label == DEFAULT_ACCOUNT {
+        Style::new().fg(ctx.theme.muted)
+    } else {
+        Style::new()
+            .fg(ctx.theme.accent)
+            .add_modifier(Modifier::BOLD)
+    };
+    Cell::from(Span::styled(label, style))
 }
 
 fn dash_value(value: &str) -> String {

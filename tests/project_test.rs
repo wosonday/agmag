@@ -547,7 +547,7 @@ fn git_common_root_on_real_repo_and_worktree() -> anyhow::Result<()> {
     let main = git_common_root(d.to_str().unwrap()).expect("main root");
     let from_wt = git_common_root(wt.to_str().unwrap()).expect("worktree root");
     assert_eq!(norm_cwd(&main), norm_cwd(&from_wt));
-    assert_eq!(norm_cwd(&main), norm_cwd(d.to_str().unwrap()));
+    assert_eq!(fs::canonicalize(&main)?, fs::canonicalize(d)?);
 
     let outside = tempfile::tempdir()?;
     assert_eq!(git_common_root(outside.path().to_str().unwrap()), None);
@@ -1234,7 +1234,7 @@ fn git_common_root_of_a_removed_worktree_dir_uses_the_nearest_existing_ancestor(
     let gone = d.join(".wt").join("par-1");
     assert!(!gone.exists());
     let root = git_common_root(gone.to_str().unwrap()).expect("root from ancestor");
-    assert_eq!(norm_cwd(&root), norm_cwd(d.to_str().unwrap()));
+    assert_eq!(fs::canonicalize(&root)?, fs::canonicalize(d)?);
 
     let outside = tempfile::tempdir()?;
     let gone_outside = outside.path().join("nothing").join("here");

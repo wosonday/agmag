@@ -119,6 +119,10 @@ fn rotation_requests_handoff_when_idle() -> Result<()> {
 
 #[test]
 fn rotation_kills_and_respawns_after_commit() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os("AGM_ROT_TEMPLATE_CHILD").is_none() {
+        return with_worker_template("rotation_kills_and_respawns_after_commit");
+    }
     let store = setup("opencode", "idle")?;
     let hc = opencode_hc();
     let git = FakeGit {
@@ -261,6 +265,10 @@ fn rotation_respects_policy_off() -> Result<()> {
 
 #[test]
 fn rotation_at_max_workers_replaces_old_worker() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os("AGM_ROT_TEMPLATE_CHILD").is_none() {
+        return with_worker_template("rotation_at_max_workers_replaces_old_worker");
+    }
     let store = setup("opencode", "idle")?;
     let mut cfg = Config::builtin();
     cfg.policy.max_workers = 1; // thợ cũ là thợ duy nhất
@@ -1527,19 +1535,20 @@ fn requested_continues_when_handoff_file_ready_even_if_old_exited() -> Result<()
 #[cfg(windows)]
 #[test]
 fn rotation_successor_without_brief_needs_attention_not_respawn() -> Result<()> {
+    with_worker_template("rotation_successor_without_brief_child")
+}
+
+#[cfg(windows)]
+fn with_worker_template(test: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("worker-mid.md"),
         "---\ncommand: opencode --agent worker\n---\nBạn là thợ.\n",
     )?;
     let out = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "rotation_successor_without_brief_child",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env("AGM_HC_TEMPLATES", dir.path())
-        .env("AGM_ROT_NO_BRIEF_CHILD", "1")
+        .env("AGM_ROT_TEMPLATE_CHILD", "1")
         .output()?;
     assert!(
         out.status.success(),
@@ -1553,7 +1562,7 @@ fn rotation_successor_without_brief_needs_attention_not_respawn() -> Result<()> 
 #[cfg(windows)]
 #[test]
 fn rotation_successor_without_brief_child() -> Result<()> {
-    if std::env::var_os("AGM_ROT_NO_BRIEF_CHILD").is_none() {
+    if std::env::var_os("AGM_ROT_TEMPLATE_CHILD").is_none() {
         return Ok(());
     }
     let store = setup("opencode", "idle")?;

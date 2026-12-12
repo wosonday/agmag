@@ -306,9 +306,6 @@ struct LayoutHeights {
 
 /// Rows a section needs for its content, borders included.
 fn section_desired_rows(sec: Section, data: &GlobalData, width: u16) -> u16 {
-    if sec == Section::Messages {
-        return MESSAGES_MIN;
-    }
     let content_rows = match sec {
         Section::Quota => data
             .snap
@@ -345,7 +342,7 @@ fn section_desired_rows(sec: Section, data: &GlobalData, width: u16) -> u16 {
                 render_section_body(snap, sec, inner).lines().count().max(1)
             })
             .unwrap_or(1),
-        Section::Messages => unreachable!(),
+        Section::Messages => return MESSAGES_MIN,
     };
     (content_rows as u16)
         .saturating_add(2)
@@ -700,7 +697,10 @@ fn draw_sections(
 
 /// One section per fitted height. The heights were computed for the whole frame, so rounding is
 /// absorbed by the last panel instead of leaving gaps between sections.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "section heights and the base index locate resize handles in the hit map"
+)]
 fn draw_stacked(
     frame: &mut Frame,
     area: Rect,

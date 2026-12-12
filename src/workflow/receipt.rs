@@ -69,6 +69,8 @@ pub fn config_hash_at(git: &dyn Git, cwd: &str, head: &str) -> Result<String> {
 
 /// FNV-1a 64 over length-prefixed path/content records, sorted by path then content.
 pub fn config_hash<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    // Every byte length must fit the receipt's fixed eight-byte little-endian prefix.
+    const { assert!(usize::BITS <= u64::BITS) }
     let mut files: Vec<_> = files
         .into_iter()
         .filter(|(path, _)| is_config(path))
@@ -77,12 +79,8 @@ pub fn config_hash<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
     let mut hash = 0xcbf29ce484222325u64;
     for (path, content) in files {
         for field in [path, content] {
-            for byte in u64::try_from(field.len())
-                .expect("receipt field length fits u64")
-                .to_le_bytes()
-                .into_iter()
-                .chain(field.bytes())
-            {
+            let length = (field.len() as u64).to_le_bytes();
+            for byte in length.into_iter().chain(field.bytes()) {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
             }
         }

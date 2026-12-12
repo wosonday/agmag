@@ -36,3 +36,18 @@ pub mod store;
 pub mod sysmon;
 pub mod workflow;
 pub mod wsl;
+
+/// Run one blocking operation without keeping a timed-out caller waiting.
+fn spawn_result<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        if let Err(mpsc::SendError(late_result)) = tx.send(work()) {
+            // A timeout or cancellation disconnected the only receiver.
+            drop(late_result);
+        }
+    });
+    rx
+}

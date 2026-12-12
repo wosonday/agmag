@@ -1,6 +1,6 @@
 # Đặc tả nâng cấp `agm` (`agmag` v0.2.0 → v0.7.0): MCP Server + Durable Workflow Engine
 
-> **Cập nhật 12/12/2026 · AGM 0.12.0 đang phát triển**
+> **Cập nhật 12/12/2026 · AGM 0.12.0 · chuẩn bị phát hành**
 >
 > [Đặc tả Windows và WSL](docs/superpowers/specs/2026-12-12-agm-0.12.0-windows-wsl-design.md) · [Kế hoạch A1–A6 và tiêu chí nghiệm thu](docs/superpowers/plans/2026-12-12-agm-0.12.0-plan.md). Các giai đoạn bên dưới lưu lại thiết kế từ 0.2 đến 0.8.
 

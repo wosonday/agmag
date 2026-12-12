@@ -14,7 +14,7 @@
 
 Và cho bạn can thiệp có kiểm soát: giao việc có giới hạn số thợ và ngân sách, trả lời agent, dừng agent (Codex/Claude chỉ khi **bạn** ra lệnh), tự **xoay vòng** thợ OpenCode khi ngữ cảnh đầy, và **bàn giao sang phiên mới** cho Claude Code/Codex mà không bao giờ tự kill phiên cũ.
 
-> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.11.4** — xem [CHANGELOG.md](CHANGELOG.md).
+> Nền tảng chính: Windows 11 (cũng chạy trên Linux/macOS). Viết bằng Rust, một tệp `agm.exe`, không cần runtime. Phiên bản hiện tại: **0.12.0** — xem [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -44,7 +44,7 @@ Cần [Rust](https://rustup.rs) (có `cargo`).
 git clone <địa chỉ repo này> agmag
 cd agmag
 cargo install --path .          # chép agm.exe vào ~/.cargo/bin (đã có trong PATH)
-agm --version                   # agm 0.11.4
+agm --version                   # agm 0.12.0
 ```
 
 > `cargo build --release` **chỉ** tạo `target\release\agm.exe` — gõ `agm` sẽ báo "not recognized". Hãy dùng `cargo install --path .`.
@@ -52,11 +52,11 @@ agm --version                   # agm 0.11.4
 
 > Trước khi nâng cấp lên 0.10.2 bằng `cargo install`, dừng daemon, TUI, board và mọi `agm mcp`. Khóa thư mục của agm 0.9/0.10.1 không chặn lẫn với khóa tệp mới; không chạy đồng thời bản cũ và mới để ghi.
 
-> Nâng cấp lên 0.11.4: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` nạp lại cấu hình nhưng không thay binary đang cài. Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy, nên dừng daemon trước. Interval được nhớ trong `daemon.json` và sống qua lần nâng cấp; daemon 0.11.2 không có tệp này nên dùng 10 giây.
+> Trước khi nâng cấp lên 0.12.0, dừng AGM và [sao lưu dữ liệu](docs/AGM-0.4.0-GUIDE.md#13-agm-0120-trên-windows-và-wsl). Trình tự: `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`. `agm daemon restart` nạp lại cấu hình nhưng không thay binary đang cài. Trên Windows, `cargo install --path .` lỗi `os error 5` khi daemon còn chạy, nên dừng daemon trước. Interval được nhớ trong `daemon.json` và sống qua lần nâng cấp; daemon 0.11.2 không có tệp này nên dùng 10 giây.
 
 Dữ liệu của agm nằm ở `~/.agmag/` (`agm.db`, `providers.toml`). Đổi bằng biến môi trường `AGM_HOME` (các biến khác: xem [mục 10](#10-cấu-hình)).
 
-> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.11.4 dùng schema v14: `provider_wait_ms` (INTEGER, mặc định NULL) trên `rotations` và `task_runs`, tức đồng hồ chờ provider. Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`. Schema v13 (0.11.1) thêm bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; schema v12 (0.10.3) đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
+> CSDL tự migrate ở lần chạy đầu (có rollback nếu lỗi). Bản 0.12.0 nâng lên schema v15 và gán phiên cũ cho tài khoản `win`. Bản 0.11.4 dùng schema v14: `provider_wait_ms` (INTEGER, mặc định NULL) trên `rotations` và `task_runs`, tức đồng hồ chờ provider. Bản 0.11.2 vẫn mở được CSDL v14 vì nó chấp nhận `user_version >= 13`. Schema v13 (0.11.1) thêm bảng `lane_receipts` lưu biên nhận `agm gate run` của lane thủ công; schema v12 (0.10.3) đã thêm `retire_pending`, `gate_sha` mặc định NULL và `review_cap_extra` mặc định `0` vào `task_runs`.
 
 ## 2. Dùng ngay trong 1 phút
 

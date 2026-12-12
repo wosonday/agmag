@@ -256,8 +256,8 @@ pub fn run(
 ) -> Result<()> {
     // The reader hands one line over and then waits for `resume`, so no line read is pending while
     // the board owns the console (the board must not lose key events to a blocked stdin reader).
-    let (tx, rx) = mpsc::channel::<String>();
-    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::sync_channel::<String>(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let input = stdin.lock();
@@ -358,7 +358,9 @@ pub fn run(
         }
         // This line is fully handled (the board, if it ran, has given the console back): let the
         // reader fetch exactly one more line.
-        let _ = resume_tx.send(());
+        if resume_tx.send(()).is_err() {
+            return Ok(());
+        }
     }
 }
 

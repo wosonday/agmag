@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::config::{Config, DEFAULT_ACCOUNT};
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::model::{LineOutcome, ParseEvent, Source};
-use crate::parse::parser_for;
+use crate::parse::{ParseError, parser_for};
 use crate::store::{Cursor, Store};
 
 pub struct Roots {
@@ -16,13 +16,50 @@ pub struct Roots {
 }
 
 impl Roots {
-    pub fn from_home() -> Roots {
-        let home = dirs::home_dir().expect("home directory is unavailable");
-        Roots {
-            codex: home.join(".codex").join("sessions"),
-            claude: home.join(".claude").join("projects"),
-        }
+    pub fn from_home() -> Result<Self> {
+        Ok(Self {
+            codex: local_source_path(Source::Codex)?,
+            claude: local_source_path(Source::Claude)?,
+        })
     }
+}
+
+/// Resolve only the requested local source. Account-specific paths take precedence at the caller.
+pub fn local_source_path(source: Source) -> Result<PathBuf> {
+    let (key, relative) = match source {
+        Source::Codex => ("AGM_CODEX_DIR", ".codex/sessions"),
+        Source::Claude => ("AGM_CLAUDE_DIR", ".claude/projects"),
+        Source::Agy => ("AGM_AGY_DIR", ".gemini/antigravity-cli"),
+        Source::OpenCode => ("AGM_OPENCODE_DB", ".local/share/opencode/opencode.db"),
+    };
+    resolve_path(
+        std::env::var_os(key).map(PathBuf::from),
+        relative,
+        dirs::home_dir,
+    )
+    .with_context(|| format!("cannot resolve {} path, set {key}", source.as_str()))
+}
+
+fn resolve_path(
+    override_path: Option<PathBuf>,
+    relative: &str,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(path) = override_path {
+        anyhow::ensure!(!path.as_os_str().is_empty(), "empty path override");
+        return Ok(path);
+    }
+    let mut path = home().context("home directory is unavailable")?;
+    path.extend(relative.split('/'));
+    Ok(path)
+}
+
+// Reject database sources before discovery or cursor changes, even for an empty file.
+fn check_line_source(source: &Source) -> Result<(), ParseError> {
+    if *source == Source::OpenCode {
+        return Err(ParseError::UnsupportedSource(source.clone()));
+    }
+    Ok(())
 }
 
 pub fn discover_source(source: Source, root: &Path, since_ms: i64) -> (Vec<PathBuf>, u64) {
@@ -96,6 +133,7 @@ pub fn ingest_source_for_account(
     since_ms: i64,
     account: &str,
 ) -> Result<IngestStats> {
+    check_line_source(&source)?;
     let (paths, dir_errors) = discover_source(source.clone(), root, since_ms);
     let mut total = IngestStats {
         skipped: dir_errors,
@@ -182,6 +220,7 @@ pub fn ingest_file_for_account(
     path: &Path,
     account: &str,
 ) -> Result<IngestStats> {
+    check_line_source(&source)?;
     let mut reader = BufReader::new(File::open(path)?);
     let metadata = reader.get_ref().metadata()?;
     let size = metadata.len();
@@ -271,4 +310,30 @@ pub fn ingest_file_for_account(
     })?;
     tx.commit()?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_path_works_without_a_home_but_default_fails() -> Result<()> {
+        let path = PathBuf::from("custom");
+        assert_eq!(resolve_path(Some(path.clone()), "default", || None)?, path);
+        assert!(resolve_path(None, "default", || None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_is_rejected_before_advancing_a_file_cursor() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let file = tempfile::NamedTempFile::new()?;
+        let err = ingest_file(&store, Source::OpenCode, file.path()).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ParseError>(),
+            Some(ParseError::UnsupportedSource(Source::OpenCode))
+        ));
+        assert!(store.cursor(&path_key(file.path()))?.is_none());
+        Ok(())
+    }
 }

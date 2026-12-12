@@ -612,7 +612,10 @@ pub fn format_message(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "message fields stay explicit alongside the store, hc client and timestamp"
+)]
 /// Gửi một tin theo mẫu §3.2. Đích `user` → hộp thư. Tin luôn được ghi lại, kể cả khi gửi thất bại.
 /// Tin từ hoặc đến headless run được ghi qua `runs`.
 pub fn send(

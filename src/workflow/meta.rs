@@ -172,12 +172,12 @@ fn starts_with_case_insensitive(path: &Path, root: &Path) -> bool {
 }
 
 pub fn shell_invocation(shell: GateShell, program: PathBuf, segment: &str) -> ShellInvocation {
-    let (args, raw_arg) = match shell.resolve() {
-        GateShell::Cmd => (
+    let (args, raw_arg) = match (shell, cfg!(windows)) {
+        (GateShell::Cmd, _) | (GateShell::Platform, true) => (
             vec!["/D".into(), "/S".into(), "/C".into()],
             Some(format!("\"{segment}\"")),
         ),
-        GateShell::Pwsh | GateShell::PowerShell => (
+        (GateShell::Pwsh | GateShell::PowerShell, _) => (
             vec![
                 "-NoLogo".into(),
                 "-NoProfile".into(),
@@ -189,8 +189,9 @@ pub fn shell_invocation(shell: GateShell, program: PathBuf, segment: &str) -> Sh
             ],
             None,
         ),
-        GateShell::Sh | GateShell::Bash => (vec!["-c".into(), segment.into()], None),
-        GateShell::Platform => unreachable!("platform shell has been resolved"),
+        (GateShell::Sh | GateShell::Bash, _) | (GateShell::Platform, false) => {
+            (vec!["-c".into(), segment.into()], None)
+        }
     };
     ShellInvocation {
         program,
@@ -378,4 +379,18 @@ pub fn docs_brief(run: &TaskRun, report_to: &str) -> String {
 
 pub fn gate_feedback(attempt: i64, tier: &str, gate: &str, error: &str) -> String {
     format!("Gate attempt {attempt} failed at tier {tier} (`{gate}`):\n{error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_invocation_matches_resolved_shell() {
+        let invoke = |shell| shell_invocation(shell, "shell".into(), "echo \"a b\"");
+        let platform = invoke(GateShell::Platform);
+        let resolved = invoke(GateShell::Platform.resolve());
+        assert_eq!(platform.args, resolved.args);
+        assert_eq!(platform.raw_arg, resolved.raw_arg);
+    }
 }

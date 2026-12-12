@@ -2,10 +2,10 @@
 
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -402,6 +402,35 @@ pub fn daemon_replay(store: &Store, file: &Path, now: i64) -> Result<usize> {
     Ok(n)
 }
 
+fn lock_child_slot(slot: &Mutex<Option<Child>>) -> MutexGuard<'_, Option<Child>> {
+    match slot.lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            // The only state is ownership of one child. Keep its handle available for reaping.
+            eprintln!("agm daemon: recovering poisoned hc child slot");
+            let guard = err.into_inner();
+            slot.clear_poison();
+            guard
+        }
+    }
+}
+
+fn reap_hc_child(slot: &Mutex<Option<Child>>) -> bool {
+    // Keep shutdown synchronized with the reader until the child has been reaped.
+    let mut guard = lock_child_slot(slot);
+    let Some(child) = guard.as_mut() else {
+        return false;
+    };
+    if let Err(err) = child.kill() {
+        eprintln!("agm daemon: failed to stop hc events: {err}");
+    }
+    if let Err(err) = child.wait() {
+        eprintln!("agm daemon: failed to reap hc events: {err}");
+    }
+    *guard = None;
+    true
+}
+
 /// Vòng lặp nền: luồng `hc events --json` (tự nối lại) + mỗi `interval` giây quét log, ghép, policy, xoay vòng.
 pub fn daemon_loop(
     store: &Store,
@@ -410,10 +439,12 @@ pub fn daemon_loop(
     mut periodic: impl FnMut(&Store) -> Result<()>,
     should_stop: impl Fn() -> bool,
 ) -> Result<()> {
+    // Keep draining hc events while periodic work calls hc. A full bounded queue could
+    // block the event pipe, and dropping events would leave policy with stale state.
     let (tx, rx) = mpsc::channel::<String>();
     let hc_bin = std::env::var("AGM_HC_BIN").unwrap_or_else(|_| "hc".into());
     let stop = Arc::new(AtomicBool::new(false));
-    let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let child_slot = Arc::new(Mutex::new(None));
     {
         let stop = Arc::clone(&stop);
         let child_slot = Arc::clone(&child_slot);
@@ -428,7 +459,7 @@ pub fn daemon_loop(
                 {
                     Ok(mut child) => {
                         let out = child.stdout.take();
-                        *child_slot.lock().expect("hc child slot") = Some(child);
+                        *lock_child_slot(&child_slot) = Some(child);
                         // A stop that lands between the flag check and the spawn must not block on the pipe.
                         if !stop.load(Ordering::SeqCst)
                             && let Some(out) = out
@@ -439,12 +470,8 @@ pub fn daemon_loop(
                                 }
                             }
                         }
-                        match child_slot.lock().expect("hc child slot").take() {
-                            Some(mut child) => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                            }
-                            None => break, // The loop already killed and reaped it.
+                        if !reap_hc_child(&child_slot) {
+                            break; // The loop already took the child for cleanup.
                         }
                     }
                     Err(e) => eprintln!("agm daemon: không chạy được `{hc_bin} events`: {e}"),
@@ -510,10 +537,7 @@ pub fn daemon_loop(
     };
     // Reap the exact hc child we spawned; it ignores the stop file on its own.
     stop.store(true, Ordering::SeqCst);
-    if let Some(mut child) = child_slot.lock().expect("hc child slot").take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    reap_hc_child(&child_slot);
     result
 }
 
@@ -521,6 +545,27 @@ pub fn daemon_loop(
 mod daemon_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn poisoned_slot_still_allows_child_cleanup_once() -> Result<()> {
+        let child = quiet_command(std::env::current_exe()?)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()?;
+        let slot = Mutex::new(Some(child));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _guard = lock_child_slot(&slot);
+                panic!("simulate a worker failing while holding the child slot");
+            });
+            assert!(worker.join().is_err());
+        });
+        assert!(slot.is_poisoned());
+        assert!(reap_hc_child(&slot));
+        assert!(!slot.is_poisoned());
+        assert!(!reap_hc_child(&slot));
+        Ok(())
+    }
 
     #[test]
     fn daemon_loop_exits_when_stop_requested() -> Result<()> {

@@ -30,11 +30,16 @@ pub struct Ctx<'a> {
     pub now_ms: i64,
 }
 
+enum PendingAction {
+    Kill(String),
+    Interrupt(String),
+}
+
 /// Session state carried between command lines (moved from `tui::run`).
 pub struct CmdState {
     view: Vec<Section>,
     scope: Option<ProjectKey>,
-    pending: Option<TuiCmd>,
+    pending: Option<PendingAction>,
     cleanup_list: Option<Vec<CleanupCandidate>>,
     cleanup_selected: Option<Vec<CleanupCandidate>>,
     roots_cache: RootCache,
@@ -133,11 +138,12 @@ fn outcome(line: &str, st: &mut CmdState, ctx: &Ctx, front: Front) -> Outcome {
         if line.trim() == "y" {
             let user = confirmed_caller(ctx);
             let res = match &cmd {
-                TuiCmd::Kill(t) => actions::kill(ctx.store, ctx.hc, &user, t, ctx.now_ms)
+                PendingAction::Kill(t) => actions::kill(ctx.store, ctx.hc, &user, t, ctx.now_ms)
                     .map(|()| format!("killed {t}")),
-                TuiCmd::Interrupt(t) => actions::interrupt(ctx.store, ctx.hc, &user, t, ctx.now_ms)
-                    .map(|()| format!("interrupted {t}")),
-                _ => Ok(String::new()),
+                PendingAction::Interrupt(t) => {
+                    actions::interrupt(ctx.store, ctx.hc, &user, t, ctx.now_ms)
+                        .map(|()| format!("interrupted {t}"))
+                }
             };
             return match res {
                 Ok(msg) => Outcome::Note(NoteKind::Ok, msg),
@@ -152,14 +158,15 @@ fn outcome(line: &str, st: &mut CmdState, ctx: &Ctx, front: Front) -> Outcome {
         Ok(TuiCmd::Quit) => Outcome::Quit,
         Ok(TuiCmd::Refresh) => Outcome::None,
         Ok(TuiCmd::Cleanup(arg)) => cleanup_command(arg, st, ctx, width.saturating_sub(1)),
-        Ok(cmd @ (TuiCmd::Kill(_) | TuiCmd::Interrupt(_))) => {
-            let prompt_desc = match &cmd {
-                TuiCmd::Kill(t) => format!("kill {t}"),
-                TuiCmd::Interrupt(t) => format!("interrupt {t}"),
-                _ => unreachable!(),
-            };
-            st.pending = Some(cmd);
-            Outcome::NeedsConfirm(crate::tui::confirmation_note(&prompt_desc))
+        Ok(TuiCmd::Kill(t)) => {
+            let prompt = crate::tui::confirmation_note(&format!("kill {t}"));
+            st.pending = Some(PendingAction::Kill(t));
+            Outcome::NeedsConfirm(prompt)
+        }
+        Ok(TuiCmd::Interrupt(t)) => {
+            let prompt = crate::tui::confirmation_note(&format!("interrupt {t}"));
+            st.pending = Some(PendingAction::Interrupt(t));
+            Outcome::NeedsConfirm(prompt)
         }
         Ok(TuiCmd::Reply(id, text)) => {
             let (kind, msg) = match actions::reply(ctx.store, ctx.hc, id, &text, ctx.now_ms) {
@@ -662,6 +669,27 @@ mod tests {
             "{:?}",
             hc.calls.borrow()
         );
+    }
+
+    #[test]
+    fn confirmed_interrupt_only_interrupts_the_prompted_terminal() {
+        let store = Store::open_in_memory().expect("store");
+        let cfg = Config::builtin();
+        let hc = FakeHc::default();
+        let who = user();
+        let mut st = CmdState::new(&store);
+        let mut dispatch = |line: &str| run(line, &mut st, &store, &cfg, &hc, &who, Front::App);
+
+        assert!(matches!(
+            dispatch("interrupt t2").outcome,
+            Outcome::NeedsConfirm(prompt) if prompt.contains("interrupt t2")
+        ));
+        assert!(hc.calls.borrow().is_empty());
+        assert_eq!(
+            dispatch("y").outcome,
+            Outcome::Note(NoteKind::Ok, "interrupted t2".into())
+        );
+        assert_eq!(hc.calls.borrow().as_slice(), ["interrupt t2"]);
     }
 
     #[test]

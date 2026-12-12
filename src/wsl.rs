@@ -385,17 +385,6 @@ for tool in "$@"; do
 done
 "#;
 
-fn probe_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        if let Err(mpsc::SendError(late_result)) = tx.send(work()) {
-            // The host already reported a timeout or cancelled the probe. No receiver can retry.
-            drop(late_result);
-        }
-    });
-    rx
-}
-
 fn probe_login(distro: &str, tools: &[String], deadline: Instant) -> Result<String> {
     const OUTPUT_LIMIT: usize = 64 * 1024;
     anyhow::ensure!(valid_distro(distro), "missing or invalid WSL distro");
@@ -424,7 +413,7 @@ fn probe_login(distro: &str, tools: &[String], deadline: Instant) -> Result<Stri
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().context("cannot start WSL distro probe")?;
     let stdout = child.stdout.take().context("missing WSL stdout")?;
-    let rx = probe_worker(move || {
+    let rx = crate::spawn_result(move || {
         let mut output = Vec::new();
         stdout
             .take(OUTPUT_LIMIT as u64 + 1)
@@ -545,7 +534,7 @@ pub fn check_accounts(cfg: &crate::config::Config) -> Vec<WslCheck> {
         // Even directory metadata on a disconnected UNC share can block the caller.
         if let Some(home) = check.home.clone() {
             let cfg = account.clone();
-            let rx = probe_worker(move || check_roots(cfg, &home));
+            let rx = crate::spawn_result(move || check_roots(cfg, &home));
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok((roots, warnings)) => {
                     check.roots = roots;

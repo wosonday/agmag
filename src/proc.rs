@@ -516,9 +516,11 @@ fn terminate(process: &Process) -> bool {
     }
     // SAFETY: handle is non-null and owned here.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    // SAFETY: the handle has PROCESS_TERMINATE rights and still refers to the checked process.
-    windows_process_start(handle.as_raw_handle()) == Some(process.start_time())
-        && unsafe { TerminateProcess(handle.as_raw_handle(), 1) != 0 }
+    if windows_process_start(handle.as_raw_handle()) != Some(process.start_time()) {
+        return false;
+    }
+    // SAFETY: OwnedHandle keeps the start-time-checked handle open with PROCESS_TERMINATE rights.
+    unsafe { TerminateProcess(handle.as_raw_handle(), 1) != 0 }
 }
 
 #[cfg(windows)]

@@ -1,7 +1,7 @@
 # agm 0.4.0: chức năng mới, cách tiếp cận và hướng dẫn sử dụng
 
 > Áp dụng cho `agmag` **0.4.0** (merge vào `main` ngày 2026-11-22, commit `577ea3b`); các thay đổi **0.5.0–0.8.0** nằm ở [§10](#10-từ-050-đến-070) và [§11](#11-agm-080-phase-4).
-> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.11.4**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.4) ở [§12](#12-agm-011x-đợt-3).
+> Hướng dẫn khóa và nâng cấp bên dưới đã cập nhật cho **0.12.0**; khóa thư mục của 0.9/0.10.1 không còn áp dụng. Các thay đổi của **0.10.0–0.10.3** nằm rải trong §10–§11, còn Đợt 3 (0.11.0–0.11.4) ở [§12](#12-agm-011x-đợt-3).
 > Kế hoạch triển khai gốc: [`docs/superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md`](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md).
 > Đặc tả đề xuất: `D:\.harnessing\agent-tutorial\AGM-UPGRADE-SPEC.md`. Đây là Phase 1 của spec; Phase 2 (workflow) và Phase 3 (skills over MCP, TUI workflow, chặn cứng ngân sách provider) đã phát hành trong 0.6.0/0.7.0, Phase 4 trong 0.8.0 (xem §10 và §11).
 
@@ -110,7 +110,7 @@ Get-Process agm -ErrorAction SilentlyContinue   # phải không in gì; nếu c�
 # 2. Cài bản mới
 cd D:\Project\agmag
 cargo install --path . --offline
-agm --version                                    # agm 0.11.4 (bản hiện tại)
+agm --version                                    # agm 0.12.0 (bản hiện tại)
 
 # 3. Chạy lại daemon
 agm daemon --bg
@@ -678,3 +678,11 @@ Guard lint-bypass của workflow và `agm gate run` bảo vệ toàn bộ tệp 
 **Cảnh báo trong hộp thư.** Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp quota đã ẩn mở một mục `retired_budget` (không mở trùng khi mục cũ còn mở; sau khi đóng chỉ mở lại khi có dòng mới hơn). Bucket `agy` có id lạ không còn bị gộp vào provider khác: `agy quota bucket "gemini-flash-weekly" (window "weekly") is not recognised; agm ignores it until a release maps it` xuất hiện một lần cho mỗi id, và `agm quota --refresh` liệt kê các id đã bỏ qua.
 
 **Nâng cấp.** Vẫn là `agm daemon stop` → `cargo install --path .` → `agm daemon --bg`; schema giữ nguyên v14.
+
+## 13. AGM 0.12.0 trên Windows và WSL
+
+1. Xác định thư mục dữ liệu theo `AGM_HOME` hoặc mặc định `~/.agmag`. Chạy `agm daemon stop`, đóng các trình khách AGM và xác nhận bằng `agm daemon status`. Giữ lại bản cài cũ.
+2. Sao lưu nhất quán `agm.db` bằng SQLite backup và sao chép `providers.toml` nếu có. Tránh sao chép riêng tệp DB khi còn WAL. Kiểm tra bản sao bằng `PRAGMA integrity_check` trước khi nâng cấp.
+3. Cài bản mới bằng `cargo install --locked --path .`. Kiểm tra `agm --version`. Lần mở cơ sở dữ liệu đầu tiên tự nâng schema v14 lên v15. Mọi phiên cũ có `sessions.account = 'win'`.
+4. Nếu cần WSL, thêm [cấu hình tài khoản](../README_vi.md#10-cấu-hình). Chạy `agm sys --check --json`, `agm scan --days 1`, `agm cost --by account` và `agm quota --account wsl`. Kiểm tra các cảnh báo trong `wsl` ngay cả khi lệnh trả mã 0. Chạy một daemon trên Windows bằng `agm daemon --bg`.
+5. Để quay lại, dừng mọi tiến trình AGM, giữ nguyên thư mục đã nâng cấp và khôi phục bản sao cùng cấu hình vào một thư mục sạch. Trỏ `AGM_HOME` tới đó, dùng lại binary cũ và kiểm tra số phiên trước khi bật daemon. Không dùng lại tệp WAL hoặc SHM của bản v15 với bản sao v14. Các phiên phát sinh sau khi sao lưu cần được quét lại.

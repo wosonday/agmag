@@ -62,13 +62,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.11.4");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.12.0");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.11.4";
+    let version = "0.12.0";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -84,7 +84,7 @@ fn release_version_is_consistent_across_version_files() {
         "Cargo.lock agmag entry must be {version}"
     );
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
-    let heading = format!("## [{version}] - 2026-12-10");
+    let heading = format!("## [{version}] - 2026-12-12");
     assert!(
         changelog.lines().any(|line| line == heading),
         "CHANGELOG.md must have the heading {heading}"
@@ -318,6 +318,87 @@ fn cost_json_unknown_model_null_usd() {
         .expect("mystery-1 row");
     assert!(row["cost_usd"].is_null());
     assert!(row["usage"]["output"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn cli_wsl_outage_keeps_local_scan_and_recovers_without_false_coverage() -> anyhow::Result<()> {
+    let tmp = sandbox(None);
+    let root = tmp.path();
+    let cfg = root.join("home/providers.toml");
+    let accounts = r#"
+[accounts.win]
+env="windows"
+tools=["codex"]
+[accounts.wsl]
+env="wsl"
+distro="Ubuntu-D"
+tools=["agy","codex"]
+"#;
+    fs::write(&cfg, accounts)?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agm"))
+            .args(args)
+            .env("AGM_HOME", root.join("home"))
+            .env("AGM_CODEX_DIR", root.join("codex"))
+            .env("AGM_WSL_BIN", root.join("missing-wsl"))
+            .env("AGM_WSL_ROOT", root.join("linux"))
+            .env_remove("AGM_RUN_ID")
+            .output()
+    };
+    let scan = run(&["scan", "--json"])?;
+    let stats = json(&scan);
+    assert_eq!(stats["files"], 1);
+    assert_eq!(stats["skipped"], 2);
+    assert!(String::from_utf8_lossy(&scan.stderr).contains("codex@wsl"));
+    let store = agmag::store::Store::open(&root.join("home/agm.db"))?;
+    assert!(store.covered_since("codex")?.is_some());
+    assert!(store.covered_since("codex@wsl")?.is_none());
+    assert!(store.covered_since("agy@wsl")?.is_none());
+
+    let sessions = root.join("linux/home/test/.codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    fs::create_dir_all(root.join("linux/home/test/.gemini/antigravity-cli/brain"))?;
+    fs::write(
+        sessions.join("rollout-recovered.jsonl"),
+        fs::read("tests/fixtures/codex/mini.jsonl")?,
+    )?;
+    fs::write(&cfg, format!("{accounts}home=\"/home/test\"\n"))?;
+    let recovered = json(&run(&["scan", "--json"])?);
+    assert_eq!(recovered["skipped"], 0);
+    assert!(store.covered_since("codex@wsl")?.is_some());
+    assert!(store.covered_since("agy@wsl")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn cli_explicit_wsl_log_path_skips_home_probe() -> anyhow::Result<()> {
+    let tmp = sandbox(None);
+    let root = tmp.path();
+    fs::write(
+        root.join("home/providers.toml"),
+        r#"
+[accounts.win]
+env="windows"
+tools=["claude"]
+[accounts.wsl]
+env="wsl"
+distro="Ubuntu-D"
+codex_dir="/codex"
+tools=["codex"]
+"#,
+    )?;
+    let out = Command::new(env!("CARGO_BIN_EXE_agm"))
+        .args(["ls", "--json", "--days", "36500"])
+        .env("AGM_HOME", root.join("home"))
+        .env("AGM_CLAUDE_DIR", root.join("empty"))
+        .env("AGM_WSL_ROOT", root)
+        .env("AGM_WSL_BIN", root.join("missing-wsl"))
+        .env_remove("AGM_RUN_ID")
+        .output()?;
+    let rows = json(&out);
+    assert_eq!(rows.as_array().map(Vec::len), Some(1));
+    assert_eq!(rows[0]["account"], "wsl");
+    Ok(())
 }
 
 #[test]

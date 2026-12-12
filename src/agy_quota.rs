@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Transaction, TransactionBehavior};
@@ -328,12 +328,8 @@ impl AgyQuotaPoller {
             .last_start_ms
             .is_none_or(|last| now_ms - last >= self.interval_ms);
         if due && self.pending.is_none() {
-            let (tx, rx) = mpsc::channel();
             let fetch = self.fetch.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(fetch());
-            });
-            self.pending = Some(rx);
+            self.pending = Some(crate::spawn_result(move || fetch()));
             self.last_start_ms = Some(now_ms);
         }
         Ok(())

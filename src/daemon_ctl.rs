@@ -91,8 +91,12 @@ pub struct DaemonGuard {
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         // Keep the lock until PID cleanup finishes so the next daemon can safely publish its PID.
-        let _ = fs::remove_file(&self.stop);
-        let _ = fs::remove_file(&self.pid);
+        for path in [&self.stop, &self.pid] {
+            if let Err(err) = remove_if_present(path) {
+                // Drop may run during unwinding. A closed stderr must not cause a panic.
+                let _ = writeln!(std::io::stderr().lock(), "Warning: {err:#}");
+            }
+        }
     }
 }
 
@@ -461,8 +465,11 @@ fn publish(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> {
     let written = file.write_all(bytes);
     drop(file);
     if let Err(err) = written.and_then(|()| fs::rename(tmp, path)) {
-        let _ = fs::remove_file(tmp);
-        return Err(err).with_context(|| format!("Publish {}", path.display()));
+        let context = match remove_if_present(tmp) {
+            Ok(()) => format!("Publish {}", path.display()),
+            Err(cleanup) => format!("Publish {} (cleanup failed: {cleanup:#})", path.display()),
+        };
+        return Err(err).context(context);
     }
     Ok(())
 }

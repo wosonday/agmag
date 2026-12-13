@@ -24,12 +24,13 @@ IGNORED = {
     ".ruff_cache",
     "outputs",
     "dist",
+    "target",
     "node_modules",
     "__pycache__",
 }
 REQUIRED = {
     "AGENTS-TUTORIAL.md", "BOT-CEO.md", "HERDR-CORE-BOT.md",
-    # docs/ is English-only; the root rule documents stay Vietnamese.
+    # Root rule documents stay Vietnamese; docs/ holds English guides plus Vietnamese AGM guides.
     "docs/README.md", "docs/HARNESS-LINT.md", "docs/VERIFICATION-LAYERS.md",
 }
 TEMPLATE_REQUIRED_REFS = (

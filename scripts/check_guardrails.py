@@ -37,6 +37,8 @@ STATIC_CONFIG_PATTERNS = (
 
 PROTECTED_PREFIXES = (".agents/memory/published/", ".ua/")
 TEST_FILE_RE = re.compile(r"(?:^|/)tests?/.*\.py$|(?:^|/)(?:test_.*|.*_test)\.py$")
+DOMAIN_FILE_RE = re.compile(r"(?:^|/)domain/.*\.py$")
+TRY_BOUNDARY_RE = re.compile(r"#\s*boundary:\s*(io|parse|orchestration|process|ui)\b")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 VERIFY_SCRIPT_EXACT = {"lint", "typecheck", "check", "test", "verify", "ci"}
@@ -467,6 +469,60 @@ def check_python_test_try(
     return findings
 
 
+def check_python_try_boundary(
+    repo: Path,
+    head: str,
+    entries: list[tuple[str, str, str | None]],
+) -> list[Finding]:
+    """Enforce marked try/except boundaries and ban try/except in domain/** modules."""
+    findings: list[Finding] = []
+    try_nodes = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    for status, path, _ in entries:
+        if status.startswith("D") or Path(path).suffix.lower() not in PY_EXTS or TEST_FILE_RE.search(path):
+            continue
+        text = git_show_text(repo, head, path)
+        if text is None:
+            continue
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=path)
+        except SyntaxError as exc:
+            findings.append(
+                Finding(
+                    path,
+                    exc.lineno or 1,
+                    "GUARD007",
+                    "SyntaxError while inspecting Python file for try/except boundaries.",
+                )
+            )
+            continue
+        in_domain = bool(DOMAIN_FILE_RE.search(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, try_nodes) or not node.handlers:
+                continue
+            line_no = getattr(node, "lineno", 1)
+            source_line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
+            if in_domain:
+                findings.append(
+                    Finding(
+                        path,
+                        line_no,
+                        "GUARD007",
+                        "try/except is forbidden in pure domain/** modules; handle errors at an io/parse/orchestration/process/ui boundary.",
+                    )
+                )
+            elif not TRY_BOUNDARY_RE.search(source_line):
+                findings.append(
+                    Finding(
+                        path,
+                        line_no,
+                        "GUARD007",
+                        "try/except requires '# boundary: io|parse|orchestration|process|ui' on the try line.",
+                    )
+                )
+    return findings
+
+
 def run_checks(args: argparse.Namespace) -> list[Finding]:
     repo = args.repo.resolve()
     base = resolve_commit(repo, args.base)
@@ -486,6 +542,8 @@ def run_checks(args: argparse.Namespace) -> list[Finding]:
         findings.extend(check_commit_prefix(repo, base, head, args.commit_prefix))
     if args.check_test_try:
         findings.extend(check_python_test_try(repo, head, entries))
+    if args.check_try_boundary:
+        findings.extend(check_python_try_boundary(repo, head, entries))
     return sorted(set(findings))
 
 
@@ -509,6 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-config-change", action="store_true")
     parser.add_argument("--allow-protected-paths", action="store_true")
     parser.add_argument("--check-test-try", action="store_true")
+    parser.add_argument("--check-try-boundary", action="store_true")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     return parser
 

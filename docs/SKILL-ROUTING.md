@@ -1,5 +1,7 @@
 # Skill Routing by Phase, Role and Work Type
 
+The [four-role team](AGM-TEAM.md) uses OpenCode Free-Only (`opencode/deepseek-v4.1-flash-free`) for narrow leaf `worker-fast` tasks, and native **Codex (`openai/gpt-6.3-astra`)** + **`agy` effort `medium`** (`gemini-4-hydrogen-medium` / `gemini-4-neon-medium` / `claude-sonnet-5-5-medium`) for `worker-mid` and `worker-strong`. The tier determines model routing, scope, tests and review.
+
 This is the operational guide for selecting skills alongside Ponytail in [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md). Use `agm skills resolve <csv>` to resolve a comma-separated list to local `SKILL.md` paths; check the target client's actual skill IDs separately.
 
 ## 1. Compose Three Layers
@@ -28,11 +30,15 @@ Map the total **SNC score (`S + N + C`, 0-6)** and any hotspot flag to the execu
 
 | SNC Score / Guard | Default `tier` | Phase and routing requirement |
 |---|---|---|
-| **0-1** (with `C = 0`) | `nhanh` (`worker-fast`) | Direct `implementation`; use `work_type: mechanical` (`skills:` empty) for pure rename/format tasks, or `feature`/`bugfix` when logic changes |
-| **2-3** (with `C <= 1`) | `vừa` (`worker-mid`) | Direct `implementation` with one primary workflow (`test-driven-development` or `systematic-debugging`) plus one domain skill |
-| **4-6**, `C = 2`, or `touches_hotspot: true` | `mạnh` (`worker-strong`, Codex or agy) | Do **not** dispatch to `worker-fast`; run `system-design` / `adr` / `writing-plans` first when `N = 2`, and require independent cross-family review for high-risk paths |
+| **0-1** (with `C = 0`) | `nhanh` (`worker-fast`: OpenCode Free) | Direct `implementation`; use `work_type: mechanical` (`skills:` empty) for pure rename/format tasks, or `feature`/`bugfix` when logic changes |
+| **2-3** (with `C <= 1`) | `vừa` (`worker-mid`: `agy` effort `medium` or Codex WSL) | Direct `implementation` with one primary workflow (`test-driven-development` or `systematic-debugging`) plus one domain skill |
+| **4-6**, `C = 2`, or `touches_hotspot: true` | `mạnh` (`worker-strong`: Codex or `agy` effort `medium`) | Do **not** dispatch to `worker-fast` (OpenCode Free); run `system-design` / `adr` / `writing-plans` first when `N = 2`, and require independent cross-family review for high-risk paths |
 
-The canonical implementation of this mapping is `get_tier()` in `scripts/harness_routing.py`, and Task Briefs may include `snc: S/N/C` (checked by `templates/check_brief.py`). When `C = 2`—or when a flow involves event ordering, retries, or multi-state transitions even with `C < 2`—**assess** whether opt-in Layer 4 TLA+/TLC modeling applies ([VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md#6-layer-4-opt-in-tla--tlc-statechart-playbook)); do not default to TLA+ for CRUD or UI work, and treat `/statechart` or `/create-formal-verification-skill` as optional repo patterns resolved via `skill_refs` only if installed.
+The canonical implementation of this mapping is `get_tier()` in `scripts/harness_routing.py`, and Task Briefs may include `snc: S/N/C` (checked by `templates/check_brief.py`).
+
+- **OSS Prior-Art Research (`N = 2` / Unfamiliar Features):** Before coding an unfamiliar feature or technique from scratch (when no proven pattern exists in-repo; skip for `N = 0` mechanical edits or familiar `≤ 3` file fixes), the Coordinator/Architect searches and compares **2–3 established GitHub open-source implementations** during `discovery` / `system-design` / `planning` (comparing architecture, trade-offs, edge cases, maintenance, and **license compatibility**; optionally offloading the comparison to `agy` or `gemini-api` without sending repo secrets). Choose whether to adopt an existing package or adapt a proven pattern, and record the decision in `.agents/decisions/<ID>.md` or Brief `refs:` before dispatching workers—avoiding trial-and-error coding, wasted tokens, and unnecessary custom complexity. Workers remain scope-locked to the Brief and do not browse GitHub.
+
+When `C = 2`—or when a flow involves event ordering, retries, or multi-state transitions even with `C < 2`—**assess** whether opt-in Layer 4 TLA+/TLC modeling applies ([VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md#6-layer-4-opt-in-tla--tlc-statechart-playbook)); do not default to TLA+ for CRUD or UI work, and treat `/statechart` or `/create-formal-verification-skill` as optional repo patterns resolved via `skill_refs` only if installed.
 
 ## 2. Canonical Workflow Matrix
 
@@ -101,13 +107,15 @@ The matrix chooses a workflow, not a model. `audit` (`script/CI`) is determinist
 
 ### 4.1. Pre-Dispatch Index Resolution
 
-When a domain catalog such as [agent-skills-standard](https://github.com/HoangNguyen0403/agent-skills-standard) is installed, **only the coordinator/manager** (Claude CEO or Codex manager) consults category indexes (`_INDEX.md`) to map file globs and task keywords to a concrete domain `SKILL.md` before dispatch:
+When a domain catalog such as [agent-skills-standard](https://github.com/HoangNguyen0403/agent-skills-standard) is installed, **only the Architect, CEO/coordinator, or independent Reviewer** designates skills for a task:
 
-- **Manager resolves, worker executes:** Free workers (`worker-fast` / `worker-mid`) must **not** spend turns traversing `AGENTS.md -> _INDEX.md` trees at runtime or loading raw SDLC router tables that conflict with Section 2.
+- **Architect / CEO resolves, Reviewer may specify fix skills, worker executes:** Architect or CEO consults category indexes (`_INDEX.md`) / `agm skills ls` and writes resolved `skills:` + `skill_refs:` into `.agents/tasks/<ID>.md` before dispatch. On `CHƯA ĐẠT`, the Reviewer may record a single-line CSV `required_skills: <csv>` in `.agents/reviews/<ID>-<n>.md` (validated by `templates/check_review.py`); the CEO/coordinator resolves those names via `agm skills resolve` into the Brief for the rework round. Workers across all tiers must **not** traverse `_INDEX.md` trees at runtime, self-select unlisted skills, or load raw SDLC router tables that conflict with Section 2.
 - **No wholesale SDLC override:** Import only **Layer 3 domain playbooks** and the **Section 1.1 SNC rubric** from external skill collections; keep Section 2 (`harness:skill-routing`) as the sole workflow authority.
-- **Skills over MCP (`skill://` central discovery — available in `agm 0.7.0`; [guide §10.5](AGM-0.4.0-GUIDE.md#105-skills-over-mcp-070)):** `agm mcp` exposes `resources/list` and `resources/read` (`skill://<name>/SKILL.md`, `skill://index.json`) from `[skills].paths` in `~/.agmag/providers.toml`. Role-filtered MCP hides `agm_spawn`, `agm_branch_update` and `agm_workflow_submit` from `worker`/`explore`/`auditor`/`audit`, which keep `agm_send`, `agm_quota`, `agm_branch_get` and all `resources/*`. All connected CLIs can discover and lazy-load the same canonical skills on demand without per-CLI folder duplication, while `skill_refs` accepts either a verified local path or a `skill://<name>/SKILL.md` URI; headless sessions use `agm skills ls|resolve`.
+- **Dual-mode runtime enforcement (MCP + Headless):**
+  1. **MCP sessions (`agm >= 0.11.2`; [guide §10.5](AGM-0.4.0-GUIDE.md#105-skills-over-mcp-070) & [§14.3](AGM-0.4.0-GUIDE.md#143-bản-0112)):** Mount **`agm mcp --role worker --skills <csv>`** matching the Brief's `skills:`. AGM exposes only `agm_send`, `agm_quota`, `agm_branch_get`, `agm-worker-protocol`, and the allowlisted `skill://<name>/SKILL.md` resources—hiding `agm_spawn`, `agm_branch_update`, `agm_workflow_submit`, and every unassigned skill.
+  2. **Headless sessions (`opencode run` / `agy -p` without MCP):** Run `agm skills resolve <csv>` to populate exact `SKILL.md` paths in `skill_refs:` (validated by `templates/check_brief.py`), configure default-deny worker permissions (`"*": deny`) allowing `read` **only** on `files_allowed`, `.agents/tasks/<ID>.md`, `refs:`, and the exact `skill_refs:` files, and require the worker to record `skills_applied:` in `.agents/log/<ID>.md`.
 
-The matrix uses logical skill names. **Available in Codex does not imply available in Claude Code, OpenCode or agy.** Before dispatch, the manager resolves each selected name to an installed skill ID/path or an approved equivalent playbook in that runtime. Record the resolved reference in `skill_refs`; a cache directory alone is not proof that a client exposes it.
+The matrix uses logical skill names. **Available in Codex does not imply available in Claude Code, OpenCode or agy.** Before dispatch, the manager resolves each selected name to an installed skill ID/path or `skill://<name>/SKILL.md` URI (or an approved equivalent playbook) in that runtime and records it in `skill_refs:`; a cache directory alone is not proof that a client exposes it.
 
 If a required skill is unavailable, report the gap. Use an existing approved equivalent only when it covers the workflow and is recorded explicitly; otherwise mark the affected phase blocked and request installation separately. Do not claim an unavailable skill ran or silently replace it with Ponytail. This update installs no plugins or skills globally.
 
@@ -127,7 +135,7 @@ phase: implementation
 work_type: feature
 ponytail: compact
 skills: test-driven-development, rust-best-practices
-skill_refs: resolve and record both installed references before dispatch
+skill_refs: skill://test-driven-development/SKILL.md, skill://rust-best-practices/SKILL.md
 files_allowed: src/total.rs, tests/total.rs, .agents/log/add-total.md
 goal: Return the documented total, including empty input and overflow behavior.
 out_of_scope: Changing storage or the public API.
@@ -145,7 +153,7 @@ work_type: bugfix
 ponytail: full
 skills: receiving-code-review, systematic-debugging, rust-best-practices, verification-before-completion
 skill_reason: Validate the finding, diagnose its unresolved cause, apply Rust constraints and verify the fix.
-skill_refs: resolve and record all four installed references before dispatch
+skill_refs: skill://receiving-code-review/SKILL.md, skill://systematic-debugging/SKILL.md, skill://rust-best-practices/SKILL.md, skill://verification-before-completion/SKILL.md
 files_allowed: src/total.rs, tests/total.rs, .agents/log/fix-total.md
 refs: src/total.rs (overflow handling); .agents/memory/published/invariants.md (approved overflow rule, at the task base)
 goal: Reproduce and fix the confirmed overflow finding.
@@ -163,7 +171,7 @@ phase: implementation
 work_type: mechanical
 ponytail: compact
 skills:
-skill_refs: none selected; retain the final verification protocol
+skill_refs: none
 files_allowed: docs/labels.md, .agents/log/rename-label.md
 goal: Apply the approved terminology change.
 out_of_scope: Changes to code or policy.

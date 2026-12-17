@@ -10,7 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from harness_markdown import parse_document
 from harness_routing import (
-    BACKGROUND, CODE_HYGIENE, CONTRACTS, FLASH, FREE_FLASH, PRO, SAFETY, check_contracts, check_model_ids, contract,
+    ACCOUNT_LANES, AGY_HIGH, AGY_MEDIUM, BACKGROUND, CODE_HYGIENE, CODEX_MODEL,
+    CODEX_SOL, CONTRACTS, FREE_FLASH, SAFETY,
+    check_contracts, check_model_ids, contract,
 )
 from lint_harness import REQUIRED, lint
 
@@ -31,13 +33,22 @@ class ModelTests(unittest.TestCase):
         return {issue.code for issue in doc.issues}
 
     def test_confirmed_models(self):
-        self.assertEqual(self.codes("\n".join([FLASH, PRO, *BACKGROUND.values()])), set())
+        self.assertEqual(
+            self.codes("\n".join([FREE_FLASH, CODEX_MODEL, CODEX_SOL, AGY_MEDIUM, AGY_HIGH, *BACKGROUND.values()])),
+            set(),
+        )
 
     def test_approved_variant(self):
-        self.assertEqual(self.codes(FLASH + "#high"), set())
+        self.assertEqual(self.codes(BACKGROUND["background-kimi"] + "#high"), set())
 
     def test_wrong_variant(self):
-        self.assertIn("MODEL003", self.codes(PRO + "#low"))
+        self.assertIn("MODEL003", self.codes(BACKGROUND["background-kimi"] + "#max"))
+        self.assertIn("MODEL003", self.codes(FREE_FLASH + "#low"))
+
+    def test_retired_opencode_go_models_rejected(self):
+        for retired in ("opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro"):
+            with self.subTest(retired=retired):
+                self.assertIn("MODEL002", self.codes(retired))
 
     def test_free_route_requires_the_verified_provider_and_slug(self):
         self.assertEqual(self.codes("opencode/deepseek-v4.1-flash-free"), set())
@@ -53,7 +64,7 @@ class ModelTests(unittest.TestCase):
             self.assertIn("MODEL002", self.codes(value))
 
     def test_model_ids_are_case_sensitive(self):
-        for value in (FLASH.upper(), BACKGROUND["background-kimi"].upper()):
+        for value in (FREE_FLASH.upper(), BACKGROUND["background-kimi"].upper()):
             self.assertIn("MODEL002", self.codes(value))
 
     def test_explanatory_namespace_wildcard(self):
@@ -67,17 +78,21 @@ class ModelTests(unittest.TestCase):
             self.assertIn("MODEL004", self.codes(selection))
 
     def test_archived_retired_id_allowed(self):
-        self.assertEqual(
-            self.codes("Historical: opencode/deepseek-v4-flash-free", "docs/superpowers/specs/a.md"),
-            set(),
-        )
+        for archived in ("archive/superpowers/specs/a.md", "docs/superpowers/specs/a.md"):
+            with self.subTest(archived=archived):
+                self.assertEqual(
+                    self.codes("Historical: opencode/deepseek-v4-flash-free", archived),
+                    set(),
+                )
 
     def test_credentials_rejected_even_in_archive_without_echoing_value(self):
         fake = "nvapi-" + "x" * 30
-        doc = parse_document("docs/superpowers/specs/a.md", f"# T\n{fake}\n")
-        check_model_ids(doc)
-        self.assertIn("SEC001", {issue.code for issue in doc.issues})
-        self.assertNotIn(fake, str(doc.issues))
+        for archived in ("archive/superpowers/specs/a.md", "docs/superpowers/specs/a.md"):
+            with self.subTest(archived=archived):
+                doc = parse_document(archived, f"# T\n{fake}\n")
+                check_model_ids(doc)
+                self.assertIn("SEC001", {issue.code for issue in doc.issues})
+                self.assertNotIn(fake, str(doc.issues))
 
     def test_google_api_key_rejected_and_redacted(self):
         fake = "AIza" + "X" * 35
@@ -95,6 +110,9 @@ class ModelTests(unittest.TestCase):
             "claude-opus-5-5-high",
             "claude-fable-5-2",
             "openai/gpt-6.1-sol",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.2-astra",
+            "openai/gpt-6.3-astra",
         ):
             with self.subTest(valid=valid):
                 self.assertEqual(self.codes(valid), set())
@@ -197,14 +215,16 @@ class IntegrationTests(unittest.TestCase):
     def test_complete_fixture_passes(self):
         self.assertEqual(lint(self.root).issues, [])
 
-    def test_free_first_routes_are_limited_to_explore_and_worker_fast(self):
+    def test_free_agy_medium_codex_routing_contract(self):
         guide = self.root / "docs/OPENCODE-WORKERS-REVIEWER.md"
         text = guide.read_text(encoding="utf-8")
         for role, current, wrong in (
-            ("explore", FREE_FLASH, FLASH),
-            ("worker-fast", FREE_FLASH, FLASH),
-            ("worker-mid", FLASH, FREE_FLASH),
-            ("reviewer", PRO, FREE_FLASH),
+            ("explore", FREE_FLASH, CODEX_MODEL),
+            ("worker", FREE_FLASH, CODEX_MODEL),
+            ("worker-fast", FREE_FLASH, AGY_MEDIUM),
+            ("worker-mid", AGY_MEDIUM, FREE_FLASH),
+            ("worker-strong", CODEX_MODEL, FREE_FLASH),
+            ("reviewer", AGY_HIGH, FREE_FLASH),
         ):
             with self.subTest(role=role):
                 row = f"| `{role}` | `{current}`"
@@ -241,14 +261,14 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("SEC001", {issue.code for issue in report.issues})
         self.assertNotIn(fake, str(report.issues))
 
-    def test_safety_contract_drift(self):
-        path = self.root / "docs/NVIDIA-BACKGROUND.md"
-        text = path.read_text(encoding="utf-8").replace("`background-only`", "`interactive`")
+    def test_verification_contract_drift(self):
+        path = self.root / "docs/VERIFICATION-LAYERS.md"
+        text = path.read_text(encoding="utf-8").replace("`fail`", "`skip`")
         path.write_text(text, encoding="utf-8")
         self.assertIn("POLICY004", self.codes())
 
     def test_missing_policy_document(self):
-        (self.root / "docs/NVIDIA-BACKGROUND.md").unlink()
+        (self.root / "docs/WINDOWS-AGENT-RUNTIME.md").unlink()
         self.assertIn("POLICY006", self.codes())
 
     def test_nvidia_cannot_be_routed_as_worker(self):
@@ -259,10 +279,9 @@ class IntegrationTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         self.assertIn("POLICY004", self.codes())
 
-    def test_wrong_write_permission_fails(self):
-        path = self.root / "docs/NVIDIA-BACKGROUND.md"
-        path.write_text(path.read_text(encoding="utf-8").replace("`none`", "`all`"), encoding="utf-8")
-        self.assertIn("POLICY004", self.codes())
+    def test_optional_nvidia_doc_not_required_for_pass(self):
+        self.assertFalse((self.root / "docs/NVIDIA-BACKGROUND.md").exists())
+        self.assertEqual(self.codes(), set())
 
     def test_ignored_worktree_content(self):
         self.write(".wt/other/broken.md", "not markdown")
@@ -285,6 +304,7 @@ class IntegrationTests(unittest.TestCase):
     def test_venv_windows_and_outputs_are_ignored(self):
         self.write(".venv-windows/Lib/LICENSE.md", "No H1 heading here.\n")
         self.write("outputs/run_1/notes.md", "[broken](missing.md)\n")
+        self.write("target/package/agmag/README.md", "[broken](missing.md)\n")
         self.assertEqual(self.codes(), set())
 
     def test_weakening_code_hygiene_contract_fails(self):
@@ -329,6 +349,36 @@ class IntegrationTests(unittest.TestCase):
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.assertIn("POLICY005", self.codes())
 
+    def test_account_lanes_contract_matches_canonical_dict(self):
+        doc = parse_document("docs/WINDOWS-AGENT-RUNTIME.md", "# T\n" + block("account-lanes", ACCOUNT_LANES))
+        rows = contract(doc, "account-lanes", ACCOUNT_LANES)
+        self.assertEqual(rows, ACCOUNT_LANES)
+        self.assertEqual(doc.issues, [])
+
+    def test_weakening_account_lanes_review_or_branches_lock_fails(self):
+        path = self.root / "docs/WINDOWS-AGENT-RUNTIME.md"
+        original = path.read_text(encoding="utf-8")
+        for old, bad in (
+            ("`model-family-not-account`", "`account-is-enough`"),
+            ("`win-lane-only`", "`both-lanes`"),
+            ("`active-claude-pool-win-wsl`", "`win-only-fallback`"),
+            ("`interactive-coordinator-co-arch-dev`", "`worker-only`"),
+            ("`integrate-verify-optional-coord`", "`publish-everywhere`"),
+        ):
+            with self.subTest(bad=bad):
+                path.write_text(original.replace(old, bad), encoding="utf-8")
+                self.assertIn("POLICY004", self.codes())
+
+    def test_deleting_cross_account_fallback_rule_fails(self):
+        path = self.root / "docs/WINDOWS-AGENT-RUNTIME.md"
+        lines = [
+            line
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if "`cross-account-fallback`" not in line
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertIn("POLICY005", self.codes())
+
     def test_external_url_is_not_requested(self):
         self.write("docs/a.md", "# T\n[x](https://invalid.example/no-network)\n")
         self.assertEqual(self.codes(), set())
@@ -343,6 +393,26 @@ class IntegrationTests(unittest.TestCase):
         bad = subprocess.run(args, capture_output=True, text=True, check=False)
         self.assertEqual(bad.returncode, 1, bad.stderr)
         self.assertIn("LINK007", {issue["code"] for issue in json.loads(bad.stdout)["issues"]})
+
+    def test_live_docs_forbid_wsl_sandbox_override_and_opencode_go(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        for rel in ("AGENTS-TUTORIAL.md", "docs/AGM-TEAM.md", "docs/CODEX-ENGINEERING.md"):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("codex exec --sandbox workspace-write", text, rel)
+        opencode_doc = (repo_root / "docs/OPENCODE-WORKERS-REVIEWER.md").read_text(encoding="utf-8")
+        self.assertNotIn("opencode-go/", opencode_doc)
+
+    def test_oss_prior_art_rule_synced_across_core_guides(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        for rel in (
+            "AGENTS-TUTORIAL.md",
+            "BOT-CEO.md",
+            "docs/SKILL-ROUTING.md",
+            "docs/CLAUDE-ARCHITECT-CEO.md",
+            "templates/AGENTS.md",
+        ):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertIn("GitHub", text, rel)
 
 
 if __name__ == "__main__":

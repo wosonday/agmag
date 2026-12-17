@@ -19,6 +19,7 @@ fn script_has_required_calls() {
     let s = script_text();
     for needle in [
         "agm run start",
+        "opencode/deepseek-v4.1-flash-free",
         "agm run finish",
         "agm run check",
         "--stop",
@@ -1855,7 +1856,7 @@ fn model_specs_choose_the_tool() {
     let out = tasks(
         tmp,
         &repo,
-        "1:codex,codex:gpt-x,copilot:claude-y,openai/gpt-z",
+        "1:codex,codex:gpt-x,copilot:claude-y,opencode/deepseek-v4.1-flash-free",
     );
     assert!(!out.status.success());
 
@@ -1869,10 +1870,10 @@ fn model_specs_choose_the_tool() {
         })
         .collect();
     for want in [
-        ("codex", "gpt-6.2-sol"),
+        ("codex", "gpt-6.3-astra"),
         ("codex", "gpt-x"),
         ("copilot", "claude-y"),
-        ("opencode", "openai/gpt-z"),
+        ("opencode", "opencode/deepseek-v4.1-flash-free"),
     ] {
         assert!(
             got.contains(&(want.0.to_owned(), want.1.to_owned())),
@@ -2004,7 +2005,7 @@ fn one_runs_in_the_worktree_and_finishes_by_exit_code() {
     let runs = runs(tmp);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["status"], "done");
-    assert_eq!(runs[0]["model"], "gpt-6.2-sol");
+    assert_eq!(runs[0]["model"], "gpt-6.3-astra");
     let v = agm_json(tmp, &["run", "show", "1", "--json"]);
     let prompt = v["prompt"].as_str().unwrap();
     assert!(prompt.starts_with("review it"));

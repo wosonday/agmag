@@ -14,7 +14,7 @@ Percentages mean **context already used**, not quota consumed or context remaini
 
 Codex High describes the reasoning/work profile, not a hard-coded model slug. A task brief or session startup identifies this profile. Do not infer context usage from the model's name, reasoning token count or subscription quota.
 
-An `agm run start` record for a headless worker is not a managed interactive terminal. To continue a headless task with the previous prompt, use the [retake workflow](../README.md#7-all-commands).
+An `agm run start` record for a headless worker is not a managed interactive terminal. To continue a headless task with the previous prompt, use the [retake workflow](AGM-0.4.0-GUIDE.md#12-agm-090).
 
 For CEO/Codex High, **50% is the default request point, not 55%**. The extra five percentage points are a handoff reserve, not permission to start more work. If already beyond the band, hand off at the next safe point rather than waiting for another threshold.
 
@@ -47,7 +47,7 @@ agm rotate ceo-platform
 agm rotate codex-mgr
 ```
 
-Use the actual own terminal name/address, not another lane's session. The daemon queues the handoff and opens the successor through its existing managed rotation state machine. In `agm >= 0.10.3`, `[policy].spawn_wait_max_min` (default `30`) moves timed-out stage waits to `needs_attention` while keeping the source live, and the daemon opens one `waiting_idle` inbox notice for non-idle `pending` sources (never for provider blocks). Provider-blocked idle rotations are exempt from `0.11.0` `[policy].block_on_stale_quota` and wait indefinitely by default. From 0.11.3, `[policy].provider_wait_max_min` can set a deadline for those waits. See the [AGM guide](AGM-0.4.0-GUIDE.md#129-agm-0113-restart-daemon-hạn-chờ-provider-và-siết-restore).
+Use the actual own terminal name/address, not another lane's session. The daemon queues the handoff and opens the successor through its existing managed rotation state machine. In `agm >= 0.10.3`, `[policy].spawn_wait_max_min` (default `30`) moves timed-out stage waits to `needs_attention` while keeping the source live, and the daemon opens one `waiting_idle` inbox notice for non-idle `pending` sources (never for provider blocks). Provider-blocked idle rotations are exempt from `0.11.0` `[policy].block_on_stale_quota` and wait indefinitely by default. From 0.11.3, `[policy].provider_wait_max_min` can set a deadline for those waits. See the [AGM guide](AGM-0.4.0-GUIDE.md#144-bản-0113).
 
 This is an agent-initiated request, not a newly installed per-role daemon threshold or background watcher. MCP currently exposes no rotate tool; use CLI when authorized.
 
@@ -68,6 +68,8 @@ The durable handoff is concise (normally at most 300 words plus references) and 
 - `rotation_target_pct`, observed usage if known, reason for an earlier target and the role policy to preserve in the successor. These are handoff metadata, not keys to add to `providers.toml`.
 
 For managed Claude/Codex rotation, write the daemon-requested `.agents/handoff/<id>-<ts>.md`, include its exact `rotation_id` and finish with `<!-- agm:handoff-done -->`. Do not invent an ID before the daemon issues it. Follow the link/acknowledgement protocol; after successful handoff, the old session takes no new task. Only the user cleans up old protected sessions with the existing `agm cleanup` flow.
+
+**Cross-environment handoff (`win` ↔ `wsl`):** `agy` `conversation_id` and Codex session state cannot be resumed across Windows and WSL because each environment stores its own home and history. When moving work between `win` and `wsl` (for quota fallback or role handoff), write the same concise handoff (<= 300 words plus repo-relative paths, branch, HEAD SHA, and active environment) and rely on the shared `.agents/memory/` folder. See [WINDOWS-AGENT-RUNTIME.md](WINDOWS-AGENT-RUNTIME.md#15-parallel-windows-and-wsl-lanes-win-and-wsl).
 
 ## 5. Configuration Boundary
 

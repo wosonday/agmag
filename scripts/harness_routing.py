@@ -7,15 +7,18 @@ from harness_markdown import Document, Issue, cells
 
 
 FREE_FLASH = "opencode/deepseek-v4.1-flash-free"
-FLASH = "opencode-go/deepseek-v4.1-flash"
-PRO = "opencode-go/deepseek-v4-pro"
+CODEX_MODEL = "openai/gpt-6.3-astra"
+CODEX_SOL = "openai/gpt-6.1-sol"
+AGY_MEDIUM = "gemini-4-hydrogen-medium"
+AGY_HIGH = "gemini-4-hydrogen-high"
 ROUTING = {
     "auditor": "script/CI",
     "explore": FREE_FLASH,
+    "worker": FREE_FLASH,
     "worker-fast": FREE_FLASH,
-    "worker-mid": FLASH,
-    "worker-strong": PRO,
-    "reviewer": PRO,
+    "worker-mid": AGY_MEDIUM,
+    "worker-strong": CODEX_MODEL,
+    "reviewer": AGY_HIGH,
 }
 BACKGROUND = {
     "background-kimi": "nvidia-kimi/moonshotai/kimi-k3.1-pro",
@@ -55,7 +58,7 @@ CODE_HYGIENE = {
     "lint-bypass-directives": "forbidden-in-diff",
 }
 ENFORCEMENT = {
-    "try-except-scope": "review",
+    "try-except-scope": "script:check_guardrails.py",
     "try-except-in-tests": "eslint:no-restricted-syntax@tests+script:check_guardrails.py",
     "silent-catch-or-bare-except": "eslint:no-empty+ruff:E722,BLE001",
     "dead-code-and-unused": "eslint:no-unused-vars,no-unreachable+ruff:F,ERA+clippy:dead_code",
@@ -65,7 +68,7 @@ ENFORCEMENT = {
     "lint-bypass-directives": "script:check_guardrails.py+ruff:PGH004,RUF100+clippy:allow_attributes",
 }
 # Ratchet ceiling: may only decrease as Layer 7 rules move down to Layers 1-6.
-RESIDUAL_BUDGET = 3
+RESIDUAL_BUDGET = 2
 assert ENFORCEMENT.keys() == CODE_HYGIENE.keys()
 
 VERIFICATION = {
@@ -76,15 +79,26 @@ VERIFICATION = {
     "exceptions": "trusted-approval",
     "direct-mode-checks": "same-deterministic-gates",
 }
+ACCOUNT_LANES = {
+    "agy-win": "interactive-coordinator-co-arch-dev",
+    "agy-wsl": "independent-review",
+    "agy-3p": "active-claude-pool-win-wsl",
+    "codex-win": "integrate-verify-optional-coord",
+    "codex-wsl": "implement-linux-tests",
+    "cross-account-fallback": "same-model-before-tier-drop",
+    "review-independence": "model-family-not-account",
+    "branches-writer": "win-lane-only",
+    "shared-memory": "shared-across-win-wsl",
+}
 CONTRACTS = {
     "OPENCODE-WORKERS-REVIEWER.md": {"routing": ROUTING},
-    "NVIDIA-BACKGROUND.md": {"background": BACKGROUND, "safety": SAFETY},
     "SKILL-ROUTING.md": {"skill-routing": SKILL_ROUTING},
     "ESLINT-CI-GUARDRAILS.md": {"code-hygiene": CODE_HYGIENE},
     "VERIFICATION-LAYERS.md": {
         "enforcement-map": ENFORCEMENT,
         "verification": VERIFICATION,
     },
+    "WINDOWS-AGENT-RUNTIME.md": {"account-lanes": ACCOUNT_LANES},
 }
 
 
@@ -97,8 +111,6 @@ def get_tier(spread: int, novelty: int, centrality: int, touches_hotspot: bool =
     return "vừa"
 MODELS = {
     FREE_FLASH: set(),
-    FLASH: {"low", "high", "max"},
-    PRO: {"high", "max"},
     **{model: {"low", "medium", "high"} for model in BACKGROUND.values()},
 }
 EXTRA_MODELS = {
@@ -126,6 +138,9 @@ EXTRA_MODELS = {
     "claude-sonnet-5-5-high",
     "claude-fable-5-2",
     "openai/gpt-6.1-sol",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6.2-astra",
+    "openai/gpt-6.3-astra",
 }
 MODEL_ID = re.compile(
     r"(?:opencode(?:-go)?/deepseek-[\w.*-]+|nvidia-[a-z0-9_-]+/[\w.*/-]+)"
@@ -140,7 +155,7 @@ BARE_FREE_FLASH = re.compile(r"(?<![\w/-])deepseek-v4\.1-flash-free\b", re.I)
 SECRET = re.compile(r"\b(?:nvapi-[A-Za-z0-9_-]{20,}|sk-(?:ant-api|proj-)[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})")
 
 
-ARCHIVED_MODEL_PREFIXES = ("docs/superpowers/", "docs/reviews/")
+ARCHIVED_MODEL_PREFIXES = ("archive/", "docs/superpowers/", "docs/reviews/", "CHANGELOG.md")
 
 
 def check_model_ids(doc: Document) -> None:

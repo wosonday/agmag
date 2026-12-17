@@ -6,7 +6,7 @@ set -u
 
 AGM_BIN="${AGM_BIN:-agm}"
 AGM_RUN_TIMEOUT="${AGM_RUN_TIMEOUT:-3000}"
-CODEX_MODEL="${AGM_RUN_CODEX_MODEL:-gpt-6.2-sol}"
+CODEX_MODEL="${AGM_RUN_CODEX_MODEL:-gpt-6.3-astra}"
 STUB="${AGM_RUN_TOOL_OVERRIDE:-}"
 SKIP_HEALTH="${AGM_RUN_SKIP_HEALTH:-0}"
 GATE_CMD="${GATE_CMD:-}"
@@ -201,18 +201,20 @@ run_worker() { # $1 = tool, $2 = model, $3 = prompt, $4 = logfile, $5 = run id
   fi
   case "$t" in
     codex)
-      AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" codex exec --dangerously-bypass-approvals-and-sandbox \
-        -m "$m" -C "$WT" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} "$p" </dev/null >"$lf" 2>&1 ;;
+      AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" codex exec \
+        -m "${m#openai/}" -C "$WT" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} "$p" </dev/null >"$lf" 2>&1 ;;
     copilot)
       local margs=()
       [ -n "$m" ] && margs=(--model "$m")
       ( cd "$WT" && AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" copilot -p "$p" \
         ${margs[@]+"${margs[@]}"} ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} </dev/null >"$lf" 2>&1 ) ;;
     *)
-      local extra=()
-      case "$m" in openai/*) extra=(--standalone) ;; esac
+      if [ "$m" != opencode/deepseek-v4.1-flash-free ]; then
+        echo "OpenCode requires opencode/deepseek-v4.1-flash-free" >"$lf"
+        return 2
+      fi
       ( cd "$WT" && AGM_RUN_ID="run:${rid}" timeout "${AGM_RUN_TIMEOUT}" opencode run \
-        ${extra[@]+"${extra[@]}"} --model "$m" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} "$p" </dev/null >"$lf" 2>&1 ) ;;
+        --model "$m" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"} "$p" </dev/null >"$lf" 2>&1 ) ;;
   esac
 }
 
@@ -458,8 +460,8 @@ Usage: scripts/agm-run.sh one   --tool opencode|codex|copilot --model M --worktr
        scripts/agm-run.sh tasks --worktree DIR --plan PATH [--batch B] [--prefix "feat(x)"] [--no-test-growth "0 14"] [--gates "CMD"] [--entry REPO/SLUG] "N:MODEL[,MODEL…]" …
        scripts/agm-run.sh retake RUN_ID [--models "MODEL[,MODEL…]"] [--note TEXT] [--gates "CMD"]
 
-MODEL is `codex` (model gpt-6.2-sol, or AGM_RUN_CODEX_MODEL), `codex:<model>`, `copilot[:<model>]`,
-or an OpenCode provider/model (`--standalone` is added for openai/*).
+MODEL is `codex` (model gpt-6.3-astra, or AGM_RUN_CODEX_MODEL), `codex:<model>`, `copilot[:<model>]`,
+or `opencode/deepseek-v4.1-flash-free` (Free only).
 
 Default gates run all languages detected at the worktree root, in order:
   Cargo.toml: Rust (cargo fmt, clippy, test)
@@ -480,9 +482,9 @@ A gate failure restores the staged worker diff and preserves untracked files. Pa
 independent review are still required before merge.
 
 Examples:
-  scripts/agm-run.sh one --tool codex --model gpt-6.2-sol --worktree . --title "Task 1: x" --task 1 --batch b1 --prompt-file p.txt
-  scripts/agm-run.sh tasks --worktree . --plan docs/plans/2026-12-01-agm-runs-messages.md --batch 20261201-1015-agm-runs-messages "1:codex" "2:codex:gpt-6.2-sol,opencode/deepseek-v4-pro"
-  scripts/agm-run.sh retake 41 --models "codex,opencode/deepseek-v4-pro" --note "remove it"
+  scripts/agm-run.sh one --tool codex --model gpt-6.3-astra --worktree . --title "Task 1: x" --task 1 --batch b1 --prompt-file p.txt
+  scripts/agm-run.sh tasks --worktree . --plan docs/plans/2026-12-01-agm-runs-messages.md --batch 20261201-1015-agm-runs-messages "1:codex" "2:codex:gpt-6.3-astra,opencode/deepseek-v4.1-flash-free"
+  scripts/agm-run.sh retake 41 --models "codex,opencode/deepseek-v4.1-flash-free" --note "remove it"
 
 Copilot reviews: the --allow-tool list must allow the shell so the worker can run `agm send`.
 EOF

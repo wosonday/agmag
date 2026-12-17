@@ -24,24 +24,25 @@ For machine-readable output, run `python -B scripts/lint_harness.py --format jso
 |---|---|---|
 | Text/Markdown | `ENC*`, `MD*` | UTF-8, no BOM/NUL/trailing whitespace/conflict markers, final newline, one H1, no heading jumps, closed fences, table column counts |
 | Links | `LINK*` | Existing relative files, root containment, exact case, heading/HTML anchors, URL-encoded paths/fragments, images and defined reference links |
-| Models | `MODEL*` | Verified DeepSeek Free/Go and NVIDIA IDs (`MODEL001`–`MODEL004`) plus Gemini 4, Claude, and OpenAI snapshots (`MODEL005`). |
+| Models | `MODEL*` | Verified DeepSeek Free and NVIDIA IDs (`MODEL001`–`MODEL004`) plus Gemini 4, Claude, and OpenAI snapshots (`MODEL005`). |
 | Routing & Ratchet | `POLICY*` | Complete, correct, unique model roles, phase workflows, verification gates, and enforcement-map rules (`RESIDUAL_BUDGET` ratchet `POLICY009`, referenced `script:` existence `POLICY010`). |
 | Templates | `TPL001` | Validates `templates/AGENTS.md` exists, stays `<= 80` lines, and includes canonical tutorial/layers/guardrail/memory references. |
 | Required policy guides | `POLICY006` | A guide named in `scripts/harness_routing.py` is missing or unreadable. The check does not detect prose language. |
 | Secrets | `SEC001` | Selected common NVIDIA/Anthropic/OpenAI/Google AI key patterns; values are not printed in diagnostics |
 | Input | `IO*` | Valid root, required documents, traversable/readable inputs; symlinks are not silently followed outside the tree |
 
-Scans every `.md` under the root except `.git`, `.wt`, `.agents`, `.obsidian`, `.opencode`, `.ua`, `.venv`, `.venv-windows`, `.pytest_cache`, `.ruff_cache`, `outputs`, `dist`, `node_modules`, `__pycache__`. Opening the tutorial as a vault excludes only Obsidian's settings and plugins; ordinary notes in the scanned tree are still checked. Fenced/inline code examples are not treated as live links/headings. Symlinks outside ignored directories fail without reading their target tree.
+Scans every `.md` under the root except `.git`, `.wt`, `.agents`, `.obsidian`, `.opencode`, `.ua`, `.venv`, `.venv-windows`, `.pytest_cache`, `.ruff_cache`, `outputs`, `dist`, `target`, `node_modules`, `__pycache__`. Opening the tutorial as a vault excludes only Obsidian's settings and plugins; ordinary notes in the scanned tree are still checked. Fenced/inline code examples are not treated as live links/headings. Symlinks outside ignored directories fail without reading their target tree.
 
-Obsolete-model checks exclude history under `docs/superpowers/` so designs can explain old decisions; **Markdown, links and secret patterns are still checked**. Current defaults belong only in operational guides.
+Obsolete-model checks exclude history under `docs/superpowers/`, and `docs/reviews/` so past designs and dated review records can keep retired IDs verbatim; **Markdown, links and secret patterns are still checked**. Current defaults belong only in operational guides.
 
 ## 3. Machine-Checkable Routing Contracts
 
 - [OPENCODE-WORKERS-REVIEWER.md](OPENCODE-WORKERS-REVIEWER.md) uses `harness:routing`.
-- [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) uses `harness:background` and `harness:safety`.
 - [SKILL-ROUTING.md](SKILL-ROUTING.md) uses `harness:skill-routing` for the approved phase workflows, including distinct review request, execution and feedback roles. Removing the guide or weakening a route fails lint.
 - [ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDRAILS.md) uses `harness:code-hygiene` to lock minimal `try/except` (core boundaries only, banned in tests), zero dead/redundant code, reuse-first abstraction, clear English verb-first/consistent function naming, and no lint-bypass directives in diffs.
-- [VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md) uses `harness:enforcement-map` (binding every `CODE_HYGIENE` rule to a deterministic enforcer or counting against `RESIDUAL_BUDGET = 3`) and `harness:verification` (locking deterministic Audit ownership, explicit comparison bases, pre-install guards, and non-skipping full gates).
+- [VERIFICATION-LAYERS.md](VERIFICATION-LAYERS.md) uses `harness:enforcement-map` (binding every `CODE_HYGIENE` rule to a deterministic enforcer or counting against `RESIDUAL_BUDGET = 2`) and `harness:verification` (locking deterministic Audit ownership, explicit comparison bases, pre-install guards, and non-skipping full gates).
+- [WINDOWS-AGENT-RUNTIME.md](WINDOWS-AGENT-RUNTIME.md) uses `harness:account-lanes` to lock the Windows (`win`) and WSL (`wsl`) role lanes for `agy` and Codex, same-model cross-environment fallback, model-family review independence, Windows-only `BRANCHES.md` writes, and shared `.agents/memory/`.
+- *(Note: [NVIDIA-BACKGROUND.md](NVIDIA-BACKGROUND.md) is an optional non-mandatory appendix; its model IDs are still checked by `MODEL002`/`MODEL003`, but it is not a required policy block.)*
 - `contract()` validates columns 1–2 only; column 3 explanatory notes are not enforced by lint. Start/end markers must be standalone, ordered and unique outside fences. Deleting a table, omitting rows, duplicating roles or hiding markers in examples cannot pass.
 - Canonical assignments and variant snapshots live in `scripts/harness_routing.py`. Policy/model changes require an approved harness task updating the canonical contract, the `docs/` guide and tests; do not loosen checks just to make them green.
 - These are document contracts, not installed agents, schedulers or enforced billing limits.

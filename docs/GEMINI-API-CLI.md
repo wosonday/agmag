@@ -6,7 +6,7 @@ Companion guide to [AGY-GEMINI-OPUS.md](AGY-GEMINI-OPUS.md) and [WINDOWS-AGENT-R
 
 > **Core boundaries:**
 > - **Not a code reviewer or audit gate:** `gemini-api` does not replace independent `Reviewer` (`agy` / `Codex` / `OpenCode Pro`) or deterministic `Audit` (`script/CI`, ESLint, `pytest`, `clippy`).
-> - **Separate quota pool:** Consuming tokens via `gemini-api` does not drain `agy` 5h/weekly windows, `Claude`, `Codex`, or `OpenCode Go`.
+> - **Separate quota pool:** Consuming tokens via `gemini-api` does not drain `agy` 5h/weekly windows, `Claude`, or `Codex`.
 > - **Data & secret hygiene:** Never commit `GEMINI_API_KEY` to git or paste it into prompts/logs. Never send `.env*` secrets or proprietary/customer data to a **free-tier** `GEMINI_API_KEY` (AI Studio free tier permits human review); use paid/billing-enabled AI Studio or sanitized/public inputs.
 
 ---

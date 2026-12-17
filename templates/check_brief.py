@@ -66,6 +66,22 @@ def parse_snc(raw: str) -> tuple[int, int, int] | None:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
+def parse_csv(raw: str) -> list[str]:
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "none":
+        return []
+    return [item.strip() for item in stripped.split(",") if item.strip()]
+
+
+def is_valid_skill_ref(ref: str) -> bool:
+    low = ref.lower()
+    if low.startswith("skill://"):
+        return len(ref) > len("skill://") and not any(ch.isspace() for ch in ref)
+    if low.endswith("skill.md") or low.endswith(".md"):
+        return True
+    return ":" in ref and not any(ch.isspace() for ch in ref)
+
+
 def validate_brief_text(text: str) -> list[str]:
     errors: list[str] = []
     fields: dict[str, str] = {}
@@ -104,8 +120,25 @@ def validate_brief_text(text: str) -> list[str]:
 
     work_type = fields.get("work_type", "")
     skills = fields.get("skills", "")
-    if work_type == "mechanical" and skills:
+    skill_items = parse_csv(skills)
+    if work_type == "mechanical" and skill_items:
         errors.append("work_type: mechanical must have an empty skills: field.")
+
+    if "skill_refs" in fields and skill_items:
+        ref_items = parse_csv(fields["skill_refs"])
+        if not ref_items:
+            errors.append("skill_refs: must resolve every skill listed in skills: (cannot be empty or 'none').")
+        else:
+            if len(ref_items) < len(skill_items):
+                errors.append(
+                    f"skill_refs: has {len(ref_items)} reference(s) for {len(skill_items)} skill(s) in skills:."
+                )
+            for ref in ref_items:
+                if not is_valid_skill_ref(ref):
+                    errors.append(
+                        f"skill_refs: invalid or unresolved ref '{ref}'; "
+                        "use resolved SKILL.md paths, skill://<name>/SKILL.md URIs, or runtime IDs."
+                    )
 
     if "verify" in fields and not fields["verify"]:
         errors.append("verify: cannot be empty.")

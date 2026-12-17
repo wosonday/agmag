@@ -1,6 +1,8 @@
-# GitHub Copilot CLI (`copilot`) Guide — Git Version Manager
+# GitHub Copilot CLI (`copilot`) Guide — Git Version Manager (Multi-Lane Opt-In)
 
-GitHub Copilot CLI (`copilot-git`) is the **only agent** permitted to integrate (merge), manage history (`git revert`), and clean up merged worktrees/branches on the shared branch (`main`). It runs on your GitHub Copilot account and does not consume Claude or ChatGPT/Codex quotas.
+> **Scope:** Used in **Multi-Lane mode ([BOT-CEO.md](../BOT-CEO.md))** when multiple parallel business lanes merge sequentially into `main`. In the default [four-role workflow](AGM-TEAM.md), **Codex Windows** handles integration directly under the user-selected Coordinator (Opus / `agy` Orchestrator / Codex) and `copilot-git` is not required.
+
+In Multi-Lane mode, GitHub Copilot CLI (`copilot-git`) is the **only agent** permitted to integrate (merge), manage history (`git revert`), and clean up merged worktrees/branches on `main`. It runs on your GitHub Copilot account and does not consume Claude or ChatGPT/Codex quotas.
 
 ## 1. Startup & Scope
 
@@ -11,7 +13,7 @@ GitHub Copilot CLI (`copilot-git`) is the **only agent** permitted to integrate 
   copilot
   # Opening prompt: Read AGENTS.md (and BOT-CEO.md / GIT_BOT.md if present). You are copilot-git; process the queue strictly by verified SHA.
   ```
-- **Verified (2026-11-18):** Copilot CLI 1.0.113 passed 3/3 Git smoke tests on an isolated fixture (halted on dirty checkout, rejected mismatched SHA, merged exact SHA—see `COPILOT_GIT_SMOKE.md` in `MATHY-AI`).
+- **Verified (2026-11-18):** Copilot CLI 1.0.113 passed 3/3 Git smoke tests on an isolated fixture (halted on dirty checkout, rejected mismatched SHA, merged exact SHA).
 
 ---
 
@@ -36,7 +38,7 @@ Depending on project mode, `copilot-git` receives work from:
 2. **Verify exact SHA and merge sequentially** into `main` at the main checkout.
    - On merge conflicts, business logic conflicts, or >1 migration head: **stop immediately—never edit feature code to force a pass**; set `status: needs-rebase` in `BRANCHES.md` and notify the lane's BOT-CEO via `agm send <lane> --type ERROR --task <ID> "..."`.
 3. **Re-run post-merge Audit/CI gates** on `main` (`scripts/check_guardrails.py`, ESLint `--max-warnings 0`, typecheck, tests, build). If any check fails: log the failure, set `failed` (or `git revert` if already pushed further), and return to the manager/BOT-CEO.
-4. **Understand-Anything (`.ua/`) batch refresh:** do **not** run full re-indexing on every tiny merge. If the repo maintains a UA graph and a merged branch adds/moves modules or alters public interfaces, notify Claude CEO to run incremental `/understand` on `main` in batch (end of wave/day) and commit `.ua/` (excluding `.ua/intermediate/` and `.ua/diff-overlay.json`).
+4. **Optional `.ua/` refresh:** if the repo opts into Understand-Anything and a merge alters module layout, notify Claude CEO to run a batch `/understand` refresh on `main`.
 5. **Update final status & clean up:**
    - Update `BRANCHES.md` to `merged` (or `deployed` if deployment is enabled and authorized).
    - Remove the worktree and merged branch (`cleanup-wt.sh`) only after verifying the worktree is clean and `agm ps` shows no live session inside that directory.
@@ -48,16 +50,11 @@ Depending on project mode, `copilot-git` receives work from:
 
 `copilot-git` must **never** perform these actions without explicit user authorization:
 - `git push` to remote, `git tag`, or cutting a `release`.
-- Deploying to production/live environments (when `MATHY_DEPLOY` or equivalent flag is off).
+- Deploying to production/live environments (unless explicitly authorized and enabled by the repository's deploy gate).
 - Rewriting or destroying history on `main` (`git reset --hard`, force-push). To roll back on `main`, use **`git revert`** and append a correction note.
 
 ## 5. Non-Interactive Runs (`copilot -p`)
 
-- Permission rules match only the first subcommand: use `shell(git:*)` or `shell(git merge)`, and `shell(python:*)` for pytest. Add explicit deny rules (they win over every allow) for `push`, `reset`, `rebase`, `tag`, `worktree` and file writes unless the brief needs them.
-- `shell(python:*)` permits any Python: confirm that the real test step ran instead of trusting a re-printed summary line.
-- Tell the session that `LF will be replaced by CRLF` warnings are expected on Windows.
-- Trial the merge with `git merge-tree --write-tree main <branch>` and give Copilot a short merge task file: branch, exact SHA, expected conflicts, files it may stage and files it must never stage.
-- Cleanup runs (removing merged worktrees and branches) need their own brief and the user's approval. Permission rules cannot tell `git branch -d` from `-D`, or `worktree remove` from `worktree add`, so these limits live in the brief: `git worktree remove <path>` without `--force` and `git branch -d` only, after checking that each branch is listed by `git branch --merged main` and each worktree is clean. `-d` itself refuses an unmerged branch, which backs up the brief.
-- **One git command per shell call (verified 2026-11-30).** Copilot otherwise bundles several checks into one PowerShell script, which per-command allow rules deny; the merge is refused and `main` stays untouched.
-- **Read-only review runs:** allow only the read commands (`--allow-tool 'shell(git diff)'`, `shell(git log)`, `shell(git show)`) and add `--deny-tool write`. Ask for every Blocker/Major finding in one pass and point the reviewer at `docs/reviews/` so fixed or accepted items are not re-reported.
-- Details and a working rebase pattern: [WINDOWS-AGENT-RUNTIME.md](WINDOWS-AGENT-RUNTIME.md#5-copilot-cli-copilot--p-as-copilot-git).
+- **Permission matching:** rules match only the first subcommand (`shell(git:*)`, `shell(python:*)`); always add explicit `--deny-tool` rules for `push`, `reset`, `rebase`, `tag`, `worktree`, and writes unless scoped in the brief. Run **one git command per shell call**.
+- **Merge & cleanup discipline:** trial merges with `git merge-tree --write-tree main <branch>`, verify real test execution (not re-printed summaries), and require a separate user-approved brief for cleanup (`git worktree remove` without `--force`, `git branch -d` only).
+- **Full Windows runtime rules & rebase allow/deny template:** see [WINDOWS-AGENT-RUNTIME.md §5](WINDOWS-AGENT-RUNTIME.md#5-copilot-cli-copilot--p-as-copilot-git).

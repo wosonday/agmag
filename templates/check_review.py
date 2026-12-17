@@ -34,6 +34,7 @@ SHA_LINE_RE = re.compile(
     re.I,
 )
 CLASS_RE = re.compile(r"^\s*(?:[-*]\s*)?\*{0,2}class\*{0,2}\s*:\s*`?([a-z0-9-]+)`?", re.I)
+REQUIRED_SKILLS_RE = re.compile(r"^\s*(?:[-*]\s*)?\*{0,2}required_skills\*{0,2}\s*:\s*(.*)$", re.I)
 BLOCKER_ITEM_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s*(?:\*{0,2}Blocker\b|\[Blocker\])", re.I)
 BLOCKER_HEADING_RE = re.compile(r"^\s*#{2,6}\s*Blocker\b", re.I)
 ROUND_NAME_RE = re.compile(r"-(\d+)\.md$", re.I)
@@ -62,7 +63,8 @@ def validate_review_text(
     blocker_count = 0
     class_tags: list[str] = []
 
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
         v_match = VERDICT_RE.match(line)
         if v_match and verdict is None:
             verdict = v_match.group(1).upper()
@@ -77,6 +79,9 @@ def validate_review_text(
             class_tags.append(tag)
             if tag not in ALLOWED_CLASSES:
                 errors.append(f"Invalid Blocker class '{tag}'; allowed: {sorted(ALLOWED_CLASSES)}.")
+        rs_match = REQUIRED_SKILLS_RE.match(line)
+        if rs_match and idx + 1 < len(lines) and re.match(r"^\s+-\s+\S", lines[idx + 1]):
+            errors.append("required_skills: must be a single-line CSV list, not a YAML block list.")
 
     if verdict is None:
         errors.append("Missing 'verdict: ĐẠT | CHƯA ĐẠT | CONFLICT | PASS | FAIL'.")

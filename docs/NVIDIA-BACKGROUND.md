@@ -1,7 +1,6 @@
-# NVIDIA NIM — Read-Only Background Work, Off the Critical Path
+# NVIDIA NIM — Optional Read-Only Background Experiment (Non-Mandatory)
 
-
-Policy A in [AGENTS-TUTORIAL.md](../AGENTS-TUTORIAL.md) uses NVIDIA for nonurgent background work. For interactive lookup and qualified small edits, use the [OpenCode Free route](OPENCODE-WORKERS-REVIEWER.md#dispatch-with-opencode-free). NVIDIA adds no review stage or pre-merge gate.
+> **Status:** Optional, non-mandatory appendix (removed from `lint_harness.py` required policy contracts to avoid overhead). For stateless log, PDF, screenshot, or research synthesis on a separate quota pool, prefer **`gemini-api`** ([GEMINI-API-CLI.md](GEMINI-API-CLI.md)). For interactive lookup and leaf edits, use [OpenCode Free](OPENCODE-WORKERS-REVIEWER.md#dispatch-with-opencode-free). NVIDIA adds no review stage or pre-merge gate.
 
 ## 1. Models and Trial Roles
 
@@ -17,9 +16,9 @@ All three IDs appear in `opencode models`. In the [Windows log trials](WINDOWS-A
 
 Do not assign code, default review or Audit; do not let these agents edit docs/harness files. Existing Docs and Gemini Argon roles still decide and write official changes.
 
-## 2. Safety Contract
+## 2. Safety Guidelines
 
-Harness lint checks this table against the routing contract. The CEO enforces its limits; `agm` does not read them as configuration keys.
+If you opt into running an NVIDIA background job manually, apply every limit below; `agm` does not read these as configuration keys.
 
 <!-- harness:safety:start -->
 | Rule | Value | Meaning |

@@ -6,7 +6,7 @@ Field notes from one full single-lane batch (two parallel DeepSeek workers, one 
 
 - A `hc` template whose `command:` contains arguments fails with `cannot start "sh": sh: not found on PATH`. This affects every `command: agy --model ...` example. Bare `command: opencode` works but does not pin a model.
 - The OpenCode 2.4 TUI has no `--model` flag. Pin the model with the argv form instead of a template:
-  `hc run --bg --name w-<id>-<n> --cwd <worktree> --label agm.task=<id> --label agm.role=worker opencode run --agent worker-strong --model opencode-go/deepseek-v4-pro "<brief pointer>"`.
+  `hc run --bg --name w-<id>-<n> --cwd <worktree> --label agm.task=<id> --label agm.role=worker opencode run --agent worker-fast --model opencode/deepseek-v4.1-flash-free "<brief pointer>"`.
 - Argv spawning bypasses the `agm spawn` checks. Before dispatch, check `[policy].max_workers` and `agm quota --refresh`; set the approved token limits with `agm budget set task:<id> --soft <tokens> --hard <tokens>`.
 - Wait on a worker by **address** (`hc get <t>` until `"state":"finished"`). `hc ls` hides finished terminals, so a wait loop that looks a worker up by name never ends.
 - Keep shared `hc` templates project-neutral. Templates copied from one project carried that project's routing and paths into every other project; a missing `worker-strong` template had to be replaced by the argv form.
@@ -15,7 +15,7 @@ Field notes from one full single-lane batch (two parallel DeepSeek workers, one 
 
 - Every permission at `ask` level is auto-rejected, including compound commands such as `cd X && git status` that do not match the allowlist. Briefs must say: one plain command per call, from the worktree root, only allowlisted commands.
 - Consequences seen in practice: workers cannot `git rebase` (route rebases to `copilot-git`), cannot use the `hc send` fallback, and cannot report to a CEO terminal that is busy (`agm send` fails with `status_mismatch: <t> is working, not idle`). The CEO therefore watches worker state and reads `.agents/log/<ID>.md`; briefs tell workers not to retry `agm send`.
-- For a headless run registered in AGM 0.9.0+, the runner passes `AGM_RUN_ID`; `agm send parent` records a message without typing into the busy CEO terminal. Inspect it with `agm run show <id>` ([headless run guide](../README.md#7-all-commands)). From `0.11.0`, `agm run ls` and `agm run show` emit JSON automatically when piped, and Windows vs WSL `0.10.2+` OS file locks on `BRANCHES.md` do not interlock across `/mnt/*`.
+- For a headless run registered in AGM 0.9.0+, the runner passes `AGM_RUN_ID`; `agm send parent` records a message without typing into the busy CEO terminal. Inspect it with `agm run show <id>` ([headless run guide](AGM-0.4.0-GUIDE.md#12-agm-090)). From `0.11.0`, `agm run ls` and `agm run show` emit JSON automatically when piped, and Windows vs WSL `0.10.2+` OS file locks on `BRANCHES.md` do not interlock across `/mnt/*`.
 - Skill names differ per tool: OpenCode exposes `tdd`, not `test-driven-development`. Write the tool's own skill names into `skills:`.
 - **PowerShell stdin hang & `--standalone` (verified 2026-11-26 on `opencode 2.4.2`):** calling `opencode run ...` directly from PowerShell scripts can hang waiting on stdin. Pipe empty stdin and pass `--standalone` (`$null | opencode run --standalone ...`) so it executes immediately with a private server instead of reusing a potentially stale background `opencode service`.
 - **Switching two OpenAI accounts (`opencode auth switch openai "<label>"`):** verified across 3 sequential turns (`"OpenAI 2"` → `"OpenAI"` → `"OpenAI 2"`) on the same session (`-c`), preserving conversation context across switches. Keep these constraints in mind:
@@ -82,7 +82,7 @@ Lessons from a larger single-lane batch (twelve task branches, up to three paral
 - **Trial every merge first.** `git merge-tree --write-tree main feat/<x>` shows conflicts without touching any checkout. Give `copilot-git` a short merge task file (branch, exact SHA, expected conflicts, the files it may stage, the files it must never stage) and keep the allow/deny pattern of section 5.
 - **Unexpected dirty files in the main checkout.** Files changed by the user (or another tool) outside the batch make the main checkout dirty, and `copilot-git` rejects a dirty checkout ([gate](COPILOT-GIT.md#2-handoff-prerequisites-before-merging)). Never stage, restore or stash them: stop and ask the user. Only with the user's explicit approval may a merge task file name those exact files as "leave as is", and only when `git merge-tree` shows the merge does not touch them.
 - **Long log summaries:** `nvidia-mistral/mistralai/mistral-large-4-1t-a52b` returned usable summaries of long test and review logs when the log text was inlined in the prompt. Nemotron and Kimi timed out on the same long prompts. Keep the default-deny agent of section 3 and the `status: open | resolved | unknown` rule of section 8.
-- **Quota exhaustion mid-task:** the Go 5 h window ran out once with a worker half way; the worker stopped with uncommitted edits. Continue with `agy` Hydrogen in `accept-edits` mode ([agy guide](AGY-GEMINI-OPUS.md#16-hydrogen-as-a-fallback-editor)) after checking `git status` in the worktree.
+- **Quota exhaustion mid-task:** when a worker stops mid-task with uncommitted edits after exhausting its quota window, continue with `agy` effort `medium` (`gemini-4-hydrogen-medium` / `gemini-4-neon-medium` in `accept-edits` mode, [agy guide](AGY-GEMINI-OPUS.md#16-hydrogen-as-a-fallback-editor)) or Codex after checking `git status` in the worktree.
 - **Auto-mode guards in Claude Code** block `git push`, branch deletion, some `git worktree remove` forms and `agy --dangerously-skip-permissions`. Do not work around them: ask the user, who can run the command with the `!` prefix.
 
 ## 10. `gemini-api` CLI on Windows
@@ -96,6 +96,7 @@ Lessons from a larger single-lane batch (twelve task branches, up to three paral
 
 - `codex exec -s workspace-write` launched from a background shell could not start any process (`CryptUnprotectData failed`); running it with `--dangerously-bypass-approvals-and-sandbox` needs the user's approval.
 - Modern Standby during `cargo test` makes timeout tests fail with huge elapsed times. Check Kernel-Power events 506/507 and keep the machine awake with `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`; in PowerShell pass decimal `[uint32]2147483649` because hex `0x80000001` is a negative Int32 and the call fails.
+- WindowsApps `pwsh.exe` can fail before command startup with `CreateProcessAsUserW failed: 5` (observed on 2026-12-17 even when Windows PowerShell was requested), while `cmd.exe` succeeds in the same cwd; distinguish this launcher token error from DPAPI `CryptUnprotectData failed` and verify a minimal read in `cmd.exe` before switching lanes.
 
 ## 12. Orca worktrees and the Obsidian memory vault
 
@@ -117,7 +118,7 @@ Check with `git check-ignore -v -- .agents/memory/.obsidian/workspace.json` and 
 ## 13. Understand-Anything in a Worktree (2026-12-07)
 
 - **Worktree redirect & secret isolation:** By default, `/understand` redirects output from a git worktree to the main checkout. When building in a worktree, set `UNDERSTAND_NO_WORKTREE_REDIRECT=1` and stop if the project root resolves to the main checkout (the main checkout may hold `.env` and data). A fresh worktree has no ignored files, so secrets and data cannot be sent to the model from there.
-- **Non-interactive brief & Codex dispatch:** In non-interactive runs, the brief must say not to wait for the `.understandignore` confirmation or the `>100` files gate. In this project, the plugin was not registered as a Codex skill; Codex (`opencode run`, `openai/gpt-6.1-sol`, launched with `hc run`) followed `~/.understand-anything-plugin/skills/understand/SKILL.md` read through shell commands, and spawned subagents.
+- **Non-interactive brief & Codex dispatch:** In non-interactive runs, the brief must say not to wait for the `.understandignore` confirmation or the `>100` files gate. In this project, the plugin was not registered as a Codex skill; Codex (`gpt-6.1-sol`, launched via OpenCode `hc run` in that historical batch) followed `~/.understand-anything-plugin/skills/understand/SKILL.md` read through shell commands, and spawned subagents.
 - **Observed build & quota impact:** Result: 305 files, 25/25 batches, 1100 nodes, 3731 edges, 10 layers, `knowledge-graph.json` 1.4 MB, about 27 minutes, 0 validation errors, 16 orphan-node warnings. The committed `.ua/` files add about 64,700 lines to git. The run used a large share of the Codex 5-hour window (19% used before; 85% used after, which also includes one small formatting task).
 - **GitNexus cleanup:** The project removed its GitNexus MCP config and docs; keep historical lesson logs.
 
@@ -125,3 +126,30 @@ Check with `git check-ignore -v -- .agents/memory/.obsidian/workspace.json` and 
 
 - `agm daemon --bg` starts with `DETACHED_PROCESS`. A console child opens its own window unless it is spawned with `CREATE_NO_WINDOW`. AGM 0.11.4 and later apply that flag to console children. An older installed background daemon can still flash an `hc.exe` window on every tick until it is upgraded.
 - Windows cannot overwrite a running `agm.exe`. Stop the daemon and close `agm tui` before running `cargo install`. Follow the [upgrade sequence](AGM-0.4.0-GUIDE.md#3-cài-đặt-hoặc-nâng-cấp).
+
+## 15. Parallel Windows and WSL Lanes (`win` and `wsl`)
+
+Two environments—Windows/herdr (`win`) and WSL `Ubuntu-D` (`wsl`)—can run `agy` and Codex concurrently because each keeps its own login and session home (Windows under `%USERPROFILE%`, WSL under the Linux `$HOME`). Keep roles separated by lane while sharing `.agents/memory/`.
+
+<!-- harness:account-lanes:start -->
+| Rule | Assignment | Scope |
+|---|---|---|
+| `agy-win` | `interactive-coordinator-co-arch-dev` | Windows/herdr (`agy` `win` pool): interactive **Opus** (`agy-3p` `claude-opus-5-5-high`) or **`agy` Orchestrator** (`gemini-pro-orchestrator-*`) coordinator per user request, Co-Arch, Argon harness advisor, and worktree dev sessions (`agy-gemini` + `agy-3p`) |
+| `agy-wsl` | `independent-review` | Review the task, diff, callers and tests independently against the submitted SHA (`agy-gemini@wsl` + cross-family `agy-3p@wsl`) |
+| `agy-3p` | `active-claude-pool-win-wsl` | Actively utilize both `agy-3p` (`win`) and `agy-3p@wsl` (`wsl`) independent Claude buckets (`claude-sonnet-5-5-medium`/`-high`, `claude-opus-5-5-medium`/`-high`) for mid/strong dev, cross-family review of Gemini/Codex code, and Opus coordination without draining Claude Code or leaving 5h/weekly windows idle |
+| `codex-win` | `integrate-verify-optional-coord` | Integrate reviewed patches, verify Windows/CI/remote SHAs, write `BRANCHES.md` (`win`-only), and optionally coordinate 1-lane batches when requested or balancing quota |
+| `codex-wsl` | `implement-linux-tests` | Implement scoped changes and run Linux tests in Ubuntu-D with a separate Cargo target per worktree |
+| `cross-account-fallback` | `same-model-before-tier-drop` | When one environment exhausts quota, fall back to the other environment on the same model before shifting to the paired model family (`agy-gemini` / `agy-3p` / Codex) or Claude Code |
+| `review-independence` | `model-family-not-account` | Switching accounts or environments never makes a reviewer independent; keep different-model and different-family rules (`agy-3p` Claude ↔ `agy-gemini` Gemini ↔ Codex) |
+| `branches-writer` | `win-lane-only` | Only the Windows lane writes `BRANCHES.md` via `agm branch set`; WSL lanes report via `agm.exe send` |
+| `shared-memory` | `shared-across-win-wsl` | Both environments share `.agents/memory/` (`published/` stays active CEO only; `inbox/` and handoffs work across lanes) |
+<!-- harness:account-lanes:end -->
+
+- **Calling WSL headless from Windows tools (2026-12-14):** use `wsl -d Ubuntu-D --exec bash <script> <args>` from PowerShell. Plain `wsl -- …` sends arguments through a shell that strips `\` from Windows paths; Git Bash rewrites `/mnt/d/…` to `C:/Program Files/Git/mnt/d/…` (set `MSYS_NO_PATHCONV=1` if you must use it); a non-login `bash` lacks `~/.local/bin` and `/snap/bin`, so the script must set `PATH`. Inside WSL, convert Windows paths with `wslpath -u`. The shared wrapper is [scripts/wsl_agent.sh](../scripts/wsl_agent.sh) (read-only Codex/`agy` readings, used by `academic` and `learning`); set `AGM_TASK` (pass `WSLENV=AGM_TASK/u` from PowerShell) to record each run via [scripts/agm_run.sh](../scripts/agm_run.sh) (`agm run start` needs `--worktree` and `--prompt`/`--prompt-file`).
+- **Launching WSL from Windows** · Use [AGM account routing](AGM-TEAM.md). The 0.12.0 trial used `agm spawn bash --account wsl` with separate Codex and Agy scripts. Each reported its hc terminal ID, account and Linux cwd.
+- **Shared git worktrees across OS boundaries:** Enable `git config worktree.useRelativePaths true` (requires Git 2.48+ on both Windows and WSL) so worktree `.git` files do not hardcode `D:/...` paths that Linux Git cannot resolve. In WSL on `/mnt/*`, set `git config core.fileMode false`. Never let both lanes edit the same worktree concurrently.
+- **Cross-OS file locks do not interlock:** Windows and WSL OS locks on `/mnt/*` do not block each other. Only the `win` lane writes `BRANCHES.md` via `agm branch set`; a WSL lane sends a short report to the manager via `agm.exe send` (Windows interop).
+- **Rust builds in WSL:** Set `CARGO_TARGET_DIR="$HOME/targets/$TASK_ID"` on the Linux filesystem. Building directly under `/mnt/d/...` is slow over 9P and collides with Windows `target/`.
+- **Paths, line endings, and `file:///` links:** Translate `D:\...` ↔ `/mnt/d/...` when handing off tasks, keep LF line endings on harness docs, and strip both Windows and Linux `file:///` links from review output before committing.
+- **Sharing skills with WSL `agy`:** Register the shared Windows skill folders in WSL via `~/.gemini/config/skills.json` pointing at `/mnt/d/.harnessing/...`. If WSL `agy` is installed via `snap`, its App Data lives under `~/snap/antigravity-cli/common/.gemini/antigravity-cli/` (place `skills.json` under `~/snap/antigravity-cli/common/.gemini/config/skills.json` as well).
+- **Tracking with AGM 0.12.0** · The Windows daemon tracks configured WSL sources. Use `agm quota --account wsl` and `agm cost --by account`. Keep any separate Linux test database in its own `AGM_HOME`.

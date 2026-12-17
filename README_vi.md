@@ -154,13 +154,13 @@ agm tui
   24h 125k │ Today 480k │ This month 4.2M
   Aug ▂ 1.1M │ Sep ▄ 2.3M │ Oct ▆ 3.4M │ Nov █ 4.2M
 ── ▸ TERMINALS ───────────────────────────────────────────────────
-┌───────────────┬─────────────┬─────────────────────────────┬────────┬─────────┬─────────┬────────┬─────┬────────────┬────────────────────┐
-│ name          │ agent       │ model                       │ effort │ where   │ task    │ tokens │ ctx │ last msg   │ status             │
-╞═══════════════╪═════════════╪═════════════════════════════╪════════╪═════════╪═════════╪════════╪═════╪════════════╪════════════════════╡
-│ ● t1q         │ codex       │ gpt-6.1-sol                 │ high   │ app / 1 │ -       │  21.2M │ 58% │ ← ASSIGN   │ working            │
-│ ● t3          │ claude-code │ claude-opus-5-5             │ max    │ app / 2 │ -       │   1.4M │ 71% │ → REPORT   │ idle [HANDED OFF]  │
-│ ● w-login-7-1 │ opencode    │ opencode-go/deepseek-v4-pro │ high   │ app / 3 │ login-7 │   340k │ 50% │ → QUESTION │ BLOCKED (question) │
-└───────────────┴─────────────┴─────────────────────────────┴────────┴─────────┴─────────┴────────┴─────┴────────────┴────────────────────┘
+┌───────────────┬─────────────┬───────────────────────────────────┬────────┬─────────┬─────────┬────────┬─────┬────────────┬────────────────────┐
+│ name          │ agent       │ model                             │ effort │ where   │ task    │ tokens │ ctx │ last msg   │ status             │
+╞═══════════════╪═════════════╪═══════════════════════════════════╪════════╪═════════╪═════════╪════════╪═════╪════════════╪════════════════════╡
+│ ● t1q         │ codex       │ gpt-6.3-astra                     │ high   │ app / 1 │ -       │  21.2M │ 58% │ ← ASSIGN   │ working            │
+│ ● t3          │ claude-code │ claude-opus-5-5                   │ max    │ app / 2 │ -       │   1.4M │ 71% │ → REPORT   │ idle [HANDED OFF]  │
+│ ● w-login-7-1 │ opencode    │ opencode/deepseek-v4.1-flash-free │ high   │ app / 3 │ login-7 │   340k │ 50% │ → QUESTION │ BLOCKED (question) │
+└───────────────┴─────────────┴───────────────────────────────────┴────────┴─────────┴─────────┴────────┴─────┴────────────┴────────────────────┘
 ── ◆ BUDGETS ─────────────────────────────────────────────────────
   task:login-7             █░░░░░░░░░  11%  340k / 3.0M tokens soft
 ── ● INBOX ───────────────────────────────────────────────────────
@@ -246,6 +246,10 @@ Quy tắc ngắn:
 Agent sinh bằng `hc run` vẫn được **đo token**, nhưng không có nhãn đầu việc → agm không áp ngân sách đầu việc. Muốn agm quản lý đầy đủ thì sinh bằng `agm spawn`; với phiên Claude Code/Codex mở tay, bật xoay vòng bằng `agm manage <t>`.
 
 ## 6. Cho agent dùng agm
+
+Theo [quy tắc phân công](docs/AGM-TEAM.md), người dùng chọn Opus hoặc `agy` Orchestrator. Codex Windows tích hợp, kiểm tra và có thể điều phối một lane. Khi còn dưới 30% hạn mức, chuyển việc mới sang nhóm khác. Dưới 20%, chỉ xử lý việc gây tắc nghẽn. Quyền công bố của CEO không tự chuyển theo hạn mức.
+
+OpenCode chỉ dùng `opencode/deepseek-v4.1-flash-free` cho `explore`, `worker` và `worker-fast` (đã hủy Go, Extra Usage OFF). Chạy Codex trực tiếp với `openai/gpt-6.3-astra`. Trên WSL, dùng [wsl_agent.sh](scripts/wsl_agent.sh) với `codex-impl` và profile mặc định `secrets` khi cần ghi.
 
 Thêm đoạn này vào `AGENTS.md` (Codex, OpenCode đọc) và `CLAUDE.md` (Claude đọc) của dự án:
 
@@ -462,8 +466,8 @@ billing = "subscription"
 [providers.openrouter]
 billing = "api"                 # trả theo token: USD này là tiền thực trả (cột `billed (API)`)
 
-[models."gpt-6.1-sol"]
-provider = "codex"              # OpenCode dùng openai/gpt-6.1-sol cũng tiêu hạn mức ChatGPT
+[models."gpt-6.3-astra"]
+provider = "codex"              # Codex CLI dùng hạn mức ChatGPT
 context_window = 475000
 [models."some-api-model"]
 provider = "openrouter"

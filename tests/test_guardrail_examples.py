@@ -401,6 +401,44 @@ class CheckGuardrailsScriptTests(GitFixtureMixin, unittest.TestCase):
         self.commit()
         self.assertEqual(self.run_guard("--check-test-try").returncode, 0)
 
+    def test_python_try_boundary_ast_check(self):
+        # Negative: unmarked try/except in service module
+        self.write("src/service.py", "def load():\n    try:\n        return 1\n    except OSError:\n        return 0\n")
+        self.commit()
+        res = self.run_guard("--check-try-boundary")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("GUARD007", res.stderr)
+
+        # Negative: invalid boundary label
+        self.write("src/service.py", "def load():\n    try:  # boundary: magic\n        return 1\n    except OSError:\n        return 0\n")
+        self.commit()
+        res = self.run_guard("--check-try-boundary")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("GUARD007", res.stderr)
+
+        # Positive: all five allowed boundary tags and try/finally without except pass
+        for tag in ("io", "parse", "orchestration", "process", "ui"):
+            with self.subTest(tag=tag):
+                self.write(
+                    "src/service.py",
+                    f"def load():\n    try:  # boundary: {tag}\n        return 1\n    except OSError:\n        return 0\n"
+                    "def cleanup():\n    try:\n        x = 1\n    finally:\n        x = 2\n",
+                )
+                self.commit()
+                self.assertEqual(self.run_guard("--check-try-boundary").returncode, 0)
+
+        # Positive: test files are left to --check-test-try, not flagged by --check-try-boundary alone
+        self.write("tests/test_sample.py", "def test_raw():\n    try:\n        pass\n    except ValueError:\n        pass\n")
+        self.commit()
+        self.assertEqual(self.run_guard("--check-try-boundary").returncode, 0)
+
+        # Negative: try/except inside domain/** is forbidden even with # boundary: io
+        self.write("src/domain/calc.py", "def compute():\n    try:  # boundary: io\n        return 1\n    except ValueError:\n        return 0\n")
+        self.commit()
+        res = self.run_guard("--check-try-boundary")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("GUARD007", res.stderr)
+
     def test_json_output_does_not_echo_secret_source_lines(self):
         secret = "sk-proj-" + "A" * 28
         self.write("src/leak.py", f'KEY = "{secret}"  # noqa\n')

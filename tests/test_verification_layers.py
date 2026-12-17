@@ -48,8 +48,10 @@ class VerificationLayerTests(unittest.TestCase):
 
     def test_enforcement_map_matches_code_hygiene_and_budget(self):
         self.assertEqual(ENFORCEMENT.keys(), CODE_HYGIENE.keys())
+        self.assertEqual(RESIDUAL_BUDGET, 2)
+        self.assertEqual(ENFORCEMENT["try-except-scope"], "script:check_guardrails.py")
         review_count = sum(1 for value in ENFORCEMENT.values() if value == "review")
-        self.assertLessEqual(review_count, RESIDUAL_BUDGET)
+        self.assertEqual(review_count, RESIDUAL_BUDGET)
         self.assertEqual(lint(self.root).issues, [])
 
     def test_policy009_fails_when_review_count_exceeds_residual_budget(self):

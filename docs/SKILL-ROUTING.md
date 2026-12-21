@@ -178,6 +178,20 @@ out_of_scope: Changes to code or policy.
 verify: Run the project's Markdown/link checks and inspect the diff.
 ```
 
+### Conditional `verify:` Items From Recurring Blockers
+
+Add an item to `verify:` **only when its trigger applies to the task**, so prompts grow only where the risk is. Each item comes from a review blocker or friction that recurred (2026-12 `codex-friction` survey). It applies to every implementer, not only Codex.
+
+| Trigger in the task | Add to `verify:` | Seen in |
+|---|---|---|
+| Uses a new env var, CLI flag or external API name | Show the name exists: cite `file:line` or the `--help`/docs line in the log before using it | `HERDR_TERMINAL` instead of `HC_TERMINAL_ID` (3 rounds) |
+| Mocks an external tool or service | Record one real output, including a failure case, before writing the mock; if the service is unreachable from the sandbox, cite its docs or an existing captured fixture instead | A CLI returned `ok:true` exit 0 for a missing DOI; the mock assumed an error |
+| A test asserts elapsed time | Make the upper bound at least 2× the expected duration and write it from the named constant (e.g. `<= 2 * FETCH_TIMEOUT`); no bare numbers | 8 s timeout asserted as `<= 8` s while runs took 8.3 s (flaky) |
+| The project ships on Windows and Linux | Run the tests on each target; a skip on one platform counts as not run | Green in WSL, red on Windows (path case, `csv` behavior) |
+| `goal:` lists several requirements | In the log, map each requirement to the `file:line` that meets it | `print_quota` ignored the requested `stale` label |
+
+Rust `let _ = name;` needs no item: `check_guardrails.py` rejects it (GUARD001).
+
 At completion, apply `verification-before-completion` (or its explicitly approved runtime playbook), record checks and skipped work, and preserve the existing audit/reviewer gates. For an active mandatory client workflow, follow its higher-priority instructions rather than treating the matrix as a way to disable it.
 
 The implementer may add final verification or a client-mandated skill without waiting for a skill-count approval. For another workflow/domain addition, stay within existing task authorization and record the reason. The manager updates the brief or handoff when the phase changes; discovery/planning questions remain with the authorized coordinator.

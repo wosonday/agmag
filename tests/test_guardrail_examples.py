@@ -280,6 +280,28 @@ class CheckGuardrailsScriptTests(GitFixtureMixin, unittest.TestCase):
                 self.assertEqual(res.returncode, 1, res.stderr)
                 self.assertIn("GUARD001", res.stderr)
 
+    def test_rust_underscore_binding_of_a_name_rejected(self):
+        # `let _ = name;` only silences an unused-binding warning (seen in codex-quota-stale review).
+        for body in ("fn f() {\n    let snap_val = 1;\n    let _ = snap_val;\n}\n",
+                     "fn g(guard: u8) {\n    let _ = &guard;\n}\n",
+                     "fn g(guard: u8) {\n    let _ = &mut guard ; // keep\n}\n",
+                     "fn g(r#type: u8) {\n    let _ = r#type;\n}\n"):
+            with self.subTest(body=body):
+                self.setUp()
+                self.write("src/lib.rs", body)
+                self.commit()
+                res = self.run_guard()
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn("GUARD001", res.stderr)
+                self.assertIn("src/lib.rs:3" if "snap_val" in body else "src/lib.rs:2", res.stderr)
+
+    def test_rust_discarded_results_and_named_underscores_allowed(self):
+        self.write("src/lib.rs", "fn f() {\n    let _ = tx.send(1);\n    let _ = run()?;\n"
+                                 "    let _guard = lock();\n    let _ = Foo { a: 1 };\n}\n")
+        self.commit()
+        res = self.run_guard()
+        self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_python_suppressions_rejected(self):
         for line in (
             "x = 1  # ruff: noqa: F401\n",

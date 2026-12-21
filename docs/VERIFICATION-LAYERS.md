@@ -43,7 +43,7 @@ Every rule in `harness:code-hygiene` ([ESLINT-CI-GUARDRAILS.md](ESLINT-CI-GUARDR
 | `redundant-abstraction` | `review` | Distinguishing speculative pass-through wrappers from justified reuse remains Layer 7 judgment |
 | `function-naming-intent` | `review` | Semantic clarity remains Layer 7 judgment; `id-denylist` blocks known generic placeholders |
 | `function-naming-consistency` | `eslint:naming-convention+ruff:N+clippy:module_name_repetitions` | Language casing and redundant class/module prefixes checked statically |
-| `lint-bypass-directives` | `script:check_guardrails.py+ruff:PGH004,RUF100+clippy:allow_attributes` | Multi-language diff guard blocks TS/JS, Python, and Rust suppressions plus config tampering |
+| `lint-bypass-directives` | `script:check_guardrails.py+ruff:PGH004,RUF100+clippy:allow_attributes` | Multi-language diff guard blocks TS/JS, Python, and Rust suppressions (including `let _ = name;`) plus config tampering |
 <!-- harness:enforcement-map:end -->
 
 Deterministic gate integrity rules (checked across all workflows, including [DIRECT-MODE.md](DIRECT-MODE.md)):

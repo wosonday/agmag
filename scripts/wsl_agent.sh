@@ -9,6 +9,8 @@
 # codex-impl is the one mode that WRITES: headless Codex implements <brief-file> in <workdir> under the default
 # permission profile (never -p/--sandbox), stdin closed, each extra-dir passed as --add-dir. A rejected approval
 # ("approval request failed") makes the run INCOMPLETE even when Codex exits 0. See docs/CODEX-ENGINEERING.md §8.
+# Every failed codex-impl run appends one `- friction: <slug> ...` line for templates/ratchet_report.py --logs
+# (see record_friction); WSL_AGENT_TASK_LOG chooses the file.
 #
 # <brief-dir> must hold BRIEF.md and nothing written by the other researcher.
 # Paths may be Windows (D:\x, C:/x) or Linux (/mnt/d/x). Model IDs come from the
@@ -19,7 +21,7 @@
 # Env: WSL_AGENT_TIMEOUT (seconds, default 900); WSL_AGENT_MARKER (text a usable
 # verdict must contain, default "Khuyến nghị", empty = no check);
 # WSL_AGENT_MIN_BYTES (default 200); WSL_AGENT_CODEX (codex-impl only: the codex binary, for tests); AGM_TASK (optional: record each run with `agm run`,
-# see agm_run.sh).
+# see agm_run.sh); WSL_AGENT_TASK_LOG (codex-impl only: file that receives friction lines).
 
 set -u
 export PATH="$HOME/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -129,6 +131,31 @@ codex_approval_failed() {
     ' "$1"
 }
 
+# Downward Ratchet input: append one `friction:` line per failed run, so that
+# `templates/ratchet_report.py --logs` counts recurring Codex runtime failures. The slug must match
+# [a-z0-9-]+ (FRICTION_RE): a colon would cut it short.
+#   record_friction <workdir> <report-file> <slug> <exit> <model> <brief>
+# Destination, first match wins: WSL_AGENT_TASK_LOG; <workdir>/.agents/log/$AGM_TASK.md when that folder
+# already exists (an agm project); else friction.log next to the report. Never creates folders in the
+# workdir, which may be a public repository. Writes no raw output: it can hold paths or tokens.
+record_friction() {
+    local work="$1" out="$2" slug="$3" code="$4" model="$5" brief="$6" dest
+    if [ -n "${WSL_AGENT_TASK_LOG:-}" ]; then
+        dest="$(to_linux "$WSL_AGENT_TASK_LOG")"
+    elif [ -n "${AGM_TASK:-}" ] && [ -d "$work/.agents/log" ]; then
+        dest="$work/.agents/log/$AGM_TASK.md"
+    else
+        dest="$(dirname "$out")/friction.log"
+    fi
+    # A log without a final newline would glue the line to the previous one, and FRICTION_RE would miss it.
+    local lead=""
+    [ -s "$dest" ] && [ -n "$(tail -c 1 "$dest")" ] && lead=$'\n'
+    # One printf, one short line: a single O_APPEND write, so parallel runs do not interleave.
+    printf -- '%s- friction: %s exit=%s model=%s brief=%s ts=%s\n' "$lead" "$slug" "$code" "${model:-default}" \
+        "$(basename "$brief")" "$(date -u +%FT%TZ)" >> "$dest" \
+        || echo "wsl_agent: cannot record friction $slug in $dest" >&2
+}
+
 run_codex_impl() {
     local work brief out model cli_model
     work="$(to_linux "$1")"; brief="$(to_linux "$2")"; out="$(to_linux "$3")"; model="${4:-}"
@@ -152,17 +179,32 @@ run_codex_impl() {
     timeout "${WSL_AGENT_TIMEOUT:-5400}" "${WSL_AGENT_CODEX:-codex}" "${args[@]}" "$prompt" < /dev/null > "$out.log" 2>&1
     local code=$?
     local final=0
-    if [ "$code" -ne 0 ]; then
+    local -a fr=("$work" "$out")
+    if [ "$code" -eq 124 ]; then
+        echo "codex-impl: FAIL timeout after ${WSL_AGENT_TIMEOUT:-5400}s (see $out.log)"
+        final=1
+        record_friction "${fr[@]}" codex-timeout "$code" "$cli_model" "$brief"
+        agm_finish "$code"
+    # Codex prints the quota error last; earlier text may be a file it printed that holds the same phrase.
+    elif [ "$code" -ne 0 ] && tail -n 5 "$out.log" | grep -qi "hit your usage limit"; then
+        echo "codex-impl: FAIL usage limit reached (exit=$code): move the task to another lane or pool"
+        final=1
+        record_friction "${fr[@]}" codex-usage-limit "$code" "$cli_model" "$brief"
+        agm_finish "$code"
+    elif [ "$code" -ne 0 ]; then
         echo "codex-impl: FAIL exit=$code (see $out.log / $out.err)"
         final=1
+        record_friction "${fr[@]}" codex-exit-nonzero "$code" "$cli_model" "$brief"
         agm_finish "$code"
     elif codex_approval_failed "$out.log"; then
         echo "codex-impl: INCOMPLETE: an approval request was refused (a write outside the workdir: rerun with that folder as an extra-dir, i.e. --add-dir; or a command outside the sandbox: run it yourself). Read the report's list of steps not done, and $out.log"
         final=1
+        record_friction "${fr[@]}" codex-approval-rejected "$code" "$cli_model" "$brief"
         agm_finish 1
     elif ! verify_output "$out"; then
         echo "codex-impl: FAIL unusable verdict in $out"
         final=1
+        record_friction "${fr[@]}" codex-no-verdict "$code" "$cli_model" "$brief"
         agm_finish 1
     else
         echo "codex-impl: OK $(wc -c < "$out") bytes -> $out"

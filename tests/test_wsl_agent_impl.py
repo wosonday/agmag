@@ -15,6 +15,7 @@ MARKER = "Khuyến nghị: xong"
 APP_ERROR = "2026-12-16T12:15:21.050383Z ERROR codex_app_server::bespoke_event_handling: client approval request failed"
 TOOL_ERROR = (r'2026-12-16T12:15:21.052677Z ERROR codex_core::tools::router: error=exec_command failed: '
               r'CreateProcess { message: "Rejected(\"approval request failed\")" }')
+USAGE_LIMIT = "ERROR: You've hit your usage limit. Upgrade to Pro or try again later."
 
 FAKE_CODEX = r"""#!/bin/bash
 # Record argv one per line, and where stdin points, then write the final report given by -o.
@@ -40,8 +41,9 @@ def lin(path: Path) -> str:
     return wsl("wslpath", "-u", str(path)).stdout.strip()
 
 
-@unittest.skipUnless(NATIVE or HAS_WSL, "needs Linux or WSL Ubuntu-D")
-class CodexImplTests(unittest.TestCase):
+class CodexImplCase(unittest.TestCase):
+    """Fixture only: a workdir, a brief, a fake codex and a runner. Holds no tests."""
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -68,6 +70,9 @@ class CodexImplTests(unittest.TestCase):
     def argv(self) -> list[str]:
         return self.argv_log.read_text(encoding="utf-8").splitlines()
 
+
+@unittest.skipUnless(NATIVE or HAS_WSL, "needs Linux or WSL Ubuntu-D")
+class CodexImplTests(CodexImplCase):
     def test_impl_passes_workdir_add_dirs_and_closed_stdin(self):
         done = self.run_impl(str(self.work), str(self.brief), str(self.report), "model-x", str(self.extra))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -179,6 +184,148 @@ class CodexImplTests(unittest.TestCase):
         done = self.run_impl(str(self.work), str(self.brief), str(self.report), FAKE_EXIT="7")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("exit=7", done.stdout)
+
+
+@unittest.skipUnless(NATIVE or HAS_WSL, "needs Linux or WSL Ubuntu-D")
+class CodexImplFrictionTests(CodexImplCase):
+    """A failed codex-impl run appends one `friction:` line so templates/ratchet_report.py --logs can count
+    recurring Codex runtime failures (Downward Ratchet). Destination, first match wins: WSL_AGENT_TASK_LOG,
+    an existing <workdir>/.agents/log/<AGM_TASK>.md folder, else <report dir>/friction.log. Never creates
+    folders in the workdir (it may be a public repository)."""
+
+    LINE_RE = r"^- friction: {slug} exit={exit} model={model} brief=brief\.md ts=\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ$"
+
+    def setUp(self):
+        super().setUp()
+        self.task_log = self.work / ".agents" / "log" / "t-1.md"
+        self.task_log.parent.mkdir(parents=True)
+
+    def run_task(self, report: Path, *extra: str, task: str = "t-1", **env: str) -> subprocess.CompletedProcess:
+        # AGM_EXE points nowhere so agm_run.sh never records a real run.
+        return self.run_impl(str(self.work), str(self.brief), str(report), *extra, AGM_TASK=task,
+                             AGM_EXE="/nonexistent/agm.exe", **env)
+
+    @staticmethod
+    def frictions(path: Path) -> list[str]:
+        if not path.exists():
+            return []
+        return [line for line in path.read_text(encoding="utf-8").splitlines() if "friction:" in line]
+
+    def test_each_failed_outcome_records_its_slug(self):
+        cases = {
+            "codex-approval-rejected": ("0", {"FAKE_STDERR": APP_ERROR}),
+            "codex-timeout": ("124", {"FAKE_EXIT": "124"}),
+            "codex-usage-limit": ("1", {"FAKE_EXIT": "1", "FAKE_STDERR": USAGE_LIMIT}),
+            "codex-exit-nonzero": ("7", {"FAKE_EXIT": "7"}),
+            "codex-no-verdict": ("0", {"FAKE_REPORT_END": ""}),
+        }
+        for idx, (slug, (code, env)) in enumerate(cases.items()):
+            with self.subTest(slug=slug):
+                self.task_log.write_text("# t-1\n", encoding="utf-8")
+                done = self.run_task(Path(self.tmp.name) / f"fr-{idx}" / "report.md", "model-x", **env)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                lines = self.frictions(self.task_log)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertRegex(lines[0], self.LINE_RE.format(slug=slug, exit=code, model="model-x"))
+
+    def test_friction_line_omits_raw_output(self):
+        self.task_log.write_text("# t-1\n", encoding="utf-8")
+        self.run_task(self.report, FAKE_EXIT="7", FAKE_STDERR="token=SECRET123 /home/u/.codex/auth.json")
+        text = self.task_log.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET123", text)
+        self.assertRegex(self.frictions(self.task_log)[0],
+                         self.LINE_RE.format(slug="codex-exit-nonzero", exit="7", model="default"))
+
+    def test_success_records_no_friction(self):
+        self.task_log.write_text("# t-1\n", encoding="utf-8")
+        done = self.run_task(self.report)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.task_log.read_text(encoding="utf-8"), "# t-1\n")
+        self.assertFalse((self.report.parent / "friction.log").exists())
+
+    def test_friction_appends_and_keeps_existing_log(self):
+        self.task_log.write_text("# t-1\n- skills_applied: none\n", encoding="utf-8")
+        self.run_task(self.report, FAKE_EXIT="7")
+        text = self.task_log.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# t-1\n- skills_applied: none\n"), text)
+        self.assertEqual(len(self.frictions(self.task_log)), 1)
+
+    def test_explicit_task_log_wins_over_agents_log(self):
+        # str(target) is a Windows path when the suite runs on Windows: the script must convert it.
+        for idx, form in enumerate((lin, str)):
+            with self.subTest(form=form.__name__):
+                target = Path(self.tmp.name) / f"elsewhere-{idx}" / "frictions.md"
+                target.parent.mkdir()
+                self.run_task(Path(self.tmp.name) / f"ex-{idx}" / "report.md", FAKE_EXIT="7",
+                              WSL_AGENT_TASK_LOG=form(target))
+                self.assertEqual(len(self.frictions(target)), 1)
+                self.assertFalse(self.task_log.exists())
+
+    def test_usage_limit_needs_nonzero_exit_and_loses_to_timeout(self):
+        cases = (("codex-timeout", {"FAKE_EXIT": "124", "FAKE_STDERR": USAGE_LIMIT}),
+                 ("codex-approval-rejected", {"FAKE_STDERR": USAGE_LIMIT + "\n" + APP_ERROR}))
+        for idx, (slug, env) in enumerate(cases):
+            with self.subTest(slug=slug):
+                self.task_log.write_text("# t-1\n", encoding="utf-8")
+                self.run_task(Path(self.tmp.name) / f"ul-{idx}" / "report.md", **env)
+                self.assertRegex(self.frictions(self.task_log)[0], rf"^- friction: {slug} ")
+        self.task_log.write_text("# t-1\n", encoding="utf-8")
+        done = self.run_task(Path(self.tmp.name) / "ul-ok" / "report.md", FAKE_STDERR=USAGE_LIMIT)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.frictions(self.task_log), [])
+
+    def test_usage_limit_text_in_earlier_output_is_not_a_usage_limit(self):
+        # Codex printed a file holding the phrase, worked on, then failed for another reason.
+        log = "exec\ncat notes.md\n succeeded in 3ms:\n" + USAGE_LIMIT + "\n" + "\n".join(
+            f"codex\nstep {n}" for n in range(10))
+        self.run_task(self.report, FAKE_EXIT="7", FAKE_STDERR=log)
+        self.assertRegex(self.frictions(self.task_log)[0], r"^- friction: codex-exit-nonzero ")
+
+    def test_unwritable_destination_warns_and_still_fails_the_run(self):
+        done = self.run_task(self.report, FAKE_EXIT="7",
+                             WSL_AGENT_TASK_LOG=lin(Path(self.tmp.name) / "missing" / "log.md"))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("cannot record friction codex-exit-nonzero", done.stderr)
+
+    def test_recorded_model_drops_openai_prefix(self):
+        self.run_task(self.report, "openai/model-x", FAKE_EXIT="7")
+        self.assertRegex(self.frictions(self.task_log)[0],
+                         self.LINE_RE.format(slug="codex-exit-nonzero", exit="7", model="model-x"))
+
+    def test_log_without_final_newline_still_gets_its_own_line(self):
+        self.task_log.write_text("# t-1\n- skills_applied: none", encoding="utf-8")
+        self.run_task(self.report, FAKE_EXIT="7")
+        lines = self.task_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[1], "- skills_applied: none")
+        self.assertRegex(lines[2], r"^- friction: codex-exit-nonzero ")
+
+    def test_existing_agents_log_wins_over_report_dir(self):
+        self.run_task(self.report, FAKE_EXIT="7")
+        self.assertEqual(len(self.frictions(self.task_log)), 1)
+        self.assertFalse((self.report.parent / "friction.log").exists())
+
+    def test_report_dir_fallback_without_task_or_agents_log(self):
+        for idx, (task, drop_agents) in enumerate((("", False), ("t-1", True))):
+            with self.subTest(task=task, drop_agents=drop_agents):
+                if drop_agents:
+                    shutil.rmtree(self.work / ".agents")
+                report = Path(self.tmp.name) / f"fb-{idx}" / "report.md"
+                done = self.run_task(report, task=task, FAKE_EXIT="7")
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(len(self.frictions(report.parent / "friction.log")), 1)
+                self.assertFalse(self.task_log.exists())
+        # The workdir gains no folder: it may be a public repository.
+        self.assertFalse((self.work / ".agents").exists())
+
+    def test_ratchet_report_counts_recorded_friction(self):
+        sys.path.insert(0, str(SCRIPT.parents[1] / "templates"))
+        from ratchet_report import scan_logs
+        for idx in range(2):
+            self.run_task(Path(self.tmp.name) / f"rr-{idx}" / "report.md", FAKE_STDERR=APP_ERROR)
+        result = scan_logs(self.task_log.parent, threshold=2)
+        self.assertEqual([(f["friction"], f["count"]) for f in result["frictions"]],
+                         [("codex-approval-rejected", 2)])
+        self.assertEqual(len(result["friction_candidates"]), 1)
 
 
 if __name__ == "__main__":

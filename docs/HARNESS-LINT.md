@@ -10,7 +10,7 @@ Run from the collection root:
 ```powershell
 # Fast Gate (Python-only offline check):
 python -B scripts/lint_harness.py
-# Full Gate (requires Git + Bash; fails if required tools are missing):
+# Full Gate (requires Git + Bash, and WSL Ubuntu-D on Windows; fails if required tools are missing):
 $env:HARNESS_REQUIRE_TOOLS="1"; python -B -m unittest discover -s tests -v
 ```
 
@@ -51,7 +51,7 @@ Obsolete-model checks exclude history under `docs/superpowers/`, and `docs/revie
 
 Tests create independent valid/invalid fixtures covering broken links/anchors, Unicode/parentheses/case-sensitive paths, traversal, broken fences, malformed tables, wrong provider/model/variant, missing/duplicate/unsafe contracts, missing/invalid-UTF-8 files and CLI exit codes.
 
-`tests/test_guardrail_examples.py` extracts the Bash and CI examples from `docs/ESLINT-CI-GUARDRAILS.md` and executes them alongside `scripts/check_guardrails.py` in temporary Git fixtures. Invalid bases, TS/Python/Rust bypasses, nested/manifest config edits, multi-commit push bypasses, and protected-path edits must fail; clean diffs and filenames containing bypass keywords must pass. Setting `HARNESS_REQUIRE_TOOLS=1` fails the Full Gate if Git or Bash is missing rather than silently skipping.
+`tests/test_guardrail_examples.py` extracts the Bash and CI examples from `docs/ESLINT-CI-GUARDRAILS.md` and executes them alongside `scripts/check_guardrails.py` in temporary Git fixtures. Invalid bases, TS/Python/Rust bypasses, nested/manifest config edits, multi-commit push bypasses, and protected-path edits must fail; clean diffs and filenames containing bypass keywords must pass. Setting `HARNESS_REQUIRE_TOOLS=1` fails the Full Gate if Git or Bash is missing rather than silently skipping. `tests/test_wsl_agent_impl.py` likewise needs Linux, or on Windows a WSL `Ubuntu-D` that actually starts (an installed `wsl.exe` with no distribution counts as missing).
 
 Run lint and tests. Pretty output or positive tests alone do not prove the checker works; negative cases must actually be rejected.
 

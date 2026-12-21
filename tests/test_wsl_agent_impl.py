@@ -1,6 +1,8 @@
 """`wsl_agent.sh codex-impl`: headless Codex that may write the project, with the known `codex exec` traps closed
 (docs/CODEX-ENGINEERING.md §8). A fake `codex` on PATH records how it was called."""
 
+import functools
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,7 +12,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/wsl_agent.sh"
 NATIVE = sys.platform.startswith("linux")
-HAS_WSL = shutil.which("wsl") is not None
+REQUIRE_TOOLS = os.environ.get("HARNESS_REQUIRE_TOOLS") == "1"
 MARKER = "Khuyến nghị: xong"
 APP_ERROR = "2026-12-16T12:15:21.050383Z ERROR codex_app_server::bespoke_event_handling: client approval request failed"
 TOOL_ERROR = (r'2026-12-16T12:15:21.052677Z ERROR codex_core::tools::router: error=exec_command failed: '
@@ -41,8 +43,28 @@ def lin(path: Path) -> str:
     return wsl("wslpath", "-u", str(path)).stdout.strip()
 
 
+@functools.cache
+def runner_ready() -> bool:
+    """Linux runs the script natively. On Windows wsl.exe alone is not enough: it can be installed with no
+    distribution (a CI runner, say), and then every `wsl -d Ubuntu-D` call exits 127 instead of skipping."""
+    if NATIVE:
+        return True
+    if shutil.which("wsl") is None:
+        return False
+    return subprocess.run(["wsl", "-d", "Ubuntu-D", "--exec", "true"], capture_output=True,
+                          timeout=60).returncode == 0
+
+
 class CodexImplCase(unittest.TestCase):
     """Fixture only: a workdir, a brief, a fake codex and a runner. Holds no tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not runner_ready():
+            if REQUIRE_TOOLS:
+                raise cls.failureException("HARNESS_REQUIRE_TOOLS=1 requires Linux or WSL Ubuntu-D")
+            raise unittest.SkipTest("needs Linux or WSL Ubuntu-D")
 
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -71,7 +93,6 @@ class CodexImplCase(unittest.TestCase):
         return self.argv_log.read_text(encoding="utf-8").splitlines()
 
 
-@unittest.skipUnless(NATIVE or HAS_WSL, "needs Linux or WSL Ubuntu-D")
 class CodexImplTests(CodexImplCase):
     def test_impl_passes_workdir_add_dirs_and_closed_stdin(self):
         done = self.run_impl(str(self.work), str(self.brief), str(self.report), "model-x", str(self.extra))
@@ -186,7 +207,6 @@ class CodexImplTests(CodexImplCase):
         self.assertIn("exit=7", done.stdout)
 
 
-@unittest.skipUnless(NATIVE or HAS_WSL, "needs Linux or WSL Ubuntu-D")
 class CodexImplFrictionTests(CodexImplCase):
     """A failed codex-impl run appends one `friction:` line so templates/ratchet_report.py --logs can count
     recurring Codex runtime failures (Downward Ratchet). Destination, first match wins: WSL_AGENT_TASK_LOG,

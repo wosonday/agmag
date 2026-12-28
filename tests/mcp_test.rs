@@ -2240,3 +2240,66 @@ fn mcp_spawn_refuses_busy_machine_without_creating_terminal() -> Result<()> {
     assert_eq!(count, 1);
     Ok(())
 }
+
+#[test]
+fn mcp_quota_hides_disabled_provider_immediately_after_toml_update() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("providers.toml");
+    std::fs::write(
+        &cfg_path,
+        "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\", \"codex\"]\n",
+    )?;
+    let store = Store::open_in_memory()?;
+    let now_ms = 1_800_000_000_000_i64;
+    let resets = now_ms / 1000 + 3600;
+    for provider in ["codex", "codex@wsl", "opencode-go"] {
+        store.insert_quota(&agmag::model::QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: now_ms - 60_000,
+            windows: vec![agmag::model::QuotaWindow {
+                window_minutes: 300,
+                used_percent: 20.0,
+                resets_at_s: resets,
+            }],
+        })?;
+    }
+    let hc = common::FakeHc::default();
+    let ctx = McpCtx {
+        store: &store,
+        hc: &hc,
+        git: &FakeGit,
+        cfg_path: cfg_path.clone(),
+        caller_terminal: None,
+        role: None,
+        skills_allow: None,
+        clock: || 1_800_000_000_000,
+    };
+
+    let providers = |r: &Value| -> Vec<String> {
+        r["result"]["structuredContent"]["quota"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["provider"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        providers(&call(&ctx, "agm_quota", json!({}))),
+        vec!["codex", "codex@wsl", "opencode-go"]
+    );
+
+    agmag::config::set_quota_disabled(&cfg_path, "opencode-go", true)?;
+    agmag::config::set_quota_disabled(&cfg_path, "codex@wsl", true)?;
+    assert_eq!(
+        providers(&call(&ctx, "agm_quota", json!({}))),
+        vec!["codex"]
+    );
+
+    agmag::config::set_quota_disabled(&cfg_path, "codex@wsl", false)?;
+    assert_eq!(
+        providers(&call(&ctx, "agm_quota", json!({}))),
+        vec!["codex", "codex@wsl"]
+    );
+    Ok(())
+}

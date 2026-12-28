@@ -215,17 +215,17 @@ fn start_backfill(
 pub fn run_app(
     store: &Store,
     db_path: &Path,
-    cfg: &Config,
+    reloader: &mut agmag::config::QuotaPolicyReloader,
     refresh: u64,
     mut scan: impl FnMut(&Store) -> Result<()>,
     backfill: impl FnOnce(&Store, i64) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let hc = HcCli::default();
     let who = require_human(store, &hc)?;
-    start_backfill(store, db_path, cfg, backfill);
+    start_backfill(store, db_path, reloader.config(), backfill);
     let mut st = CmdState::new(store);
     let initial_view = st.view().to_vec();
-    let mut dispatch = |line: &str| {
+    let mut dispatch = |line: &str, cfg: &Config| {
         let ctx = Ctx {
             store,
             cfg,
@@ -237,7 +237,7 @@ pub fn run_app(
     };
     agmag::board::app::run_app(
         store,
-        cfg,
+        reloader,
         &hc,
         refresh,
         &mut scan,
@@ -249,7 +249,7 @@ pub fn run_app(
 pub fn run(
     store: &Store,
     db_path: &Path,
-    cfg: &Config,
+    reloader: &mut agmag::config::QuotaPolicyReloader,
     refresh: u64,
     mut scan: impl FnMut(&Store) -> Result<()>,
     backfill: impl FnOnce(&Store, i64) -> Result<()> + Send + 'static,
@@ -269,7 +269,7 @@ pub fn run(
     });
     let hc = HcCli::default();
     let who = require_human(store, &hc)?;
-    start_backfill(store, db_path, cfg, backfill);
+    start_backfill(store, db_path, reloader.config(), backfill);
 
     let mut note: Option<(NoteKind, String)> = None;
     // `view`, `scope`, the pending confirmations and the printed candidate list all live in the
@@ -286,10 +286,11 @@ pub fn run(
 
     loop {
         let _ = scan(store);
+        reloader.refresh();
         let now = crate::now_ms();
         let w = pane_width();
         let scope = st.scope().cloned();
-        let text = match snapshot(store, cfg, now) {
+        let text = match snapshot(store, reloader.config(), now) {
             Ok(mut s) => {
                 s.system = sampler.as_mut().map(|m| m.sample());
                 match &scope {
@@ -328,14 +329,17 @@ pub fn run(
         note = None;
         shown = None;
 
-        let ctx = Ctx {
-            store,
-            cfg,
-            hc: &hc,
-            who: who.clone(),
-            now_ms: now,
+        let outcome = {
+            let ctx = Ctx {
+                store,
+                cfg: reloader.config(),
+                hc: &hc,
+                who: who.clone(),
+                now_ms: now,
+            };
+            tui_cmd::dispatch(&line, &mut st, &ctx, Front::Plain).outcome
         };
-        match tui_cmd::dispatch(&line, &mut st, &ctx, Front::Plain).outcome {
+        match outcome {
             Outcome::Note(kind, text) => note = Some((kind, text)),
             Outcome::Shown(text) => {
                 // `render_frame` draws the cleanup candidate list itself; never print it twice.
@@ -346,7 +350,9 @@ pub fn run(
             Outcome::NeedsConfirm(prompt) => note = Some((NoteKind::Warn, prompt)),
             Outcome::OpenBoard(key) => {
                 // The board owns the console until the user quits; the scope stays global.
-                if let Err(e) = agmag::board::run(store, cfg, &hc, Some(key), refresh, &mut scan) {
+                if let Err(e) =
+                    agmag::board::run(store, reloader, &hc, Some(key), refresh, &mut scan)
+                {
                     note = Some((NoteKind::Err, format!("error: {e:#}")));
                 }
                 // The alternate screen is gone: repaint the whole text frame.

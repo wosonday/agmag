@@ -766,7 +766,14 @@ pub fn quota_with_config(
             limited,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row?;
+        if !cfg.policy.quota_disabled(&row.provider) {
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn quota_retire_cutoff_ms(cfg: &Config, now_ms: i64) -> Option<i64> {
@@ -795,7 +802,14 @@ pub fn retired_quota(store: &Store, cfg: &Config, now_s: i64) -> Result<Vec<Reti
             observed_ms: r.get(2)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row?;
+        if !cfg.policy.quota_disabled(&row.provider) {
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 /// Một dòng quota là stale khi dữ liệu cũ hơn ngưỡng `quota_stale_min` (phút) HOẶC sau

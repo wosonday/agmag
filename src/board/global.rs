@@ -1465,6 +1465,7 @@ mod tests {
             now_s: 0,
             policy_on: true,
             quota: Vec::<QuotaRow>::new(),
+            quota_has_disabled: false,
             usage_summary: UsageSummary {
                 now_ms: 0,
                 offset_label: String::new(),

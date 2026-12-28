@@ -23,7 +23,7 @@ use super::mouse::{self, Reassert};
 use super::state::{Mode, Panel};
 use super::topbar::ViewTab;
 use super::{BoardKeyResult, BoardScreen, theme};
-use crate::config::{Config, TuiCfg};
+use crate::config::{Config, QuotaPolicyReloader, TuiCfg};
 use crate::dashboard::{self, Section};
 use crate::hc::Hc;
 use crate::project::{self, ProjectKey, RootCache};
@@ -111,12 +111,12 @@ tab panels · ↑↓ select · ⏎ open · r reply · d done · s send · t them
 /// Caller must have passed the human-only check.
 pub fn run_app(
     store: &Store,
-    cfg: &Config,
+    reloader: &mut QuotaPolicyReloader,
     hc: &dyn Hc,
     refresh_s: u64,
     scan: &mut dyn FnMut(&Store) -> Result<()>,
     initial_view: Vec<Section>,
-    dispatch: &mut dyn FnMut(&str) -> Dispatched,
+    dispatch: &mut dyn FnMut(&str, &Config) -> Dispatched,
 ) -> Result<()> {
     let theme_name = store
         .setting(theme::SETTING_KEY)?
@@ -141,6 +141,8 @@ pub fn run_app(
 
         loop {
             let _ = scan(store);
+            reloader.refresh();
+            let cfg = reloader.config();
             let targets = refresh_targets(screen.kind());
             if targets.global {
                 global.refresh(store, cfg, &mut state, &mut data, super::clock_ms());
@@ -173,6 +175,8 @@ pub fn run_app(
                             return Ok(());
                         }
                         let next = if let Screen::Board(board) = &mut screen {
+                            let cfg = reloader.config();
+                            let mut scoped_dispatch = |line: &str| dispatch(line, cfg);
                             handle_board_key(
                                 key,
                                 board,
@@ -181,11 +185,22 @@ pub fn run_app(
                                 &mut state,
                                 &mut data,
                                 &mut board_cmd_focus,
-                                dispatch,
+                                &mut scoped_dispatch,
                                 super::clock_ms(),
                             )
                         } else {
-                            match handle_global_key(key, store, &mut state, &mut data, dispatch) {
+                            let action = {
+                                let cfg = reloader.config();
+                                let mut scoped_dispatch = |line: &str| dispatch(line, cfg);
+                                handle_global_key(
+                                    key,
+                                    store,
+                                    &mut state,
+                                    &mut data,
+                                    &mut scoped_dispatch,
+                                )
+                            };
+                            match action {
                                 AppAction::Stay => Next::Redraw,
                                 AppAction::Mouse(arg) => {
                                     state.note = Some(run_mouse_command(arg));
@@ -195,9 +210,10 @@ pub fn run_app(
                                     // Commands change what the snapshot holds (done, kill, reply):
                                     // reload before the next key can act on a stale row, keeping
                                     // the note / output / popup the command just produced.
+                                    reloader.refresh();
                                     global.refresh(
                                         store,
-                                        cfg,
+                                        reloader.config(),
                                         &mut state,
                                         &mut data,
                                         super::clock_ms(),
@@ -2197,6 +2213,7 @@ mod tests {
             now_s: 0,
             policy_on: true,
             quota: Vec::new(),
+            quota_has_disabled: false,
             usage_summary: UsageSummary {
                 now_ms: 0,
                 offset_label: String::new(),

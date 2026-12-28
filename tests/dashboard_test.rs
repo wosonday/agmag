@@ -1726,3 +1726,55 @@ fn render_distinguishes_win_and_wsl_terminals_and_quota_at_80_and_110() -> anyho
     }
     Ok(())
 }
+
+#[test]
+fn dashboard_hides_disabled_quota_and_hot_reloads_in_same_process() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("providers.toml");
+    std::fs::write(
+        &cfg_path,
+        "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\", \"codex\"]\n",
+    )?;
+    let mut reloader = agmag::config::QuotaPolicyReloader::load(cfg_path.clone())?;
+
+    let store = Store::open_in_memory()?;
+    let now_ms = 1_800_000_000_000_i64;
+    let resets = now_ms / 1000 + 3600;
+    for provider in ["opencode-go", "codex@wsl"] {
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: now_ms - 60_000,
+            windows: vec![QuotaWindow {
+                window_minutes: 300,
+                used_percent: 25.0,
+                resets_at_s: resets,
+            }],
+        })?;
+    }
+
+    // Initially both show.
+    let snap1 = snapshot(&store, reloader.config(), now_ms)?;
+    assert_eq!(snap1.quota.len(), 2);
+
+    // Disable both on disk while process stays open; next reload hides all without scan hint.
+    agmag::config::set_quota_disabled(&cfg_path, "opencode-go", true)?;
+    agmag::config::set_quota_disabled(&cfg_path, "codex@wsl", true)?;
+    assert!(reloader.refresh());
+    let snap2 = snapshot(&store, reloader.config(), now_ms)?;
+    assert!(snap2.quota.is_empty());
+    assert!(snap2.quota_has_disabled);
+    let plain = strip_ansi(&render_view(&snap2, 80, &[Section::Quota], None));
+    assert!(
+        !plain.contains("agm scan") && !plain.contains("agm hook"),
+        "when all quota rows are disabled, UI must not show a useless scan/refresh hint:\n{plain}"
+    );
+    assert!(plain.contains("disabled"), "{plain}");
+
+    // Re-enable codex@wsl on disk; next reload shows codex@wsl again.
+    agmag::config::set_quota_disabled(&cfg_path, "codex@wsl", false)?;
+    assert!(reloader.refresh());
+    let snap3 = snapshot(&store, reloader.config(), now_ms)?;
+    assert_eq!(snap3.quota.len(), 1);
+    assert_eq!(snap3.quota[0].provider, "codex@wsl");
+    Ok(())
+}

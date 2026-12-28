@@ -236,3 +236,46 @@ fn parse_cd_t() {
     );
     assert_eq!(parse_command("cd"), Ok(TuiCmd::Cd(None)));
 }
+
+#[test]
+fn board_load_data_reflects_hot_reloaded_disabled_quota_providers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("providers.toml");
+    std::fs::write(
+        &cfg_path,
+        "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\", \"codex\"]\n",
+    )?;
+    let mut reloader = agmag::config::QuotaPolicyReloader::load(cfg_path.clone())?;
+    let store = Store::open_in_memory()?;
+    let now_ms = 1_800_000_000_000_i64;
+    store.insert_quota(&agmag::model::QuotaSnapshot {
+        provider: "codex@wsl".into(),
+        ts_ms: now_ms - 60_000,
+        windows: vec![agmag::model::QuotaWindow {
+            window_minutes: 300,
+            used_percent: 15.0,
+            resets_at_s: now_ms / 1000 + 3600,
+        }],
+    })?;
+    let mut cache = RootCache::new();
+    let mut state = BoardState::new(None, ThemeName::default());
+
+    let before = board::load_data(&store, reloader.config(), &mut cache, &mut state, now_ms)?;
+    assert!(before.projects.is_empty());
+    assert_eq!(
+        agmag::dashboard::snapshot(&store, reloader.config(), now_ms)?
+            .quota
+            .len(),
+        1
+    );
+
+    agmag::config::set_quota_disabled(&cfg_path, "codex@wsl", true)?;
+    assert!(reloader.refresh());
+    let _after = board::load_data(&store, reloader.config(), &mut cache, &mut state, now_ms)?;
+    assert!(
+        agmag::dashboard::snapshot(&store, reloader.config(), now_ms)?
+            .quota
+            .is_empty()
+    );
+    Ok(())
+}

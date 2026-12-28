@@ -234,3 +234,141 @@ fn check_fetch_timeout() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn codex_poller_respects_disabled_discards_inflight_and_preserves_newer_data() -> anyhow::Result<()> {
+    use agmag::codex_quota::CodexQuotaPoller;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let store = Store::open_in_memory()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = Arc::clone(&calls);
+
+    // 1. Disabled from start: never invokes fetch.
+    let mut poller = CodexQuotaPoller::new(
+        15,
+        Arc::new(move || {
+            calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(RATE_LIMITS.to_string())
+        }),
+    );
+    poller.tick_with_enabled(&store, 1_000, false)?;
+    poller.tick_with_enabled(&store, 1_000_000, false)?;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Re-enabled after many ticks starts polling on schedule.
+    poller.tick_with_enabled(&store, 2_000_000, true)?;
+    for _ in 0..200 {
+        poller.tick_with_enabled(&store, 2_000_100, true)?;
+        let n: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM quota WHERE provider='codex'", [], |r| {
+                r.get(0)
+            })?;
+        if n > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. In-flight fetch when disabled is discarded without spawning a second thread.
+    let store2 = Store::open_in_memory()?;
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let calls2_cl = Arc::clone(&calls2);
+    let mut poller2 = CodexQuotaPoller::new(
+        1,
+        Arc::new(move || {
+            calls2_cl.fetch_add(1, Ordering::SeqCst);
+            let _ = started_tx.send(());
+            let _ = gate_rx.lock().unwrap().recv();
+            Ok(RATE_LIMITS.to_string())
+        }),
+    );
+    poller2.tick_with_enabled(&store2, 10_000, true)?;
+    started_rx.recv_timeout(Duration::from_secs(2))?;
+    // Disable while fetch is blocked in flight.
+    poller2.tick_with_enabled(&store2, 11_000, false)?;
+    // Even if re-enabled while still blocked, must NOT spawn a second concurrent fetch.
+    poller2.tick_with_enabled(&store2, 200_000, true)?;
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    // Release the blocked fetch; its result was marked discarded so DB stays empty.
+    gate_tx.send(())?;
+    for _ in 0..50 {
+        poller2.tick_with_enabled(&store2, 200_100, false)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let n2: i64 = store2
+        .conn()
+        .query_row("SELECT COUNT(*) FROM quota", [], |r| r.get(0))?;
+    assert_eq!(n2, 0, "discarded in-flight fetch must not write to SQLite");
+
+    // 4. Fast disable+enable between ticks (poller never sees enabled=false):
+    // newer sample written while fetch was in flight must NOT be overwritten.
+    let store3 = Store::open_in_memory()?;
+    let (gate3_tx, gate3_rx) = mpsc::channel::<()>();
+    let gate3_rx = Arc::new(std::sync::Mutex::new(gate3_rx));
+    let (started3_tx, started3_rx) = mpsc::channel::<()>();
+    let mut poller3 = CodexQuotaPoller::new(
+        1,
+        Arc::new(move || {
+            let _ = started3_tx.send(());
+            let _ = gate3_rx.lock().unwrap().recv();
+            Ok(RATE_LIMITS.to_string()) // usedPercent 42 / 16
+        }),
+    );
+    poller3.tick_with_enabled(&store3, 100_000, true)?;
+    started3_rx.recv_timeout(Duration::from_secs(2))?;
+    // Simulate CLI `enable` writing a newer sample at ts_ms = 105_000 (usedPercent 5).
+    let newer = r#"{"rateLimits":{"primary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":1795009999}}}"#;
+    record_usage(&store3, newer, 105_000)?;
+    gate3_tx.send(())?;
+    for _ in 0..50 {
+        poller3.tick_with_enabled(&store3, 110_000, true)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let used: f64 = store3.conn().query_row(
+        "SELECT used_percent FROM quota WHERE provider='codex' AND window_minutes=300 ORDER BY ts_ms DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(used, 5.0, "stale in-flight fetch must not overwrite newer sample");
+
+    // 5. Interval 0 never auto-polls even when enabled.
+    let calls0 = Arc::new(AtomicUsize::new(0));
+    let calls0_cl = Arc::clone(&calls0);
+    let mut poller0 = CodexQuotaPoller::new(
+        0,
+        Arc::new(move || {
+            calls0_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(RATE_LIMITS.to_string())
+        }),
+    );
+    poller0.tick_with_enabled(&store3, 500_000, true)?;
+    assert_eq!(calls0.load(Ordering::SeqCst), 0);
+
+    // 6. Network error writes no fake data and preserves prior sample.
+    let mut failing = CodexQuotaPoller::new(
+        1,
+        Arc::new(|| anyhow::bail!("network unreachable")),
+    );
+    failing.tick_with_enabled(&store3, 600_000, true)?;
+    for _ in 0..50 {
+        failing.tick_with_enabled(&store3, 600_100, true)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let used_after_err: f64 = store3.conn().query_row(
+        "SELECT used_percent FROM quota WHERE provider='codex' AND window_minutes=300 ORDER BY ts_ms DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(used_after_err, 5.0);
+    Ok(())
+}

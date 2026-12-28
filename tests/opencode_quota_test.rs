@@ -165,3 +165,89 @@ fn check_fetch_timeout() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn opencode_poller_respects_disabled_and_never_overwrites_newer_limited_flag() -> anyhow::Result<()>
+{
+    use agmag::opencode_quota::OpenCodeQuotaPoller;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    let store = Store::open_in_memory()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = Arc::clone(&calls);
+
+    // Disabled poller never calls fetch.
+    let mut poller = OpenCodeQuotaPoller::new(
+        15,
+        Arc::new(move || {
+            calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(SAMPLE.to_string())
+        }),
+    );
+    poller.tick_with_enabled(&store, 1_000, false)?;
+    poller.tick_with_enabled(&store, 1_000_000, false)?;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Interval 0 never auto-polls even when enabled.
+    let calls0 = Arc::new(AtomicUsize::new(0));
+    let calls0_cl = Arc::clone(&calls0);
+    let mut poller0 = OpenCodeQuotaPoller::new(
+        0,
+        Arc::new(move || {
+            calls0_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(SAMPLE.to_string())
+        }),
+    );
+    poller0.tick_with_enabled(&store, 1_000, true)?;
+    assert_eq!(calls0.load(Ordering::SeqCst), 0);
+
+    // Fast disable+enable between ticks: stale in-flight response (limited=false, percent=0)
+    // must NOT overwrite newer CLI sample (limited=true, percent=100).
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let mut poller_race = OpenCodeQuotaPoller::new(
+        1,
+        Arc::new(move || {
+            let _ = started_tx.send(());
+            let _ = gate_rx.lock().unwrap().recv();
+            Ok(SAMPLE.to_string()) // rolling percent=0, limited=false
+        }),
+    );
+    poller_race.tick_with_enabled(&store, 100_000, true)?;
+    started_rx.recv_timeout(Duration::from_secs(2))?;
+
+    let newer_limited = r#"{
+      "data": {
+        "go": {
+          "rolling": { "percent": 100, "limited": true, "resetsAt": 1795159999000 },
+          "weekly":  { "percent": 80, "limited": false, "resetsAt": 1795392000000 },
+          "monthly": { "percent": 40, "limited": false, "resetsAt": 1797728748000 }
+        }
+      }
+    }"#;
+    agmag::opencode_quota::record_usage(&store, newer_limited, 105_000)?;
+    gate_tx.send(())?;
+    for _ in 0..50 {
+        poller_race.tick_with_enabled(&store, 110_000, true)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let used: f64 = store.conn().query_row(
+        "SELECT used_percent FROM quota WHERE provider='opencode-go' AND window_minutes=300 ORDER BY ts_ms DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(used, 100.0, "stale in-flight fetch must not overwrite newer row");
+    assert_eq!(
+        store.setting("quota_limited:opencode-go:300")?.as_deref(),
+        Some("1"),
+        "stale in-flight fetch must not overwrite newer limited flag"
+    );
+    Ok(())
+}

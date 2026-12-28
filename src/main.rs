@@ -1469,33 +1469,40 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
             emit(json, &out, || println!("{text}"))
         }
         Cmd::Tui { refresh, plain } => {
-            let cfg = std::sync::Arc::new(cfg()?);
-            let recent = |s: &Store| scan(s, &cfg, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ());
-            let backfill_cfg = std::sync::Arc::clone(&cfg);
+            let mut reloader = agmag::config::QuotaPolicyReloader::load(cfg_path.clone())?;
+            let scan_cfg = std::sync::Arc::new(cfg()?);
+            let recent = |s: &Store| scan(s, &scan_cfg, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ());
+            let backfill_cfg = std::sync::Arc::clone(&scan_cfg);
             let backfill = move |s: &Store, since: i64| scan(s, &backfill_cfg, since).map(|_| ());
             if plain {
-                tui::run(&store, &db_path, &cfg, refresh, recent, backfill)
+                tui::run(&store, &db_path, &mut reloader, refresh, recent, backfill)
             } else {
-                tui::run_app(&store, &db_path, &cfg, refresh, recent, backfill)
+                tui::run_app(&store, &db_path, &mut reloader, refresh, recent, backfill)
             }
         }
         Cmd::Board { project, refresh } => {
             let hc = agmag::hc::HcCli::default();
             agmag::board::require_human(&store, &hc)?;
-            let cfg_loaded = cfg()?;
+            let mut reloader = agmag::config::QuotaPolicyReloader::load(cfg_path.clone())?;
+            let scan_cfg = cfg()?;
             let mut cache = agmag::project::RootCache::new();
             let key = match project.as_deref() {
                 Some(q) => Some(agmag::board::resolve_project(
                     &store,
-                    &cfg_loaded,
+                    reloader.config(),
                     &mut cache,
                     q,
                 )?),
                 None => None,
             };
-            agmag::board::run(&store, &cfg_loaded, &hc, key, refresh, &mut |s: &Store| {
-                scan(s, &cfg_loaded, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ())
-            })
+            agmag::board::run(
+                &store,
+                &mut reloader,
+                &hc,
+                key,
+                refresh,
+                &mut |s: &Store| scan(s, &scan_cfg, now_ms() - SCAN_DAYS * DAY_MS).map(|_| ()),
+            )
         }
         Cmd::Scan { .. } => emit(json, &stats_json(&stats), || {
             println!(
@@ -1574,28 +1581,39 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                                     eprintln!("agm: could not read agy quota ({name}): {e:#}")
                                 }
                             },
-                            "codex" => match agmag::codex_quota::fetch_usage_for_account(&account)
-                                .and_then(|out| {
-                                    agmag::codex_quota::record_usage_for_account(
-                                        &store, &out, now, &name,
-                                    )
-                                }) {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    eprintln!("agm: could not read codex quota ({name}): {e:#}")
+                            "codex" => {
+                                let provider = Config::provider_for_account("codex", &name);
+                                if !cfg_loaded.policy.quota_disabled(&provider) {
+                                    match agmag::codex_quota::fetch_usage_for_account(&account)
+                                        .and_then(|out| {
+                                            agmag::codex_quota::record_usage_for_account(
+                                                &store, &out, now, &name,
+                                            )
+                                        }) {
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            eprintln!(
+                                                "agm: could not read codex quota ({name}): {e:#}"
+                                            )
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             "opencode" if name == DEFAULT_ACCOUNT => {
-                                match agmag::opencode_quota::fetch_usage().and_then(|out| {
-                                    agmag::opencode_quota::record_usage(&store, &out, now)
-                                }) {
-                                    Ok(p) if p.unknown > 0 => eprintln!(
-                                        "agm: skipped {} unrecognized opencode-go quota meter(s)",
-                                        p.unknown
-                                    ),
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        eprintln!("agm: could not read opencode-go quota: {e:#}")
+                                if !cfg_loaded.policy.quota_disabled("opencode-go") {
+                                    match agmag::opencode_quota::fetch_usage().and_then(|out| {
+                                        agmag::opencode_quota::record_usage(&store, &out, now)
+                                    }) {
+                                        Ok(p) if p.unknown > 0 => eprintln!(
+                                            "agm: skipped {} unrecognized opencode-go quota meter(s)",
+                                            p.unknown
+                                        ),
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            eprintln!(
+                                                "agm: could not read opencode-go quota: {e:#}"
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2108,13 +2126,16 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
     }
 
     let interval = daemon_ctl::resolve_interval(args.interval, &paths)?;
-    let (_guard, (store, cfg)) = daemon_ctl::acquire_initialized(&paths, interval, || {
-        let cfg_path = home.join("providers.toml");
-        let cfg = Config::load(&cfg_path)
-            .with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
-        let store = Store::open(&home.join("agm.db"))?;
-        Ok((store, cfg))
-    })?;
+    let (_guard, (store, cfg, mut quota_reloader)) =
+        daemon_ctl::acquire_initialized(&paths, interval, || {
+            let cfg_path = home.join("providers.toml");
+            let reloader = agmag::config::QuotaPolicyReloader::load(cfg_path.clone())
+                .with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
+            let cfg = Config::load(&cfg_path)
+                .with_context(|| format!("đọc cấu hình {}", cfg_path.display()))?;
+            let store = Store::open(&home.join("agm.db"))?;
+            Ok((store, cfg, reloader))
+        })?;
     // Hạn mức agy: gọi `agy --print /usage` thưa và trên luồng riêng; lỗi chỉ cảnh báo.
     let mut agy_quota = Vec::new();
     let mut codex_quota = Vec::new();
@@ -2147,15 +2168,19 @@ fn run_daemon(home: &Path, args: &DaemonArgs, json: bool) -> Result<()> {
         &cfg,
         interval,
         |s| {
+            quota_reloader.refresh();
+            let policy = &quota_reloader.config().policy;
             scan(s, &cfg, now_ms() - SCAN_DAYS * DAY_MS)?;
             for poller in &mut agy_quota {
                 poller.tick(s, now_ms())?;
             }
             for poller in &mut codex_quota {
-                poller.tick(s, now_ms())?;
+                let enabled = !policy.quota_disabled(&poller.provider());
+                poller.tick_with_enabled(s, now_ms(), enabled)?;
             }
             if opencode_enabled {
-                opencode_quota.tick(s, now_ms())?;
+                let enabled = !policy.quota_disabled("opencode-go");
+                opencode_quota.tick_with_enabled(s, now_ms(), enabled)?;
             }
             Ok(())
         },

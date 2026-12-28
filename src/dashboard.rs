@@ -99,6 +99,8 @@ pub struct Snapshot {
     pub now_s: i64,
     pub policy_on: bool,
     pub quota: Vec<QuotaRow>,
+    /// True when `[policy].disabled_quota_providers` is non-empty.
+    pub quota_has_disabled: bool,
     pub usage_summary: UsageSummary,
     pub terminals: Vec<TermView>,
     pub live_rotation_pairs: Vec<(String, String, String)>,
@@ -430,6 +432,7 @@ pub fn snapshot(store: &Store, cfg: &Config, now_ms: i64) -> Result<Snapshot> {
         now_s: now_ms / 1000,
         policy_on: enabled(store)?,
         quota: crate::report::quota_with_config(store, cfg, now_ms / 1000)?,
+        quota_has_disabled: !cfg.policy.disabled_quota_providers.is_empty(),
         usage_summary: usage_summary(store, cfg, now_ms)?,
         terminals,
         live_rotation_pairs,
@@ -1551,12 +1554,12 @@ fn render_section(s: &Snapshot, sec: Section, width: usize) -> String {
             // Hạn mức hiển thị theo phần CÒN LẠI (giảm dần từ 100%, như Codex `/status` và agy `/usage`).
             out += &section("◈", "PLAN QUOTA (left)", width);
             if s.quota.is_empty() {
-                for l in wrap_plain_words(
-                    "(no quota data — run `agm scan`; Claude needs `agm hook install`)",
-                    "  ",
-                    "  ",
-                    max_w,
-                ) {
+                let empty_note = if s.quota_has_disabled {
+                    "(no active quota data — disabled in providers.toml)"
+                } else {
+                    "(no quota data — run `agm scan`; Claude needs `agm hook install`)"
+                };
+                for l in wrap_plain_words(empty_note, "  ", "  ", max_w) {
                     out += &format!("{}\n", paint(GRAY, &l));
                 }
             }

@@ -486,7 +486,7 @@ impl BoardScreen {
 /// One refresh + input round trip. Separated from `run` so the guard and panic hook wrap it.
 fn run_loop(
     store: &Store,
-    cfg: &Config,
+    reloader: &mut crate::config::QuotaPolicyReloader,
     hc: &dyn Hc,
     refresh_s: u64,
     scan: &mut dyn FnMut(&Store) -> Result<()>,
@@ -499,7 +499,8 @@ fn run_loop(
 
     loop {
         let _ = scan(store);
-        screen.refresh(store, cfg, clock_ms());
+        reloader.refresh();
+        screen.refresh(store, reloader.config(), clock_ms());
         mouse::reassert(Reassert::Tick);
         draw_board(&mut terminal, screen, ascii)?;
 
@@ -566,7 +567,7 @@ pub(crate) fn initial_state(
 /// Runs the board until the user quits. Caller must have passed `require_human`.
 pub fn run(
     store: &Store,
-    cfg: &Config,
+    reloader: &mut crate::config::QuotaPolicyReloader,
     hc: &dyn Hc,
     project: Option<ProjectKey>,
     refresh_s: u64,
@@ -577,7 +578,7 @@ pub fn run(
         .and_then(|s| theme::ThemeName::parse(&s))
         .unwrap_or_default();
     let mut screen = BoardScreen::new(project, theme_name);
-    with_console(|| run_loop(store, cfg, hc, refresh_s, scan, &mut screen))
+    with_console(|| run_loop(store, reloader, hc, refresh_s, scan, &mut screen))
 }
 
 /// Runs `body` on the alternate screen in raw mode and puts the console (and the panic hook) back

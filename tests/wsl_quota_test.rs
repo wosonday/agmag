@@ -295,3 +295,63 @@ fn fetch_usage_for_wsl_missing_distro_fails_closed() {
     assert!(agy_quota::fetch_usage_for_account(&acct).is_err());
     assert!(codex_quota::fetch_usage_for_account(&acct).is_err());
 }
+
+#[test]
+fn disabling_wsl_codex_poller_keeps_windows_codex_schedule_unchanged() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = Store::open_in_memory()?;
+    let win_calls = Arc::new(AtomicUsize::new(0));
+    let wsl_calls = Arc::new(AtomicUsize::new(0));
+    let win_cl = Arc::clone(&win_calls);
+    let wsl_cl = Arc::clone(&wsl_calls);
+
+    let mut win_poller = CodexQuotaPoller::new_for_account(
+        15,
+        "win".into(),
+        Arc::new(move || {
+            win_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(CODEX_WSL_USAGE.to_string())
+        }),
+    );
+    let mut wsl_poller = CodexQuotaPoller::new_for_account(
+        15,
+        "wsl".into(),
+        Arc::new(move || {
+            wsl_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(CODEX_WSL_USAGE.to_string())
+        }),
+    );
+    assert_eq!(win_poller.provider(), "codex");
+    assert_eq!(wsl_poller.provider(), "codex@wsl");
+
+    for _ in 0..200 {
+        win_poller.tick_with_enabled(&store, NOW_MS, true)?;
+        wsl_poller.tick_with_enabled(&store, NOW_MS, false)?;
+        let rows = report::quota(&store, NOW_MS / 1000)?;
+        if rows.iter().any(|r| r.provider == "codex") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(win_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(wsl_calls.load(Ordering::SeqCst), 0);
+    let rows = report::quota(&store, NOW_MS / 1000)?;
+    assert!(rows.iter().all(|r| r.provider == "codex"));
+
+    // Next interval: win polls again on schedule; wsl still disabled.
+    let next_ms = NOW_MS + 15 * 60_000;
+    win_poller.tick_with_enabled(&store, next_ms, true)?;
+    wsl_poller.tick_with_enabled(&store, next_ms, false)?;
+    for _ in 0..50 {
+        win_poller.tick_with_enabled(&store, next_ms + 100, true)?;
+        wsl_poller.tick_with_enabled(&store, next_ms + 100, false)?;
+        if win_calls.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(win_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wsl_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}

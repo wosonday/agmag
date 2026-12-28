@@ -930,3 +930,137 @@ fn opencode_go_budget_provider_window() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn disabled_quota_providers_hide_rows_and_retired_without_touching_storage_or_history()
+-> anyhow::Result<()> {
+    let store = Store::open_in_memory()?;
+    let now_ms = 1_800_000_000_000_i64;
+    let now_s = now_ms / 1000;
+    let day_ms = 86_400_000_i64;
+
+    // 3 windows per provider: fresh (300m), stale (10080m, 2h old), retired (43200m, 10d old with retire_days=8).
+    let seed = |provider: &str, fresh_pct: f64, stale_pct: f64, retired_pct: f64| -> anyhow::Result<()> {
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: now_ms - 5 * 60_000,
+            windows: vec![QuotaWindow {
+                window_minutes: 300,
+                used_percent: fresh_pct,
+                resets_at_s: now_s + 3600,
+            }],
+        })?;
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: now_ms - 120 * 60_000,
+            windows: vec![QuotaWindow {
+                window_minutes: 10080,
+                used_percent: stale_pct,
+                resets_at_s: now_s + 7200,
+            }],
+        })?;
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms: now_ms - 10 * day_ms,
+            windows: vec![QuotaWindow {
+                window_minutes: 43200,
+                used_percent: retired_pct,
+                resets_at_s: now_s - 3600,
+            }],
+        })?;
+        Ok(())
+    };
+    seed("opencode-go", 20.0, 50.0, 70.0)?;
+    seed("codex@wsl", 15.0, 45.0, 65.0)?;
+    seed("codex", 10.0, 40.0, 60.0)?;
+    store.set_setting("quota_limited:opencode-go:300", "1")?;
+
+    // Also seed sessions/usage for wsl and win to confirm history & cost stay unfiltered.
+    let sid_wsl = store.session_id_for_path_in_account(Source::Codex, "codex://wsl-s1", "wsl")?;
+    store.upsert_usage(
+        sid_wsl,
+        &UsageRecord {
+            dedupe_key: "wsl-u1".into(),
+            ts_ms: now_ms - 1000,
+            model: Some("gpt-6.1-sol".into()),
+            usage: Usage {
+                input_uncached: 500,
+                output: 100,
+                ..Default::default()
+            },
+        },
+    )?;
+
+    let mut cfg = Config::builtin();
+    cfg.policy.quota_retire_days = 8;
+
+    let baseline_rows = report::quota_with_config(&store, &cfg, now_s)?;
+    let baseline_retired = report::retired_quota(&store, &cfg, now_s)?;
+    assert_eq!(baseline_rows.len(), 6);
+    assert_eq!(baseline_retired.len(), 3);
+    assert!(
+        baseline_rows
+            .iter()
+            .find(|r| r.provider == "opencode-go" && r.window_minutes == 300)
+            .unwrap()
+            .limited
+    );
+
+    // 1. Hide opencode-go only.
+    cfg.policy.disabled_quota_providers = vec!["opencode-go".into()];
+    let rows = report::quota_with_config(&store, &cfg, now_s)?;
+    let retired = report::retired_quota(&store, &cfg, now_s)?;
+    assert!(rows.iter().all(|r| r.provider != "opencode-go"));
+    assert!(retired.iter().all(|r| r.provider != "opencode-go"));
+    assert_eq!(rows.len(), 4);
+    assert_eq!(retired.len(), 2);
+
+    // 2. Hide both opencode-go and codex@wsl; local codex remains intact with exact order & flags.
+    cfg.policy.disabled_quota_providers = vec!["opencode-go".into(), "codex@wsl".into()];
+    let rows = report::quota_with_config(&store, &cfg, now_s)?;
+    let retired = report::retired_quota(&store, &cfg, now_s)?;
+    let visible_keys: Vec<(&str, u32, bool)> = rows
+        .iter()
+        .map(|r| (r.provider.as_str(), r.window_minutes, r.stale))
+        .collect();
+    assert_eq!(visible_keys, vec![("codex", 300, false), ("codex", 10080, true)]);
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].provider, "codex");
+
+    // Underlying SQLite rows and limited flag are preserved untouched.
+    let raw_count: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM quota", [], |r| r.get(0))?;
+    assert_eq!(raw_count, 9);
+    assert_eq!(
+        store.setting("quota_limited:opencode-go:300")?.as_deref(),
+        Some("1")
+    );
+
+    // Sessions and cost are never filtered by disabled_quota_providers.
+    assert_eq!(report::sessions(&store, &cfg, 0)?.len(), 1);
+    assert_eq!(report::cost(&store, &cfg, GroupBy::Account, 0)?.len(), 1);
+
+    // 3. With quota_retire_days = 0, disabled providers are STILL hidden while enabled retired row shows.
+    cfg.policy.quota_retire_days = 0;
+    let rows_no_retire = report::quota_with_config(&store, &cfg, now_s)?;
+    assert_eq!(rows_no_retire.len(), 3);
+    assert!(rows_no_retire.iter().all(|r| r.provider == "codex"));
+    assert!(report::retired_quota(&store, &cfg, now_s)?.is_empty());
+
+    // 4. Re-enabling restores exact baseline rows & flags, still respecting quota_retire_days = 8.
+    cfg.policy.quota_retire_days = 8;
+    cfg.policy.disabled_quota_providers.clear();
+    let restored = report::quota_with_config(&store, &cfg, now_s)?;
+    let restored_retired = report::retired_quota(&store, &cfg, now_s)?;
+    assert_eq!(restored.len(), baseline_rows.len());
+    assert_eq!(restored_retired.len(), baseline_retired.len());
+    assert!(
+        restored
+            .iter()
+            .find(|r| r.provider == "opencode-go" && r.window_minutes == 300)
+            .unwrap()
+            .limited
+    );
+    Ok(())
+}

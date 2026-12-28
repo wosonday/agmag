@@ -115,6 +115,44 @@ pub fn record_usage_for_account(
     Ok(parsed)
 }
 
+/// Records `stdout` only if SQLite does not already hold a quota row for this provider strictly
+/// newer than `started_ms` (guards against an in-flight poll overwriting a newer refresh).
+pub fn record_usage_for_account_if_newer(
+    store: &Store,
+    stdout: &str,
+    now_ms: i64,
+    started_ms: i64,
+    account: &str,
+) -> Result<Option<UsageParse>> {
+    use rusqlite::{Transaction, TransactionBehavior};
+
+    let parsed = parse_usage_for_account(stdout, now_ms, account)?;
+    let provider = Config::provider_for_account("codex", account);
+    let write_if_newer = |store: &Store| -> Result<bool> {
+        let latest: Option<i64> = store.conn().query_row(
+            "SELECT MAX(ts_ms) FROM quota WHERE provider = ?1",
+            [provider.as_str()],
+            |r| r.get(0),
+        )?;
+        if latest.is_some_and(|ts| ts > started_ms) {
+            return Ok(false);
+        }
+        for snap in &parsed.snapshots {
+            store.insert_quota(snap)?;
+        }
+        Ok(true)
+    };
+    let written = if store.conn().is_autocommit() {
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+        let ok = write_if_newer(store)?;
+        tx.commit()?;
+        ok
+    } else {
+        store.with_savepoint(|_| write_if_newer(store))?
+    };
+    Ok(written.then_some(parsed))
+}
+
 /// Hạn chót chung cho toàn bộ một lần đọc hạn mức: khởi động, đọc phản hồi, thoát.
 /// Công khai để test treo dùng chung con số này thay vì hard-code 8 giây.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -265,12 +303,18 @@ fn wait_for_id(
 
 pub type Fetch = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
+struct PendingFetch {
+    rx: Receiver<Result<String>>,
+    started_ms: i64,
+    discarded: bool,
+}
+
 pub struct CodexQuotaPoller {
     account: String,
     interval_ms: i64,
     fetch: Fetch,
     last_start_ms: Option<i64>,
-    pending: Option<Receiver<Result<String>>>,
+    pending: Option<PendingFetch>,
     last_error: Option<String>,
 }
 
@@ -293,31 +337,54 @@ impl CodexQuotaPoller {
         }
     }
 
+    pub fn provider(&self) -> String {
+        Config::provider_for_account("codex", &self.account)
+    }
+
     pub fn tick(&mut self, store: &Store, now_ms: i64) -> Result<()> {
-        if self.interval_ms <= 0 {
-            return Ok(());
-        }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
+        self.tick_with_enabled(store, now_ms, true)
+    }
+
+    pub fn tick_with_enabled(&mut self, store: &Store, now_ms: i64, enabled: bool) -> Result<()> {
+        if let Some(pending) = &mut self.pending {
+            if !enabled {
+                pending.discarded = true;
+            }
+            match pending.rx.try_recv() {
                 Ok(res) => {
-                    self.pending = None;
-                    match res.and_then(|out| {
-                        record_usage_for_account(store, &out, now_ms, &self.account)
-                    }) {
-                        Ok(_) => self.last_error = None,
-                        Err(e) => self.warn(format!("{e:#}")),
+                    let done = self.pending.take().unwrap();
+                    if enabled && !done.discarded {
+                        match res.and_then(|out| {
+                            record_usage_for_account_if_newer(
+                                store,
+                                &out,
+                                now_ms,
+                                done.started_ms,
+                                &self.account,
+                            )
+                        }) {
+                            Ok(_) => self.last_error = None,
+                            Err(e) => self.warn(format!("{e:#}")),
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => self.pending = None,
             }
         }
+        if !enabled || self.interval_ms <= 0 {
+            return Ok(());
+        }
         let due = self
             .last_start_ms
             .is_none_or(|last| now_ms - last >= self.interval_ms);
         if due && self.pending.is_none() {
             let fetch = self.fetch.clone();
-            self.pending = Some(crate::spawn_result(move || fetch()));
+            self.pending = Some(PendingFetch {
+                rx: crate::spawn_result(move || fetch()),
+                started_ms: now_ms,
+                discarded: false,
+            });
             self.last_start_ms = Some(now_ms);
         }
         Ok(())

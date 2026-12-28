@@ -1607,7 +1607,7 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                     }),
                     || {
                         println!(
-                            "enabled quota provider {provider} (account not configured; refresh skipped)"
+                            "enabled quota provider {provider} (polling tool not enabled on account; refresh skipped)"
                         )
                     },
                 ),

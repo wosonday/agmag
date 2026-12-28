@@ -671,9 +671,10 @@ impl Config {
     }
 
     /// Validates whether `provider` can be toggled in `[policy].disabled_quota_providers`.
-    /// Disabling requires an active account/tool match via `effective_accounts()` and
-    /// `Config::provider_for_account`; enabling also allows removing a previously saved entry
-    /// whose account or tool was later removed.
+    /// Disabling requires a declared account match via `effective_accounts()` and
+    /// `Config::provider_for_account` (even if the account's `tools` list no longer enables
+    /// that tool, so historical rows can still be hidden); enabling also allows removing a
+    /// previously saved entry whose account was later removed.
     pub fn validate_quota_toggle_provider(&self, provider: &str, disabled: bool) -> Result<()> {
         let (base, account) = validate_quota_provider_syntax(provider)?;
         anyhow::ensure!(
@@ -684,17 +685,9 @@ impl Config {
             return Ok(());
         }
         let accounts = self.effective_accounts();
-        let Some(acct_cfg) = accounts.get(account) else {
-            anyhow::bail!("unknown account {account:?} in quota provider {provider:?}");
-        };
-        let required_tool = match base {
-            "codex" => "codex",
-            "opencode-go" => "opencode",
-            _ => unreachable!("validated by validate_quota_provider_syntax"),
-        };
         anyhow::ensure!(
-            acct_cfg.tools.iter().any(|t| t == required_tool),
-            "account {account:?} does not enable tool {required_tool:?} for quota provider {provider:?}"
+            accounts.contains_key(account),
+            "unknown account {account:?} in quota provider {provider:?}"
         );
         Ok(())
     }

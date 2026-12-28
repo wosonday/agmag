@@ -1020,11 +1020,24 @@ fn set_quota_disabled_validates_accounts_allows_removing_stale_and_preserves_on_
         assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
     }
 
-    // Account without codex tool cannot be disabled for codex@no-codex.
+    // A declared account whose `tools` omits `codex` (e.g. `tools = ["agy"]`) still allows
+    // disabling/enabling `codex@wsl` so historical quota rows can be hidden without `forget`.
     let no_codex = "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\"]\n";
     std::fs::write(&path, no_codex).unwrap();
-    assert!(agmag::config::set_quota_disabled(&path, "codex@wsl", true).is_err());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), no_codex);
+    assert!(agmag::config::set_quota_disabled(&path, "codex@wsl", true).unwrap());
+    assert!(
+        Config::load(&path)
+            .unwrap()
+            .policy
+            .quota_disabled("codex@wsl")
+    );
+    assert!(agmag::config::set_quota_disabled(&path, "codex@wsl", false).unwrap());
+    assert!(
+        !Config::load(&path)
+            .unwrap()
+            .policy
+            .quota_disabled("codex@wsl")
+    );
 
     // Removing a previously saved entry works even after its account was removed,
     // and an old saved entry does not lock out editing other providers.

@@ -235,7 +235,7 @@ pub fn run_app(
         };
         tui_cmd::dispatch(line, &mut st, &ctx, Front::App)
     };
-    agmag::board::app::run_app(
+    agmag::board::app::run_app_reloaded(
         store,
         reloader,
         &hc,

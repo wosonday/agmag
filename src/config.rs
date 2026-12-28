@@ -987,8 +987,7 @@ fn acquire_config_lock(path: &Path, timeout: Duration) -> Result<ConfigLock> {
                 last_err = Some(e);
             }
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("open config lock {}", lock_path.display()));
+                return Err(e).with_context(|| format!("open config lock {}", lock_path.display()));
             }
         }
         if start.elapsed() >= timeout {
@@ -1253,9 +1252,9 @@ impl QuotaPolicyReloader {
         match parsed {
             Ok(next) => {
                 self.last_error = None;
-                if next.policy.disabled_quota_providers != self.cfg.policy.disabled_quota_providers {
-                    self.cfg.policy.disabled_quota_providers =
-                        next.policy.disabled_quota_providers;
+                if next.policy.disabled_quota_providers != self.cfg.policy.disabled_quota_providers
+                {
+                    self.cfg.policy.disabled_quota_providers = next.policy.disabled_quota_providers;
                     true
                 } else {
                     false

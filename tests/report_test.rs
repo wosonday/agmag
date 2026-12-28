@@ -940,36 +940,37 @@ fn disabled_quota_providers_hide_rows_and_retired_without_touching_storage_or_hi
     let day_ms = 86_400_000_i64;
 
     // 3 windows per provider: fresh (300m), stale (10080m, 2h old), retired (43200m, 10d old with retire_days=8).
-    let seed = |provider: &str, fresh_pct: f64, stale_pct: f64, retired_pct: f64| -> anyhow::Result<()> {
-        store.insert_quota(&QuotaSnapshot {
-            provider: provider.into(),
-            ts_ms: now_ms - 5 * 60_000,
-            windows: vec![QuotaWindow {
-                window_minutes: 300,
-                used_percent: fresh_pct,
-                resets_at_s: now_s + 3600,
-            }],
-        })?;
-        store.insert_quota(&QuotaSnapshot {
-            provider: provider.into(),
-            ts_ms: now_ms - 120 * 60_000,
-            windows: vec![QuotaWindow {
-                window_minutes: 10080,
-                used_percent: stale_pct,
-                resets_at_s: now_s + 7200,
-            }],
-        })?;
-        store.insert_quota(&QuotaSnapshot {
-            provider: provider.into(),
-            ts_ms: now_ms - 10 * day_ms,
-            windows: vec![QuotaWindow {
-                window_minutes: 43200,
-                used_percent: retired_pct,
-                resets_at_s: now_s - 3600,
-            }],
-        })?;
-        Ok(())
-    };
+    let seed =
+        |provider: &str, fresh_pct: f64, stale_pct: f64, retired_pct: f64| -> anyhow::Result<()> {
+            store.insert_quota(&QuotaSnapshot {
+                provider: provider.into(),
+                ts_ms: now_ms - 5 * 60_000,
+                windows: vec![QuotaWindow {
+                    window_minutes: 300,
+                    used_percent: fresh_pct,
+                    resets_at_s: now_s + 3600,
+                }],
+            })?;
+            store.insert_quota(&QuotaSnapshot {
+                provider: provider.into(),
+                ts_ms: now_ms - 120 * 60_000,
+                windows: vec![QuotaWindow {
+                    window_minutes: 10080,
+                    used_percent: stale_pct,
+                    resets_at_s: now_s + 7200,
+                }],
+            })?;
+            store.insert_quota(&QuotaSnapshot {
+                provider: provider.into(),
+                ts_ms: now_ms - 10 * day_ms,
+                windows: vec![QuotaWindow {
+                    window_minutes: 43200,
+                    used_percent: retired_pct,
+                    resets_at_s: now_s - 3600,
+                }],
+            })?;
+            Ok(())
+        };
     seed("opencode-go", 20.0, 50.0, 70.0)?;
     seed("codex@wsl", 15.0, 45.0, 65.0)?;
     seed("codex", 10.0, 40.0, 60.0)?;
@@ -1023,7 +1024,10 @@ fn disabled_quota_providers_hide_rows_and_retired_without_touching_storage_or_hi
         .iter()
         .map(|r| (r.provider.as_str(), r.window_minutes, r.stale))
         .collect();
-    assert_eq!(visible_keys, vec![("codex", 300, false), ("codex", 10080, true)]);
+    assert_eq!(
+        visible_keys,
+        vec![("codex", 300, false), ("codex", 10080, true)]
+    );
     assert_eq!(retired.len(), 1);
     assert_eq!(retired[0].provider, "codex");
 

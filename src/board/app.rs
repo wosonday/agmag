@@ -107,11 +107,73 @@ tabs: click a tab · [ ] previous/next · 1-9 on a panel · `tab <name>` · esc 
 messages: a old msgs (Messages focused) · `msgs [all|recent]`
 tab panels · ↑↓ select · ⏎ open · r reply · d done · s send · t theme · ? help · q quit";
 
+enum CfgSource<'a> {
+    Static(&'a Config),
+    Reload(&'a mut QuotaPolicyReloader),
+}
+
+impl CfgSource<'_> {
+    fn refresh(&mut self) {
+        if let Self::Reload(reloader) = self {
+            reloader.refresh();
+        }
+    }
+
+    fn config(&self) -> &Config {
+        match self {
+            Self::Static(cfg) => cfg,
+            Self::Reload(reloader) => reloader.config(),
+        }
+    }
+}
+
 /// Runs the app until the user quits. `dispatch` runs one command line (shared with `--plain`).
 /// Caller must have passed the human-only check.
 pub fn run_app(
     store: &Store,
+    cfg: &Config,
+    hc: &dyn Hc,
+    refresh_s: u64,
+    scan: &mut dyn FnMut(&Store) -> Result<()>,
+    initial_view: Vec<Section>,
+    dispatch: &mut dyn FnMut(&str) -> Dispatched,
+) -> Result<()> {
+    run_app_inner(
+        store,
+        CfgSource::Static(cfg),
+        hc,
+        refresh_s,
+        scan,
+        initial_view,
+        &mut |line, _| dispatch(line),
+    )
+}
+
+/// Like [`run_app`], but hot-reloads `[policy].disabled_quota_providers` on every refresh tick
+/// through the shared [`QuotaPolicyReloader`].
+pub fn run_app_reloaded(
+    store: &Store,
     reloader: &mut QuotaPolicyReloader,
+    hc: &dyn Hc,
+    refresh_s: u64,
+    scan: &mut dyn FnMut(&Store) -> Result<()>,
+    initial_view: Vec<Section>,
+    dispatch: &mut dyn FnMut(&str, &Config) -> Dispatched,
+) -> Result<()> {
+    run_app_inner(
+        store,
+        CfgSource::Reload(reloader),
+        hc,
+        refresh_s,
+        scan,
+        initial_view,
+        dispatch,
+    )
+}
+
+fn run_app_inner(
+    store: &Store,
+    mut cfg_src: CfgSource<'_>,
     hc: &dyn Hc,
     refresh_s: u64,
     scan: &mut dyn FnMut(&Store) -> Result<()>,
@@ -141,8 +203,8 @@ pub fn run_app(
 
         loop {
             let _ = scan(store);
-            reloader.refresh();
-            let cfg = reloader.config();
+            cfg_src.refresh();
+            let cfg = cfg_src.config();
             let targets = refresh_targets(screen.kind());
             if targets.global {
                 global.refresh(store, cfg, &mut state, &mut data, super::clock_ms());
@@ -175,7 +237,7 @@ pub fn run_app(
                             return Ok(());
                         }
                         let next = if let Screen::Board(board) = &mut screen {
-                            let cfg = reloader.config();
+                            let cfg = cfg_src.config();
                             let mut scoped_dispatch = |line: &str| dispatch(line, cfg);
                             handle_board_key(
                                 key,
@@ -190,7 +252,7 @@ pub fn run_app(
                             )
                         } else {
                             let action = {
-                                let cfg = reloader.config();
+                                let cfg = cfg_src.config();
                                 let mut scoped_dispatch = |line: &str| dispatch(line, cfg);
                                 handle_global_key(
                                     key,
@@ -210,10 +272,10 @@ pub fn run_app(
                                     // Commands change what the snapshot holds (done, kill, reply):
                                     // reload before the next key can act on a stale row, keeping
                                     // the note / output / popup the command just produced.
-                                    reloader.refresh();
+                                    cfg_src.refresh();
                                     global.refresh(
                                         store,
-                                        reloader.config(),
+                                        cfg_src.config(),
                                         &mut state,
                                         &mut data,
                                         super::clock_ms(),

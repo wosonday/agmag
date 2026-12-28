@@ -1711,21 +1711,20 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                                     }
                                 }
                             }
-                            "opencode" if name == DEFAULT_ACCOUNT => {
-                                if !cfg_loaded.policy.quota_disabled("opencode-go") {
-                                    match agmag::opencode_quota::fetch_usage().and_then(|out| {
-                                        agmag::opencode_quota::record_usage(&store, &out, now)
-                                    }) {
-                                        Ok(p) if p.unknown > 0 => eprintln!(
-                                            "agm: skipped {} unrecognized opencode-go quota meter(s)",
-                                            p.unknown
-                                        ),
-                                        Ok(_) => {}
-                                        Err(e) => {
-                                            eprintln!(
-                                                "agm: could not read opencode-go quota: {e:#}"
-                                            )
-                                        }
+                            "opencode"
+                                if name == DEFAULT_ACCOUNT
+                                    && !cfg_loaded.policy.quota_disabled("opencode-go") =>
+                            {
+                                match agmag::opencode_quota::fetch_usage().and_then(|out| {
+                                    agmag::opencode_quota::record_usage(&store, &out, now)
+                                }) {
+                                    Ok(p) if p.unknown > 0 => eprintln!(
+                                        "agm: skipped {} unrecognized opencode-go quota meter(s)",
+                                        p.unknown
+                                    ),
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        eprintln!("agm: could not read opencode-go quota: {e:#}")
                                     }
                                 }
                             }

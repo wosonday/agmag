@@ -312,7 +312,7 @@ Mô hình TLA+: [khóa tệp](docs/tla/BranchesFileLock.tla), [vòng đời work
 
 | Lệnh | Việc |
 |---|---|
-| `agm quota [--account <name>] [--refresh]` · `agm quota forget <provider>` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`). `forget` xóa mọi dòng hạn mức của provider cùng cờ `quota_limited` và cờ cảnh báo quota nghỉ, bị từ chối khi còn budget `provider:<p>:<phút>` (chạy `agm budget rm` trước) hoặc khi provider không có dòng nào (`no quota data for provider <p>`); chỉ người dùng tương tác |
+| `agm quota [--account <name>] [--refresh]` · `agm quota disable\|enable\|forget <provider>` | Hạn mức gói còn lại theo cửa sổ thời gian (`--refresh`: đọc ngay hạn mức agy, Codex và OpenCode Go; dòng cũ/stale được đánh dấu trong bảng, trong TUI và trong `--json`). `disable`/`enable` bật tắt `[policy].disabled_quota_providers` cho `codex`, `codex@<account>` hoặc `opencode-go` mà không xóa lịch sử; khi chuyển từ tắt sang bật sẽ kiểm tra một lần đúng nguồn đó. `forget` xóa mọi dòng hạn mức của provider cùng cờ `quota_limited` và cờ cảnh báo quota nghỉ, bị từ chối khi còn budget `provider:<p>:<phút>` (chạy `agm budget rm` trước) hoặc khi provider không có dòng nào (`no quota data for provider <p>`); cả ba lệnh con chỉ dành cho người dùng tương tác |
 | `agm ls [--days N]` | Các phiên: nguồn, model, token, % ngữ cảnh, cảnh báo |
 | `agm cost [--by model\|day\|month\|source\|cwd\|account] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Tổng token, có hàng **SUM** in đậm; tóm tắt 24h/hôm nay/tháng này + bar chart 4 tháng theo giờ máy. **USD** = token × giá API niêm yết của từng model, tính cho mọi model (kể cả gói tháng, như số tiền nếu dùng qua API); `≥ $x` khi có token chưa biết giá, `?` khi không token nào có giá. Cột `billed (API)` trong `--summary` là tiền thực trả của model tính theo API |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Tóm tắt lượt hội thoại (`--full`: dòng log gốc, chỉ Codex/Claude); hoặc tìm nhanh qua actions, tin nhắn và lỗi workflow (`--json`: mảng kết quả). Mẫu `--grep` từ 3 ký tự dùng chỉ mục FTS5 trigram và không phân biệt hoa thường theo Unicode; mẫu ngắn hơn vẫn dùng `LIKE` như trước |
@@ -406,6 +406,13 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block    # vư�
 
 **Quota đã nghỉ (0.11.4).** `[policy].quota_retire_days` (mặc định `14`, `0` = không bao giờ ẩn) ẩn khỏi `agm quota`, TUI, board và MCP mọi cặp `(provider, cửa sổ)` có dòng mới nhất cũ hơn N ngày; `--json` chỉ bỏ các dòng. Đầu ra text thêm dòng `hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>`. Dữ liệu mới làm cặp hiện lại ngay. Mỗi tick, budget `provider:<p>:<w>` trỏ vào cặp đã ẩn mở một mục `retired_budget` (không mở trùng khi mục cũ còn mở; sau khi đóng chỉ mở lại khi có dòng mới hơn), và một id bucket agy lạ mở một mục `agy_bucket`: `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`. `agm quota --refresh` cũng liệt kê các id đã bỏ qua.
 
+**Tạm ẩn và bật lại quota theo provider (đề xuất 0.13.0 / Unreleased).** Dùng `agm quota disable <provider>` và `agm quota enable <provider>` (lưu tại `[policy].disabled_quota_providers`, mặc định `[]`; hỗ trợ tên chính xác `codex`, `codex@<account>` và `opencode-go`) khi tạm ngừng thuê bao:
+
+- **Tắt provider (`disabled_quota_providers`):** ẩn mọi cửa sổ của provider khỏi CLI, JSON, TUI, Board, MCP và chú thích quota nghỉ ở lần cập nhật kế tiếp, đồng thời ngừng truy vấn chủ động từ daemon và `quota --refresh`. Quét phiên, token, chi phí, nhập mẫu thụ động từ log, cờ `quota_limited`, dữ liệu SQLite và chính sách chặn ngân sách/xoay vòng vẫn giữ nguyên. Khi bật lại qua CLI, chỉ kiểm tra một lần đúng nguồn đó (kể cả khi chu kỳ poll bằng `0`).
+- **Đặt chu kỳ bằng `0` (`*_quota_poll_min = 0`):** chỉ tắt lịch tự động trong daemon; các dòng vẫn hiển thị và `agm quota --refresh` thủ công vẫn truy vấn được.
+- **Tự ẩn theo tuổi (`quota_retire_days`):** chỉ tự ẩn các cặp đã quá N ngày không có mẫu mới, không tắt truy vấn chủ động.
+- **Xóa vĩnh viễn (`agm quota forget <provider>`):** xóa toàn bộ dòng hạn mức và cờ trong SQLite (phải gỡ budget trước).
+
 **Xoay vòng thợ OpenCode** (thợ = sinh bằng `agm spawn` với `--role worker`):
 
 1. Ngữ cảnh ≥ `ctx_warn` (50%) → cảnh báo trong hộp thư.
@@ -495,6 +502,7 @@ agy_quota_poll_min = 15         # phút giữa hai lần đọc hạn mức agy 
 codex_quota_poll_min = 15       # phút giữa hai lần đọc hạn mức Codex (`codex app-server`); 0 = tắt
 quota_stale_min = 60            # phút coi dữ liệu hạn mức là cũ/stale (cũng stale nếu có usage mới cùng gói sau đó)
 quota_retire_days = 14          # ẩn cặp (provider, cửa sổ) không có dữ liệu quá N ngày; 0 = không bao giờ ẩn
+disabled_quota_providers = []   # danh sách tên provider chính xác cần tạm ẩn và ngừng poll/refresh (vd ["opencode-go", "codex@wsl"])
 block_on_stale_quota = false    # 0.11.0+: cũng chặn spawn template khi quota stale/thiếu với budget provider `block`
 spawn_max_ram_pct = 95          # % RAM đã dùng thì chặn spawn; bỏ dòng này (None) = tắt (1..=100)
 spawn_warn_cpu_pct = 95         # % CPU trung bình thì chỉ cảnh báo, không chặn; bỏ dòng này (None) = tắt

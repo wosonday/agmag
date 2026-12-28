@@ -267,9 +267,9 @@ impl OpenCodeQuotaPoller {
                 Ok(res) => {
                     let done = self.pending.take().unwrap();
                     if enabled && !done.discarded {
-                        match res
-                            .and_then(|out| record_usage_if_newer(store, &out, now_ms, done.started_ms))
-                        {
+                        match res.and_then(|out| {
+                            record_usage_if_newer(store, &out, now_ms, done.started_ms)
+                        }) {
                             Ok(_) => self.last_error = None,
                             Err(e) => self.warn(format!("{e:#}")),
                         }

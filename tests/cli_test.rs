@@ -3098,10 +3098,7 @@ codex_quota_poll_min = 15
         ("AGM_AGY_BIN", agy_bin.to_string_lossy().into_owned()),
     ];
     let run_cli = |args: &[&str], extra: &[(&str, &str)]| -> Output {
-        let mut envs: Vec<(&str, &str)> = base_env
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
+        let mut envs: Vec<(&str, &str)> = base_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         envs.extend_from_slice(extra);
         agm_env(tmp.path(), args, &envs)
     };
@@ -3148,7 +3145,13 @@ codex_quota_poll_min = 15
 
     // 3. Invalid provider names fail without touching config or calling any fake bin.
     let cfg_before = fs::read(&cfg_path).unwrap();
-    for bad in ["codex-wsl", "opencode", "claude", "agy-gemini@wsl", "codex@nope"] {
+    for bad in [
+        "codex-wsl",
+        "opencode",
+        "claude",
+        "agy-gemini@wsl",
+        "codex@nope",
+    ] {
         let out = run_cli(&["quota", "disable", bad], &[]);
         assert_eq!(out.status.code(), Some(1), "{bad}");
     }
@@ -3181,9 +3184,7 @@ codex_quota_poll_min = 15
 
     let out = run_cli(&["quota", "disable", "codex@wsl"], &[]);
     assert!(out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("disabled quota provider codex@wsl")
-    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("disabled quota provider codex@wsl"));
     assert!(read_calls().is_empty());
 
     // 5. CLI text, JSON, and retired footer all hide disabled providers; rows stay in SQLite.
@@ -3212,7 +3213,9 @@ codex_quota_poll_min = 15
     assert!(out.status.success(), "{out:?}");
     let calls = read_calls();
     assert!(
-        calls.iter().any(|c| c.starts_with("wsl|") && c.contains("agy --print /usage")),
+        calls
+            .iter()
+            .any(|c| c.starts_with("wsl|") && c.contains("agy --print /usage")),
         "must still refresh agy@wsl: {calls:?}"
     );
     assert!(
@@ -3220,9 +3223,9 @@ codex_quota_poll_min = 15
         "must not poll disabled codex@wsl: {calls:?}"
     );
     assert!(
-        calls
-            .iter()
-            .all(|c| !c.starts_with("codex|") && !c.starts_with("opencode|") && !c.starts_with("agy|")),
+        calls.iter().all(|c| !c.starts_with("codex|")
+            && !c.starts_with("opencode|")
+            && !c.starts_with("agy|")),
         "account=wsl refresh must not touch local tools: {calls:?}"
     );
 
@@ -3241,9 +3244,9 @@ codex_quota_poll_min = 15
         .count();
     assert_eq!(wsl_codex_calls, 1, "{calls:?}");
     assert!(
-        calls
-            .iter()
-            .all(|c| !c.starts_with("codex|") && !c.starts_with("opencode|") && !c.contains("agy --print")),
+        calls.iter().all(|c| !c.starts_with("codex|")
+            && !c.starts_with("opencode|")
+            && !c.contains("agy --print")),
         "enabling codex@wsl must not call win codex, opencode-go, or agy: {calls:?}"
     );
 
@@ -3275,8 +3278,12 @@ codex_quota_poll_min = 15
         &[("FAKE_OPENCODE_FAIL", "1")],
     );
     assert_eq!(out_fail.status.code(), Some(1), "{out_fail:?}");
-    let fail_json: Value = serde_json::from_slice(&out_fail.stdout)
-        .unwrap_or_else(|e| panic!("stdout must be pure JSON ({e}): {:?}", String::from_utf8_lossy(&out_fail.stdout)));
+    let fail_json: Value = serde_json::from_slice(&out_fail.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be pure JSON ({e}): {:?}",
+            String::from_utf8_lossy(&out_fail.stdout)
+        )
+    });
     assert_eq!(fail_json["provider"], "opencode-go");
     assert_eq!(fail_json["disabled"], false);
     assert_eq!(fail_json["changed"], true);
@@ -3301,20 +3308,37 @@ codex_quota_poll_min = 15
     assert_eq!(quota_count(&store, "opencode-go"), 2);
 
     // 9. Disable & re-enable opencode-go with poll_min=0: runs one-shot refresh and prints auto-poll-off note.
-    assert!(run_cli(&["quota", "disable", "opencode-go"], &[]).status.success());
+    assert!(
+        run_cli(&["quota", "disable", "opencode-go"], &[])
+            .status
+            .success()
+    );
     clear_calls();
     let out_zero = run_cli(&["quota", "enable", "opencode-go"], &[]);
     assert!(out_zero.status.success(), "{out_zero:?}");
     let zero_text = String::from_utf8_lossy(&out_zero.stdout);
-    assert!(zero_text.contains("enabled quota provider opencode-go (refreshed)"), "{zero_text}");
-    assert!(zero_text.contains("automatic polling is off"), "{zero_text}");
+    assert!(
+        zero_text.contains("enabled quota provider opencode-go (refreshed)"),
+        "{zero_text}"
+    );
+    assert!(
+        zero_text.contains("automatic polling is off"),
+        "{zero_text}"
+    );
     assert_eq!(
-        read_calls().iter().filter(|c| c.starts_with("opencode|")).count(),
+        read_calls()
+            .iter()
+            .filter(|c| c.starts_with("opencode|"))
+            .count(),
         1
     );
 
     // 10. Empty valid response (`{"data":null}`) reports clearly that no data was returned yet.
-    assert!(run_cli(&["quota", "disable", "opencode-go"], &[]).status.success());
+    assert!(
+        run_cli(&["quota", "disable", "opencode-go"], &[])
+            .status
+            .success()
+    );
     let out_empty = run_cli(
         &["quota", "enable", "opencode-go"],
         &[("FAKE_OPENCODE_EMPTY", "1")],
@@ -3414,7 +3438,9 @@ disabled_quota_providers = ["codex@wsl", "opencode-go"]
     // Disabled providers must NOT have been polled by daemon.
     let log_before = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
-        log_before.lines().all(|l| !l.contains("codex app-server") && !l.starts_with("opencode|")),
+        log_before
+            .lines()
+            .all(|l| !l.contains("codex app-server") && !l.starts_with("opencode|")),
         "daemon must not poll disabled codex@wsl or opencode-go: {log_before}"
     );
 
@@ -3433,7 +3459,10 @@ disabled_quota_providers = ["codex@wsl", "opencode-go"]
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(saw_opencode, "daemon must hot-reload enabled opencode-go and poll it");
+    assert!(
+        saw_opencode,
+        "daemon must hot-reload enabled opencode-go and poll it"
+    );
     let log_after = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
         log_after.lines().all(|l| !l.contains("codex app-server")),

@@ -1064,7 +1064,8 @@ fn set_quota_disabled_handles_concurrent_writers_and_external_modification() {
     // Two concurrent CLI writes must both succeed without losing either entry.
     let p1 = path.clone();
     let p2 = path.clone();
-    let t1 = std::thread::spawn(move || agmag::config::set_quota_disabled(&p1, "opencode-go", true));
+    let t1 =
+        std::thread::spawn(move || agmag::config::set_quota_disabled(&p1, "opencode-go", true));
     let t2 = std::thread::spawn(move || agmag::config::set_quota_disabled(&p2, "codex@wsl", true));
     assert!(t1.join().unwrap().unwrap());
     assert!(t2.join().unwrap().unwrap());
@@ -1091,7 +1092,10 @@ fn set_quota_disabled_handles_concurrent_writers_and_external_modification() {
         format!("{err:#}").contains("changed") || format!("{err:#}").contains("concurrent"),
         "{err:#}"
     );
-    assert_eq!(std::fs::read_to_string(&ext_path).unwrap(), external_content);
+    assert_eq!(
+        std::fs::read_to_string(&ext_path).unwrap(),
+        external_content
+    );
 }
 
 #[test]
@@ -1148,7 +1152,11 @@ fn quota_policy_reloader_hot_reloads_only_disabled_list_and_keeps_last_good_on_e
     assert!(warnings.is_empty());
 
     // Half-written / broken TOML keeps last good config and warns once.
-    std::fs::write(&path, "[policy]\ndisabled_quota_providers = [\"opencode-go\"").unwrap();
+    std::fs::write(
+        &path,
+        "[policy]\ndisabled_quota_providers = [\"opencode-go\"",
+    )
+    .unwrap();
     assert!(!reloader.refresh_with(|w| warnings.push(w.to_string())));
     assert!(reloader.config().policy.quota_disabled("opencode-go"));
     assert_eq!(warnings.len(), 1);

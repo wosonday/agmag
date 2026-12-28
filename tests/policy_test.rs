@@ -1053,7 +1053,8 @@ fn disabled_quota_providers_preserve_all_budget_decisions_and_account_isolation(
                 assert!(
                     inbox
                         .iter()
-                        .any(|i| i.kind.as_deref() == Some("retired_budget") && i.text.contains("codex@wsl")),
+                        .any(|i| i.kind.as_deref() == Some("retired_budget")
+                            && i.text.contains("codex@wsl")),
                     "retired_budget warning must still fire for disabled provider"
                 );
             }

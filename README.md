@@ -317,7 +317,7 @@ TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](do
 
 | Command | Purpose |
 |---|---|
-| `agm quota [--account <name>] [--refresh]` · `agm quota forget <provider>` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`). `forget` deletes every quota row of the provider plus its `quota_limited` and retired-warning flags, and is refused while a `provider:<p>:<minutes>` budget exists (run `agm budget rm` first) or when the provider has no rows (`no quota data for provider <p>`); user-only |
+| `agm quota [--account <name>] [--refresh]` · `agm quota disable\|enable\|forget <provider>` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`). `disable`/`enable` toggle `[policy].disabled_quota_providers` for `codex`, `codex@<account>`, or `opencode-go` without deleting history; transitioning disabled → enabled runs one targeted refresh. `forget` deletes every quota row of the provider plus its `quota_limited` and retired-warning flags, and is refused while a `provider:<p>:<minutes>` budget exists (run `agm budget rm` first) or when the provider has no rows (`no quota data for provider <p>`); all three subcommands are user-only |
 | `agm ls [--days N]` | Sessions: source, model, tokens, % context, warnings |
 | `agm cost [--by model\|day\|month\|source\|cwd\|account] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
 | `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits). `--grep` patterns of 3+ characters use the FTS5 trigram index and match case-insensitively across Unicode; shorter patterns use `LIKE` as before |
@@ -411,6 +411,13 @@ agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # har
 
 **Retired quota rows (0.11.4).** `[policy].quota_retire_days` (default `14`, `0` = never hide) hides every `(provider, window)` pair whose newest row is older than N days from `agm quota`, the TUI, the board and MCP status; `--json` simply drops the rows. Text output adds one footer line: `hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>`. New data brings the pair back at once. On every daemon tick, a `provider:<p>:<w>` budget that points at a hidden pair opens one `retired_budget` inbox item (no duplicate while one is open; after dismissal it reopens only when a newer row arrives), and an unrecognised agy bucket id opens one `agy_bucket` item: `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`. `agm quota --refresh` also lists the skipped ids.
 
+**Temporarily disabling a quota provider (0.13.0 proposal / Unreleased).** Use `agm quota disable <provider>` and `agm quota enable <provider>` (stored in `[policy].disabled_quota_providers`, default `[]`; currently supports exact names `codex`, `codex@<account>`, and `opencode-go`) when pausing a subscription:
+
+- **Disable (`disabled_quota_providers`):** hides all windows of that provider from CLI, JSON, TUI, Board, MCP, and the retired footer on the next refresh, and stops active polling and `quota --refresh` for that provider. Local session/cost scans, passive log ingestion, stored history, `quota_limited` flags, and budget/rotation safety enforcement continue unchanged. Re-enabling via CLI runs a single targeted refresh (even if its poll interval is `0`).
+- **Poll interval `0` (`*_quota_poll_min = 0`):** stops automatic background polling only; rows stay visible and manual `agm quota --refresh` still queries the provider.
+- **Age retirement (`quota_retire_days`):** automatically hides only pairs whose newest sample is older than N days while leaving active polling enabled.
+- **Permanent deletion (`agm quota forget <provider>`):** deletes all stored quota rows and flags from SQLite (requires removing budgets first).
+
 **OpenCode worker rotation** (worker = spawned with `agm spawn` using `--role worker`):
 
 1. Context ≥ `ctx_warn` (50%) → warning in the inbox.
@@ -500,6 +507,7 @@ agy_quota_poll_min = 15         # minutes between agy quota reads (`agy --print 
 codex_quota_poll_min = 15       # minutes between Codex quota reads (`codex app-server`); 0 = off
 quota_stale_min = 60            # minutes before quota data is treated as stale (also stale if newer package usage exists)
 quota_retire_days = 14          # hide a (provider, window) pair with no data for more than N days; 0 = never hide
+disabled_quota_providers = []   # exact quota providers hidden and skipped by active poll/refresh (e.g. ["opencode-go", "codex@wsl"])
 block_on_stale_quota = false    # 0.11.0+: also block template spawns on stale/missing quota for a `block` provider budget
 spawn_max_ram_pct = 95          # RAM used % that blocks spawn; omit (None) to disable (1..=100)
 spawn_warn_cpu_pct = 95         # average CPU % that only warns, never blocks; omit (None) to disable

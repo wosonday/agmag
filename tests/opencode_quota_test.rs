@@ -243,7 +243,10 @@ fn opencode_poller_respects_disabled_and_never_overwrites_newer_limited_flag() -
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(used, 100.0, "stale in-flight fetch must not overwrite newer row");
+    assert_eq!(
+        used, 100.0,
+        "stale in-flight fetch must not overwrite newer row"
+    );
     assert_eq!(
         store.setting("quota_limited:opencode-go:300")?.as_deref(),
         Some("1"),

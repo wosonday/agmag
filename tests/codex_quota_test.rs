@@ -236,7 +236,8 @@ fn check_fetch_timeout() -> anyhow::Result<()> {
 }
 
 #[test]
-fn codex_poller_respects_disabled_discards_inflight_and_preserves_newer_data() -> anyhow::Result<()> {
+fn codex_poller_respects_disabled_discards_inflight_and_preserves_newer_data() -> anyhow::Result<()>
+{
     use agmag::codex_quota::CodexQuotaPoller;
     use std::sync::{
         Arc,
@@ -264,11 +265,11 @@ fn codex_poller_respects_disabled_discards_inflight_and_preserves_newer_data() -
     poller.tick_with_enabled(&store, 2_000_000, true)?;
     for _ in 0..200 {
         poller.tick_with_enabled(&store, 2_000_100, true)?;
-        let n: i64 = store
-            .conn()
-            .query_row("SELECT COUNT(*) FROM quota WHERE provider='codex'", [], |r| {
-                r.get(0)
-            })?;
+        let n: i64 = store.conn().query_row(
+            "SELECT COUNT(*) FROM quota WHERE provider='codex'",
+            [],
+            |r| r.get(0),
+        )?;
         if n > 0 {
             break;
         }
@@ -339,7 +340,10 @@ fn codex_poller_respects_disabled_discards_inflight_and_preserves_newer_data() -
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(used, 5.0, "stale in-flight fetch must not overwrite newer sample");
+    assert_eq!(
+        used, 5.0,
+        "stale in-flight fetch must not overwrite newer sample"
+    );
 
     // 5. Interval 0 never auto-polls even when enabled.
     let calls0 = Arc::new(AtomicUsize::new(0));
@@ -355,10 +359,7 @@ fn codex_poller_respects_disabled_discards_inflight_and_preserves_newer_data() -
     assert_eq!(calls0.load(Ordering::SeqCst), 0);
 
     // 6. Network error writes no fake data and preserves prior sample.
-    let mut failing = CodexQuotaPoller::new(
-        1,
-        Arc::new(|| anyhow::bail!("network unreachable")),
-    );
+    let mut failing = CodexQuotaPoller::new(1, Arc::new(|| anyhow::bail!("network unreachable")));
     failing.tick_with_enabled(&store3, 600_000, true)?;
     for _ in 0..50 {
         failing.tick_with_enabled(&store3, 600_100, true)?;

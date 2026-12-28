@@ -1,6 +1,6 @@
-# `agm` 0.12.0 — Hướng dẫn vận hành hiện hành
+# `agm` 0.13.0 — Hướng dẫn vận hành hiện hành
 
-> **Bản hiện hành:** **`agm` (`agmag`) v0.12.0** (schema SQLite **v15**). Tài liệu này chỉ giữ quy trình cài đặt, cấu hình và lệnh đang có hiệu lực. Toàn bộ lịch sử nâng cấp và các cơ chế cũ từ `0.4.0` đến `0.11.4` (khóa thư mục `mkdir` 60 s, `regate_after_docs` đã bỏ, chi tiết migration v6–v14) đã tách sang [docs/superpowers/agm-release-history.md](superpowers/agm-release-history.md).
+> **Bản hiện hành:** **`agm` (`agmag`) v0.13.0** (schema SQLite **v15**). Tài liệu này chỉ giữ quy trình cài đặt, cấu hình và lệnh đang có hiệu lực. Toàn bộ lịch sử nâng cấp và các cơ chế cũ từ `0.4.0` đến `0.11.4` (khóa thư mục `mkdir` 60 s, `regate_after_docs` đã bỏ, chi tiết migration v6–v14) đã tách sang [docs/superpowers/agm-release-history.md](superpowers/agm-release-history.md).
 >
 > Thiết kế lịch sử gốc: [Phase 1](superpowers/plans/2026-11-22-agm-mcp-branch-phase1.md) · [Phase 2](superpowers/specs/2026-11-30-agm-phase2-workflow-design.md) · [Phase 3](superpowers/specs/2026-11-30-agm-phase3-skills-mcp-design.md) · [Phase 4](superpowers/specs/2026-11-30-agm-phase4-design.md#scope) · [Spec ready/lock](superpowers/specs/2026-12-08-agm-ready-verdict-and-lock-spec.md).
 
@@ -19,7 +19,7 @@ Trình tự nâng cấp: `agm daemon stop` → đóng `agm tui`/`agm board`/MCP 
 agm daemon stop
 Get-Process agm -ErrorAction SilentlyContinue
 cargo install --locked --path .
-agm --version                   # agm 0.12.0
+agm --version                   # agm 0.13.0
 agm daemon --bg                 # tự nhớ interval tại AGM_HOME/daemon.json (mặc định 10 s)
 agm daemon status --json
 ```
@@ -129,7 +129,8 @@ agm branch set <lane>/<slug> status=ready head=$HEAD_SHA "verify=..." \
   ```
   - `[policy].block_on_stale_quota` (mặc định `false`): bật `true` để chặn template spawn khi quota stale/thiếu (không chặn phiên kế nhiệm Claude/Codex đã `agm manage`).
   - `[policy].provider_wait_max_min` (mặc định `0` = chờ vô hạn): đặt hạn chờ khi provider bị block cho rotation/workflow.
-- **Ẩn/xóa quota cũ:** `[policy].quota_retire_days` (mặc định `14`, `0` = luôn hiện). Xóa hẳn dữ liệu quota của provider đã ngừng dùng bằng `agm budget rm <scope>` rồi **`agm quota forget <provider>`** (chỉ người dùng qua CLI). Gói đã hủy (vd OpenCode Go): đặt thêm `[policy].opencode_quota_poll_min = 0` để daemon thôi gọi `opencode api …/usage/limits`; hạn mức `agy`/Codex dùng `agy_quota_poll_min`/`codex_quota_poll_min`. Daemon và `agm tui` chỉ đọc `providers.toml` lúc khởi động: chạy `agm daemon restart` và mở lại TUI.
+- **Tạm ẩn/bật lại quota theo provider (`0.13.0`):** `agm quota disable <provider>` và `agm quota enable <provider>` lưu vào `[policy].disabled_quota_providers` (hỗ trợ `codex`, `codex@<account>`, `opencode-go`); daemon, TUI và Board tự nạp nóng danh sách này ở chu kỳ kế tiếp mà không xóa lịch sử và không bỏ qua chính sách ngân sách/xoay vòng.
+- **Ẩn/xóa quota cũ:** `[policy].quota_retire_days` (mặc định `14`, `0` = luôn hiện). Xóa hẳn dữ liệu quota của provider đã ngừng dùng bằng `agm budget rm <scope>` rồi **`agm quota forget <provider>`** (chỉ người dùng qua CLI). Gói đã hủy (vd OpenCode Go): đặt thêm `[policy].opencode_quota_poll_min = 0` để daemon thôi gọi `opencode api …/usage/limits`; hạn mức `agy`/Codex dùng `agy_quota_poll_min`/`codex_quota_poll_min`. Daemon và `agm tui` chỉ đọc `providers.toml` lúc khởi động cho các khóa ngoài `disabled_quota_providers`: chạy `agm daemon restart` và mở lại TUI.
 - **Ủy quyền hành động:** `[policy].delegated_actions` + `agm approval add|revoke|ls|check` (thoát `0` allowed, `5` requires_human, `6` hard_prohibited; chỉ người dùng TTY được tạo/thu hồi grant).
 - **Tìm nhật ký & dọn tin:** `agm log --grep <TEXT>` (FTS5 trigram cho chuỗi ≥ 3 ký tự, không phân biệt hoa thường Unicode) và `agm messages prune --older-than 7d [--dry-run]`.
 - **An toàn tiến trình:** Linux dùng `pidfd` trước khi gửi `SIGKILL`; Windows ẩn cửa sổ console tiến trình con (`CREATE_NO_WINDOW`). Không đường lệnh nào tự dừng phiên Claude Code hay Codex của người dùng (trừ đúng tiến trình con `codex app-server --stdio` do `fetch_usage` tự mở nếu bị treo).

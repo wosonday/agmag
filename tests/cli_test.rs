@@ -63,13 +63,13 @@ fn version_flag_reports_release_version() {
     let tmp = sandbox(None);
     let out = agm(tmp.path(), &["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.12.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agm 0.13.0");
 }
 
 #[test]
 fn release_version_is_consistent_across_version_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let version = "0.12.0";
+    let version = "0.13.0";
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains(&format!("version = \"{version}\"")),
@@ -85,7 +85,7 @@ fn release_version_is_consistent_across_version_files() {
         "Cargo.lock agmag entry must be {version}"
     );
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
-    let heading = format!("## [{version}] - 2026-12-12");
+    let heading = format!("## [{version}] - 2026-12-28");
     assert!(
         changelog.lines().any(|line| line == heading),
         "CHANGELOG.md must have the heading {heading}"
@@ -93,7 +93,7 @@ fn release_version_is_consistent_across_version_files() {
 }
 
 #[test]
-fn release_docs_cover_workflow_and_rotation_fixes() {
+fn release_docs_cover_quota_toggle() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for name in [
         "CHANGELOG.md",
@@ -101,6 +101,24 @@ fn release_docs_cover_workflow_and_rotation_fixes() {
         "README_vi.md",
         "docs/AGM-0.4.0-GUIDE.md",
     ] {
+        let doc = fs::read_to_string(root.join(name)).unwrap();
+        for token in [
+            "0.13.0",
+            "disabled_quota_providers",
+            "agm quota disable",
+            "agm quota enable",
+        ] {
+            assert!(doc.contains(token), "{name} must document {token}");
+        }
+    }
+    let default_toml = fs::read_to_string(root.join("assets/providers.default.toml")).unwrap();
+    assert!(default_toml.contains("# disabled_quota_providers ="));
+}
+
+#[test]
+fn release_docs_cover_workflow_and_rotation_fixes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["CHANGELOG.md", "README.md", "README_vi.md"] {
         let doc = fs::read_to_string(root.join(name)).unwrap();
         for token in [
             "0.10.3",
@@ -117,6 +135,17 @@ fn release_docs_cover_workflow_and_rotation_fixes() {
         ] {
             assert!(doc.contains(token), "{name} must document {token}");
         }
+    }
+    let guide = fs::read_to_string(root.join("docs/AGM-0.4.0-GUIDE.md")).unwrap();
+    for token in [
+        "superpowers/agm-release-history.md",
+        "resume <ID> [--extra-round]",
+        "gate_sha",
+    ] {
+        assert!(
+            guide.contains(token),
+            "docs/AGM-0.4.0-GUIDE.md must document {token}"
+        );
     }
 }
 
@@ -145,12 +174,7 @@ fn release_docs_cover_lane_receipts() {
 #[test]
 fn release_docs_cover_daemon_bg_and_stop() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in [
-        "CHANGELOG.md",
-        "README.md",
-        "README_vi.md",
-        "docs/AGM-0.4.0-GUIDE.md",
-    ] {
+    for name in ["CHANGELOG.md", "README.md", "README_vi.md"] {
         let doc = fs::read_to_string(root.join(name)).unwrap();
         for token in [
             "0.11.2",
@@ -172,22 +196,32 @@ fn release_docs_cover_daemon_bg_and_stop() {
             assert!(doc.contains(token), "{name} must document {token}");
         }
     }
+    let guide = fs::read_to_string(root.join("docs/AGM-0.4.0-GUIDE.md")).unwrap();
+    for token in [
+        "agm mcp",
+        "--skills",
+        "max_brief_skills",
+        "agm daemon --bg",
+        "agm daemon status",
+        "agm daemon stop",
+        "daemon.json",
+        "cargo install --locked --path .",
+    ] {
+        assert!(
+            guide.contains(token),
+            "docs/AGM-0.4.0-GUIDE.md must document {token}"
+        );
+    }
 }
 
 #[test]
 fn release_docs_cover_restart_and_provider_deadline() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The CHANGELOG and the guide must carry the claims in their 0.11.3 section,
-    // not anywhere in the file; the READMEs have no per-release sections.
+    // The CHANGELOG carries the claims in its 0.11.3 section; the READMEs have no per-release sections.
     for (name, start, next) in [
         ("CHANGELOG.md", Some("## [0.11.3]"), "\n## ["),
         ("README.md", None, ""),
         ("README_vi.md", None, ""),
-        (
-            "docs/AGM-0.4.0-GUIDE.md",
-            Some("### 12.9. agm 0.11.3"),
-            "\n#",
-        ),
     ] {
         let full = fs::read_to_string(root.join(name)).unwrap();
         let doc = match start {
@@ -215,32 +249,67 @@ fn release_docs_cover_restart_and_provider_deadline() {
             assert!(doc.contains(token), "{name} must document {token}");
         }
     }
+    let guide = fs::read_to_string(root.join("docs/AGM-0.4.0-GUIDE.md")).unwrap();
+    for token in [
+        "daemon.json",
+        "agm daemon restart",
+        "agm daemon stop",
+        "provider_wait_max_min",
+        "superpowers/agm-release-history.md",
+    ] {
+        assert!(
+            guide.contains(token),
+            "docs/AGM-0.4.0-GUIDE.md must document {token}"
+        );
+    }
 }
 
 #[test]
 fn release_docs_cover_no_window_and_quota_retire() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // Only the 0.11.4 sections carry these claims, not anywhere in the files.
-    for (name, start, next) in [
-        ("CHANGELOG.md", "## [0.11.4]", "\n## ["),
-        ("docs/AGM-0.4.0-GUIDE.md", "### 12.10. agm 0.11.4", "\n#"),
+    // The CHANGELOG carries the 0.11.4 details in its 0.11.4 section.
+    let full = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    let start = "## [0.11.4]";
+    let at = full
+        .find(start)
+        .unwrap_or_else(|| panic!("CHANGELOG.md must have a section {start}"));
+    let rest = &full[at + start.len()..];
+    let doc = &rest[..rest.find("\n## [").unwrap_or(rest.len())];
+    for token in [
+        "0.11.4",
+        "CREATE_NO_WINDOW",
+        "quota_retire_days",
+        "agm quota forget",
+        "agm budget rm",
+        "not recognised",
     ] {
-        let full = fs::read_to_string(root.join(name)).unwrap();
-        let at = full
-            .find(start)
-            .unwrap_or_else(|| panic!("{name} must have a section {start}"));
-        let rest = &full[at + start.len()..];
-        let doc = &rest[..rest.find(next).unwrap_or(rest.len())];
-        for token in [
-            "0.11.4",
-            "CREATE_NO_WINDOW",
-            "quota_retire_days",
-            "agm quota forget",
-            "agm budget rm",
-            "not recognised",
-        ] {
-            assert!(doc.contains(token), "{name} must document {token}");
-        }
+        assert!(doc.contains(token), "CHANGELOG.md must document {token}");
+    }
+    let guide = fs::read_to_string(root.join("docs/AGM-0.4.0-GUIDE.md")).unwrap();
+    for token in [
+        "CREATE_NO_WINDOW",
+        "quota_retire_days",
+        "agm quota forget",
+        "agm budget rm",
+    ] {
+        assert!(
+            guide.contains(token),
+            "docs/AGM-0.4.0-GUIDE.md must document {token}"
+        );
+    }
+    let history = fs::read_to_string(root.join("docs/superpowers/agm-release-history.md")).unwrap();
+    for token in [
+        "0.11.4",
+        "CREATE_NO_WINDOW",
+        "quota_retire_days",
+        "agm quota forget",
+        "retired_budget",
+        "agy_bucket",
+    ] {
+        assert!(
+            history.contains(token),
+            "docs/superpowers/agm-release-history.md must document {token}"
+        );
     }
 }
 
@@ -250,7 +319,6 @@ fn release_docs_cover_file_lock_and_upgrade_safety() {
     for (name, never_delete) in [
         ("README.md", "Never delete the lock file"),
         ("README_vi.md", "Không bao giờ xóa tệp khóa"),
-        ("docs/AGM-0.4.0-GUIDE.md", "Không bao giờ xóa tệp khóa"),
     ] {
         let doc = fs::read_to_string(root.join(name)).unwrap();
         for token in [
@@ -268,6 +336,21 @@ fn release_docs_cover_file_lock_and_upgrade_safety() {
         ] {
             assert!(doc.contains(token), "{name} must document {token}");
         }
+    }
+    let guide = fs::read_to_string(root.join("docs/AGM-0.4.0-GUIDE.md")).unwrap();
+    for token in [
+        "branches.lock",
+        "/mnt/*",
+        "daemon",
+        "agm tui",
+        "agm board",
+        "agm mcp",
+        "cargo install",
+    ] {
+        assert!(
+            guide.contains(token),
+            "docs/AGM-0.4.0-GUIDE.md must document {token}"
+        );
     }
 }
 
@@ -293,12 +376,9 @@ fn release_docs_cover_phase4_features() {
         }
     }
     let guide = read("docs/AGM-0.4.0-GUIDE.md");
-    assert!(guide.contains("## 11. agm 0.8.0 (Phase 4)"));
-    assert!(guide.contains("#11-agm-080-phase-4"));
-    for n in 1..=9 {
-        let heading = format!("### 11.{n}.");
-        assert!(guide.contains(&heading), "guide must have {heading}");
-    }
+    assert!(guide.contains("id=\"11-agm-080-phase-4\""));
+    assert!(guide.contains("superpowers/specs/2026-11-30-agm-phase4-design.md"));
+    assert!(guide.contains("superpowers/agm-release-history.md"));
     let spec = read("AGM-UPGRADE-SPEC.md");
     assert!(spec.contains("agm 0.8.0"));
     assert!(spec.contains("2026-11-30-agm-phase4-design.md"));

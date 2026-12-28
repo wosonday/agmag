@@ -2,7 +2,9 @@
 
 ## [Unreleased]
 
-### Thêm mới (đề xuất 0.13.0)
+## [0.13.0] - 2026-12-28
+
+### Thêm mới
 
 - `[policy].disabled_quota_providers` (mặc định `[]`) cùng hai lệnh `agm quota disable <provider>` và `agm quota enable <provider>` (chỉ người dùng tương tác; hỗ trợ `codex`, `codex@<account>` và `opencode-go`). Khi tắt, mọi cửa sổ của provider được ẩn khỏi CLI, JSON, TUI, Board, MCP và chú thích quota nghỉ ở chu kỳ kế tiếp; daemon và `quota --refresh` bỏ qua nguồn đã tắt nhưng vẫn giữ quét phiên, chi phí, nhập mẫu thụ động từ log, cờ `quota_limited`, dữ liệu lịch sử và toàn bộ chính sách chặn ngân sách/xoay vòng.
 - Ghi cấu hình bằng `toml_edit` theo cơ chế khóa tệp + ghi nguyên tử giữ nguyên chú thích, định dạng và CRLF; daemon, TUI và Board dùng chung `QuotaPolicyReloader` kiểm tra nội dung từng chu kỳ để áp dụng nóng danh sách tắt mà giữ bản hợp lệ gần nhất khi tệp đang sửa dở.

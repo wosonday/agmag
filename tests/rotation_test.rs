@@ -2187,3 +2187,127 @@ fn opencode_blocked_spawn_times_out_to_attention() -> Result<()> {
     assert_eq!(items[0].kind.as_deref(), Some("needs_attention"));
     Ok(())
 }
+
+#[test]
+fn rotation_blocked_provider_fails_before_kill_even_when_quota_disabled() -> Result<()> {
+    let store = setup("opencode", "idle")?;
+    let hc = FakeHc::default();
+    let mut cfg = provider_block_config();
+    cfg.policy.disabled_quota_providers = vec!["opencode-go".into()];
+    let git = FakeGit {
+        touched: Some("abc".into()),
+        clean: true,
+        ..Default::default()
+    };
+    rotation::tick(&store, &cfg, &hc, &git, 0)?;
+    assert_eq!(state(&store), "requested");
+    go_idle(&store, 6);
+    seed_provider_block(&store, MIN)?;
+    // Provider is hidden in report, yet rotation MUST still fail before killing old worker.
+    assert!(agmag::report::quota_with_config(&store, &cfg, MIN / 1_000)?.is_empty());
+    rotation::tick(&store, &cfg, &hc, &git, MIN)?;
+
+    assert_eq!(state(&store), "failed");
+    let detail: String = store
+        .conn()
+        .query_row("SELECT detail FROM rotations", [], |r| r.get(0))?;
+    assert!(detail.contains(PROVIDER_SCOPE), "{detail}");
+    let calls = hc.calls.borrow();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("kill ") || c.starts_with("run ")),
+        "{calls:?}"
+    );
+    assert_eq!(store.terminal("t1")?.unwrap().state, "live");
+    Ok(())
+}
+
+#[test]
+fn wsl_codex_rotation_respects_weekly_limit_when_codex_wsl_quota_disabled() -> Result<()> {
+    let (store, sid, tmp) = managed_at("codex", Source::Codex, 90)?;
+    let mut t = store.terminal("t1")?.unwrap();
+    t.labels.insert("agm.account".into(), "wsl".into());
+    store.upsert_terminal(&t)?;
+    store
+        .conn()
+        .execute("UPDATE sessions SET account='wsl' WHERE id=?1", [sid])?;
+    let mut cfg = Config::builtin();
+    cfg.accounts.insert(
+        "wsl".into(),
+        toml::from_str("env='wsl'\ndistro='Ubuntu-D'")?,
+    );
+    cfg.policy.disabled_quota_providers = vec!["codex@wsl".into()];
+    let hc = interactive_hc("codex", "idle");
+    let git = FakeGit::default();
+    let tick = |now| rotation::tick(&store, &cfg, &hc, &git, now);
+    let quota = |provider: &str, ts_ms, used_percent| {
+        store.insert_quota(&QuotaSnapshot {
+            provider: provider.into(),
+            ts_ms,
+            windows: vec![QuotaWindow {
+                window_minutes: 10080,
+                used_percent,
+                resets_at_s: 604800,
+            }],
+        })
+    };
+    for provider in ["codex", "codex@wsl"] {
+        store.set_budget(&BudgetRow {
+            scope: format!("provider:{provider}:10080"),
+            unit: "percent".into(),
+            soft: 80.,
+            hard: 95.,
+            action: "block".into(),
+        })?;
+    }
+
+    // WSL at 95% (disabled in report) MUST keep old session in pending with zero hc calls.
+    quota("codex", 1000, 10.)?;
+    quota("codex@wsl", 1000, 95.)?;
+    assert!(
+        agmag::report::quota_with_config(&store, &cfg, 1)?
+            .iter()
+            .all(|r| r.provider != "codex@wsl")
+    );
+    go_idle(&store, 5);
+    tick(1000)?;
+    assert_eq!(state(&store), "pending");
+    assert!(hc.calls.borrow().is_empty());
+
+    // WSL at 94% MUST still be allowed to request handoff even when Windows is at 99%.
+    quota("codex", 2000, 99.)?;
+    quota("codex@wsl", 2000, 94.)?;
+    tick(2000)?;
+    assert_eq!(state(&store), "requested");
+    let rel: String = store
+        .conn()
+        .query_row("SELECT handoff_path FROM rotations", [], |r| r.get(0))?;
+    std::fs::write(
+        tmp.path().join(rel),
+        "rotation_id: 1\nContinue work in the same Ubuntu-D directory.\n<!-- agm:handoff-done -->\n",
+    )?;
+
+    // WSL hits 95% after handoff is ready -> stays handoff_ready, does not spawn successor.
+    go_idle(&store, 6);
+    quota("codex@wsl", 3000, 95.)?;
+    tick(3000)?;
+    assert_eq!(state(&store), "handoff_ready");
+    assert_eq!(hc.calls.borrow().len(), 1);
+
+    // Once WSL drops below hard limit, successor spawns on Ubuntu-D and failure keeps old session live.
+    quota("codex@wsl", 4000, 0.)?;
+    tick(4000)?;
+    assert_eq!(state(&store), "awaiting_link");
+    let next = store.terminal("t99")?.unwrap();
+    assert_eq!(next.account(), "wsl");
+    assert_eq!(next.app.as_deref(), Some("codex"));
+    store.finish_terminal("t99", Some(1), 4500)?;
+    tick(5000)?;
+    assert_eq!(state(&store), "needs_attention");
+    let old = store.terminal("t1")?.unwrap();
+    assert_eq!(old.state, "live");
+    assert_eq!(old.session, Some(sid));
+    assert_eq!(old.handoff_state, "active");
+    Ok(())
+}

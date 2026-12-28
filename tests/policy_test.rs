@@ -860,3 +860,256 @@ fn interactive_ctx_warn_boundary_and_text() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn disabled_quota_providers_preserve_all_budget_decisions_and_account_isolation() -> Result<()> {
+    use agmag::policy::ProviderQuota;
+
+    let states = ["fresh_over", "stale", "missing", "retired"];
+    for state in states {
+        for block_stale in [false, true] {
+            let store = Store::open_in_memory()?;
+            store.set_budget(&BudgetRow {
+                scope: "provider:codex@wsl:10080".into(),
+                unit: "percent".into(),
+                soft: 80.0,
+                hard: 95.0,
+                action: "block".into(),
+            })?;
+            store.set_budget(&BudgetRow {
+                scope: "provider:codex:10080".into(),
+                unit: "percent".into(),
+                soft: 80.0,
+                hard: 95.0,
+                action: "block".into(),
+            })?;
+            store.set_budget(&BudgetRow {
+                scope: "provider:opencode-go:300".into(),
+                unit: "percent".into(),
+                soft: 80.0,
+                hard: 95.0,
+                action: "block".into(),
+            })?;
+
+            // Seed WSL codex and opencode-go in the test state; keep win codex healthy (fresh 10%).
+            store.insert_quota(&QuotaSnapshot {
+                provider: "codex".into(),
+                ts_ms: QUOTA_NOW - 60_000,
+                windows: vec![QuotaWindow {
+                    window_minutes: 10080,
+                    used_percent: 10.0,
+                    resets_at_s: QUOTA_NOW / 1_000 + 3_600,
+                }],
+            })?;
+            store.set_setting("quota_limited:opencode-go:300", "1")?;
+
+            let ts = match state {
+                "fresh_over" => Some(QUOTA_NOW - 60_000),
+                "stale" => Some(QUOTA_NOW - 120 * 60_000),
+                "retired" => Some(QUOTA_NOW - 15 * DAY),
+                "missing" => None,
+                _ => unreachable!(),
+            };
+            if let Some(ts_ms) = ts {
+                store.insert_quota(&QuotaSnapshot {
+                    provider: "codex@wsl".into(),
+                    ts_ms,
+                    windows: vec![QuotaWindow {
+                        window_minutes: 10080,
+                        used_percent: 96.0,
+                        resets_at_s: QUOTA_NOW / 1_000 + 3_600,
+                    }],
+                })?;
+                store.insert_quota(&QuotaSnapshot {
+                    provider: "opencode-go".into(),
+                    ts_ms,
+                    windows: vec![QuotaWindow {
+                        window_minutes: 300,
+                        used_percent: 97.0,
+                        resets_at_s: QUOTA_NOW / 1_000 + 3_600,
+                    }],
+                })?;
+            }
+
+            let build_cfg = |disabled: bool| -> Config {
+                let mut cfg = Config::builtin();
+                cfg.accounts.insert(
+                    "wsl".into(),
+                    toml::from_str("env = 'wsl'\ndistro = 'Ubuntu-D'\ntools = ['agy', 'codex']")
+                        .unwrap(),
+                );
+                cfg.templates.insert(
+                    "wsl-codex".into(),
+                    agmag::config::TemplateCfg {
+                        provider: Some("codex".into()),
+                        account: Some("wsl".into()),
+                    },
+                );
+                cfg.templates.insert(
+                    "win-codex".into(),
+                    agmag::config::TemplateCfg {
+                        provider: Some("codex".into()),
+                        account: Some("win".into()),
+                    },
+                );
+                cfg.templates.insert(
+                    "go-worker".into(),
+                    agmag::config::TemplateCfg {
+                        provider: Some("opencode-go".into()),
+                        account: None,
+                    },
+                );
+                cfg.policy.block_on_stale_quota = block_stale;
+                if disabled {
+                    cfg.policy.disabled_quota_providers =
+                        vec!["codex@wsl".into(), "opencode-go".into()];
+                }
+                cfg
+            };
+
+            let before = build_cfg(false);
+            let after = build_cfg(true);
+
+            // Report hides disabled providers while keeping local codex visible.
+            let after_report = report::quota_with_config(&store, &after, QUOTA_NOW / 1_000)?;
+            assert!(
+                after_report
+                    .iter()
+                    .all(|r| r.provider != "codex@wsl" && r.provider != "opencode-go")
+            );
+
+            // Every policy decision & reason must be byte-for-byte identical before and after disable.
+            assert_eq!(
+                policy::provider_quota(&store, &before, "codex@wsl", 10080, QUOTA_NOW)?,
+                policy::provider_quota(&store, &after, "codex@wsl", 10080, QUOTA_NOW)?,
+                "{state} block_stale={block_stale}"
+            );
+            assert_eq!(
+                policy::provider_quota(&store, &before, "opencode-go", 300, QUOTA_NOW)?,
+                policy::provider_quota(&store, &after, "opencode-go", 300, QUOTA_NOW)?,
+                "{state} block_stale={block_stale}"
+            );
+            assert_eq!(
+                policy::provider_quota_unknown(&store, &before, "codex@wsl", QUOTA_NOW)?,
+                policy::provider_quota_unknown(&store, &after, "codex@wsl", QUOTA_NOW)?,
+                "{state} block_stale={block_stale}"
+            );
+            assert_eq!(
+                policy::spawn_blocked_by_provider(&store, &before, "wsl-codex", QUOTA_NOW)?,
+                policy::spawn_blocked_by_provider(&store, &after, "wsl-codex", QUOTA_NOW)?,
+                "{state} block_stale={block_stale}"
+            );
+            assert_eq!(
+                policy::spawn_blocked_by_provider(&store, &before, "go-worker", QUOTA_NOW)?,
+                policy::spawn_blocked_by_provider(&store, &after, "go-worker", QUOTA_NOW)?,
+                "{state} block_stale={block_stale}"
+            );
+            assert_eq!(
+                policy::spawn_blocked_by_provider(&store, &before, "win-codex", QUOTA_NOW)?,
+                None,
+                "wsl budget must never block win codex"
+            );
+            assert_eq!(
+                policy::spawn_blocked_by_provider(&store, &after, "win-codex", QUOTA_NOW)?,
+                None,
+                "disabled wsl budget must never block win codex"
+            );
+
+            // Verify expected semantics for each state explicitly.
+            let expected_pq = match state {
+                "fresh_over" => ProviderQuota::Fresh(96.0),
+                "stale" | "retired" => ProviderQuota::Stale,
+                "missing" => ProviderQuota::Missing,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                policy::provider_quota(&store, &after, "codex@wsl", 10080, QUOTA_NOW)?,
+                expected_pq
+            );
+            let blocked_wsl =
+                policy::spawn_blocked_by_provider(&store, &after, "wsl-codex", QUOTA_NOW)?;
+            let should_block = state == "fresh_over" || block_stale;
+            assert_eq!(
+                blocked_wsl.is_some(),
+                should_block,
+                "{state} block_stale={block_stale}: {blocked_wsl:?}"
+            );
+
+            // policy::tick still emits budget/retired_budget inbox items & preserves quota_limited flag.
+            let hc = FakeHc::default();
+            policy::tick(&store, &after, &hc, QUOTA_NOW)?;
+            assert_eq!(
+                store.setting("quota_limited:opencode-go:300")?.as_deref(),
+                Some("1"),
+                "disabling must not clear quota_limited"
+            );
+            let inbox = store.inbox(true)?;
+            if state == "fresh_over" {
+                assert!(
+                    inbox.iter().any(|i| i.text.contains("codex@wsl")),
+                    "hard budget warning must still fire for disabled provider"
+                );
+            } else if state == "retired" {
+                assert!(
+                    inbox
+                        .iter()
+                        .any(|i| i.kind.as_deref() == Some("retired_budget") && i.text.contains("codex@wsl")),
+                    "retired_budget warning must still fire for disabled provider"
+                );
+            }
+        }
+    }
+
+    // Reverse isolation: win codex over hard limit must NOT block codex@wsl even when codex is disabled.
+    let store = Store::open_in_memory()?;
+    for provider in ["codex", "codex@wsl"] {
+        store.set_budget(&BudgetRow {
+            scope: format!("provider:{provider}:10080"),
+            unit: "percent".into(),
+            soft: 80.0,
+            hard: 95.0,
+            action: "block".into(),
+        })?;
+    }
+    store.insert_quota(&QuotaSnapshot {
+        provider: "codex".into(),
+        ts_ms: QUOTA_NOW - 60_000,
+        windows: vec![QuotaWindow {
+            window_minutes: 10080,
+            used_percent: 99.0,
+            resets_at_s: QUOTA_NOW / 1_000 + 3_600,
+        }],
+    })?;
+    store.insert_quota(&QuotaSnapshot {
+        provider: "codex@wsl".into(),
+        ts_ms: QUOTA_NOW - 60_000,
+        windows: vec![QuotaWindow {
+            window_minutes: 10080,
+            used_percent: 20.0,
+            resets_at_s: QUOTA_NOW / 1_000 + 3_600,
+        }],
+    })?;
+    let mut cfg = Config::builtin();
+    cfg.accounts.insert(
+        "wsl".into(),
+        toml::from_str("env = 'wsl'\ndistro = 'Ubuntu-D'\ntools = ['agy', 'codex']").unwrap(),
+    );
+    cfg.templates.insert(
+        "wsl-codex".into(),
+        agmag::config::TemplateCfg {
+            provider: Some("codex".into()),
+            account: Some("wsl".into()),
+        },
+    );
+    cfg.templates.insert(
+        "win-codex".into(),
+        agmag::config::TemplateCfg {
+            provider: Some("codex".into()),
+            account: Some("win".into()),
+        },
+    );
+    cfg.policy.disabled_quota_providers = vec!["codex".into()];
+    assert!(policy::spawn_blocked_by_provider(&store, &cfg, "win-codex", QUOTA_NOW)?.is_some());
+    assert!(policy::spawn_blocked_by_provider(&store, &cfg, "wsl-codex", QUOTA_NOW)?.is_none());
+    Ok(())
+}

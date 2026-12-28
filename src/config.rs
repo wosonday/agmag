@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, io::ErrorKind, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -351,6 +357,9 @@ pub struct Policy {
     pub quota_stale_min: u64,
     /// Days after which a quota pair is hidden. Zero keeps all pairs visible.
     pub quota_retire_days: u64,
+    /// Quota providers hidden from views and skipped by active pollers/refreshes.
+    #[serde(default)]
+    pub disabled_quota_providers: Vec<String>,
     /// Block template spawns when a mapped provider's block budget has stale or missing quota.
     pub block_on_stale_quota: bool,
     /// Phút giữa hai lần daemon đọc hạn mức Codex (`codex app-server`); 0 = tắt.
@@ -389,6 +398,7 @@ impl Default for Policy {
             agy_quota_poll_min: 15,
             quota_stale_min: 60,
             quota_retire_days: 14,
+            disabled_quota_providers: Vec::new(),
             block_on_stale_quota: false,
             codex_quota_poll_min: 15,
             opencode_quota_poll_min: 15,
@@ -413,12 +423,20 @@ impl Policy {
         }
     }
 
+    /// Exact-match check for whether active polling and quota display are disabled for `provider`.
+    pub fn quota_disabled(&self, provider: &str) -> bool {
+        self.disabled_quota_providers
+            .iter()
+            .any(|entry| entry == provider)
+    }
+
     /// Each threshold must be finite and in (0, 100], and warn ≤ rotate in each pair. Otherwise the daemon
     /// would start a rotation at `rotate` and cancel it below `warn` on every tick, or never act at all.
     pub fn validate(&self) -> Result<()> {
         if self.spawn_wait_max_min == 0 {
             anyhow::bail!("spawn_wait_max_min must be >= 1");
         }
+        validate_disabled_quota_providers(&self.disabled_quota_providers)?;
         for entry in &self.delegated_actions {
             let normalized = crate::actions::normalize_action(entry);
             if normalized.is_empty() {
@@ -630,8 +648,12 @@ impl Config {
                 return Err(err).with_context(|| format!("Read config {}", path.display()));
             }
         };
+        Self::load_from_str(path, &text)
+    }
+
+    fn load_from_str(path: &Path, text: &str) -> Result<Config> {
         let cfg: Config =
-            toml::from_str(&text).with_context(|| format!("Parse config {}", path.display()))?;
+            toml::from_str(text).with_context(|| format!("Parse config {}", path.display()))?;
         cfg.policy
             .validate()
             .with_context(|| format!("Invalid [policy] in {}", path.display()))?;
@@ -646,6 +668,35 @@ impl Config {
         validate_templates(&cfg.templates, &cfg.accounts)
             .with_context(|| format!("Invalid [templates] in {}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Validates whether `provider` can be toggled in `[policy].disabled_quota_providers`.
+    /// Disabling requires an active account/tool match via `effective_accounts()` and
+    /// `Config::provider_for_account`; enabling also allows removing a previously saved entry
+    /// whose account or tool was later removed.
+    pub fn validate_quota_toggle_provider(&self, provider: &str, disabled: bool) -> Result<()> {
+        let (base, account) = validate_quota_provider_syntax(provider)?;
+        anyhow::ensure!(
+            Self::provider_for_account(base, account) == provider,
+            "non-canonical quota provider {provider:?}"
+        );
+        if !disabled && self.policy.quota_disabled(provider) {
+            return Ok(());
+        }
+        let accounts = self.effective_accounts();
+        let Some(acct_cfg) = accounts.get(account) else {
+            anyhow::bail!("unknown account {account:?} in quota provider {provider:?}");
+        };
+        let required_tool = match base {
+            "codex" => "codex",
+            "opencode-go" => "opencode",
+            _ => unreachable!("validated by validate_quota_provider_syntax"),
+        };
+        anyhow::ensure!(
+            acct_cfg.tools.iter().any(|t| t == required_tool),
+            "account {account:?} does not enable tool {required_tool:?} for quota provider {provider:?}"
+        );
+        Ok(())
     }
 
     fn load_builtin() -> Result<Self> {
@@ -780,4 +831,469 @@ pub fn cost_usd(u: &Usage, p: &Price) -> f64 {
 pub fn context_pct(used: u64, window: Option<u64>) -> Option<f64> {
     let window = window.filter(|&window| window != 0)?;
     Some((used as f64 / window as f64 * 1000.0).round() / 10.0)
+}
+
+fn validate_quota_provider_syntax(provider: &str) -> Result<(&str, &str)> {
+    if provider.is_empty() || provider.chars().any(char::is_whitespace) {
+        anyhow::bail!(
+            "disabled_quota_providers: provider {provider:?} must not be empty or contain whitespace"
+        );
+    }
+    if let Some((base, account)) = provider.split_once('@') {
+        if base.is_empty() || account.is_empty() || account.contains('@') {
+            anyhow::bail!("disabled_quota_providers: malformed quota provider {provider:?}");
+        }
+        if account == DEFAULT_ACCOUNT {
+            anyhow::bail!(
+                "disabled_quota_providers: non-canonical quota provider {provider:?}; omit '@{DEFAULT_ACCOUNT}' for the local account (use '{base}')"
+            );
+        }
+        if !valid_account_name(account) {
+            anyhow::bail!(
+                "disabled_quota_providers: invalid account name {account:?} in quota provider {provider:?}"
+            );
+        }
+        match base {
+            "codex" => Ok(("codex", account)),
+            "opencode" => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: 'opencode' is a tool name; use 'opencode-go' (local account only)"
+            ),
+            "opencode-go" => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: 'opencode-go' is only supported on the local account"
+            ),
+            "claude" => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: claude uses hook-only quota updates; only 'codex' (per account) and 'opencode-go' are supported"
+            ),
+            b if b == "agy" || b.starts_with("agy-") => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: agy quota groups are fetched in one call and cannot be toggled individually; only 'codex' (per account) and 'opencode-go' are supported"
+            ),
+            _ => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: only 'codex', 'codex@<account>', and 'opencode-go' are supported"
+            ),
+        }
+    } else {
+        match provider {
+            "codex" => Ok(("codex", DEFAULT_ACCOUNT)),
+            "opencode-go" => Ok(("opencode-go", DEFAULT_ACCOUNT)),
+            "opencode" => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider \"opencode\": 'opencode' is a tool name; use 'opencode-go' for the OpenCode Go quota"
+            ),
+            "claude" => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider \"claude\": claude uses hook-only quota updates; only 'codex' (per account) and 'opencode-go' are supported"
+            ),
+            p if p == "agy" || p.starts_with("agy-") => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: agy quota groups are fetched in one call and cannot be toggled individually; only 'codex' (per account) and 'opencode-go' are supported"
+            ),
+            _ => anyhow::bail!(
+                "disabled_quota_providers: unsupported quota provider {provider:?}: only 'codex', 'codex@<account>', and 'opencode-go' are supported"
+            ),
+        }
+    }
+}
+
+fn validate_disabled_quota_providers(entries: &[String]) -> Result<()> {
+    for (index, entry) in entries.iter().enumerate() {
+        validate_quota_provider_syntax(entry)?;
+        if entries[..index].iter().any(|prev| prev == entry) {
+            anyhow::bail!("disabled_quota_providers: duplicate provider {entry:?}");
+        }
+    }
+    Ok(())
+}
+
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ConfigLock {
+    file: std::fs::File,
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn config_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("providers.toml");
+    path.with_file_name(format!("{name}.lock"))
+}
+
+fn acquire_config_lock(path: &Path, timeout: Duration) -> Result<ConfigLock> {
+    use std::fs::TryLockError;
+
+    let lock_path = config_lock_path(path);
+    let start = Instant::now();
+    loop {
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create config directory {}", parent.display()))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0x1 | 0x2);
+        }
+        let mut last_err: Option<std::io::Error> = None;
+        match options.open(&lock_path) {
+            Ok(file) => {
+                let lock = ConfigLock { file };
+                match lock.file.try_lock() {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            let held = lock.file.metadata().with_context(|| {
+                                format!("read lock metadata {}", lock_path.display())
+                            })?;
+                            match std::fs::metadata(&lock_path) {
+                                Ok(current)
+                                    if (held.dev(), held.ino())
+                                        == (current.dev(), current.ino()) =>
+                                {
+                                    return Ok(lock);
+                                }
+                                Ok(_) => {
+                                    last_err = Some(std::io::Error::other("lock inode changed"));
+                                }
+                                Err(e) if e.kind() == ErrorKind::NotFound => last_err = Some(e),
+                                Err(e) => {
+                                    return Err(e).with_context(|| {
+                                        format!("read lock metadata {}", lock_path.display())
+                                    });
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        return Ok(lock);
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(e)) => {
+                        return Err(e)
+                            .with_context(|| format!("lock config {}", lock_path.display()));
+                    }
+                }
+            }
+            Err(e)
+                if !lock_path.is_dir()
+                    && (matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied)
+                        || cfg!(windows) && e.raw_os_error() == Some(32)) =>
+            {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("open config lock {}", lock_path.display()));
+            }
+        }
+        if start.elapsed() >= timeout {
+            let why = last_err.map(|e| format!("; {e}")).unwrap_or_default();
+            anyhow::bail!(
+                "config {} is locked at {} (waited {}s){why}",
+                path.display(),
+                lock_path.display(),
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Read config {}", path.display())),
+    }
+}
+
+/// Atomically enables or disables a quota provider in `[policy].disabled_quota_providers`.
+/// Preserves comments, formatting, and line endings outside the modified array.
+/// Returns `Ok(true)` if the file was updated, or `Ok(false)` if already in the desired state.
+pub fn set_quota_disabled(path: &Path, provider: &str, disabled: bool) -> Result<bool> {
+    set_quota_disabled_with_before_replace(path, provider, disabled, || {})
+}
+
+#[doc(hidden)]
+pub fn set_quota_disabled_with_before_replace(
+    path: &Path,
+    provider: &str,
+    disabled: bool,
+    before_replace: impl FnOnce(),
+) -> Result<bool> {
+    use std::io::Write;
+
+    let _lock = acquire_config_lock(path, CONFIG_LOCK_TIMEOUT)?;
+    let before_bytes = read_optional_bytes(path)?;
+    let orig_perms = if before_bytes.is_some() {
+        Some(
+            std::fs::metadata(path)
+                .with_context(|| format!("Read metadata {}", path.display()))?
+                .permissions(),
+        )
+    } else {
+        None
+    };
+
+    let (base_text, cfg) = match &before_bytes {
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes)
+                .with_context(|| format!("Config {} is not valid UTF-8", path.display()))?
+                .to_string();
+            let cfg = Config::load_from_str(path, &text)?;
+            (text, cfg)
+        }
+        None => {
+            let text = include_str!("../assets/providers.default.toml").to_string();
+            let cfg = Config::load_builtin()?;
+            (text, cfg)
+        }
+    };
+
+    cfg.validate_quota_toggle_provider(provider, disabled)?;
+    let already_disabled = cfg.policy.quota_disabled(provider);
+    if disabled == already_disabled {
+        return Ok(false);
+    }
+
+    let use_crlf = base_text.contains("\r\n");
+    let mut doc = base_text
+        .parse::<toml_edit::DocumentMut>()
+        .with_context(|| format!("Parse config {}", path.display()))?;
+
+    if !doc.contains_key("policy") {
+        let mut policy_table = toml_edit::Table::new();
+        policy_table.set_implicit(false);
+        doc["policy"] = toml_edit::Item::Table(policy_table);
+    }
+    let policy_table = doc["policy"]
+        .as_table_mut()
+        .with_context(|| format!("Invalid [policy] table in {}", path.display()))?;
+
+    if !policy_table.contains_key("disabled_quota_providers") {
+        policy_table["disabled_quota_providers"] = toml_edit::value(toml_edit::Array::new());
+    }
+    let arr = policy_table["disabled_quota_providers"]
+        .as_array_mut()
+        .with_context(|| {
+            format!(
+                "[policy].disabled_quota_providers is not an array in {}",
+                path.display()
+            )
+        })?;
+    if disabled {
+        arr.push(provider);
+    } else {
+        arr.retain(|item| item.as_str() != Some(provider));
+    }
+
+    let mut rendered = doc.to_string();
+    if use_crlf {
+        rendered = rendered.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+
+    let n = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("providers.toml.tmp-{}-{n}", std::process::id()));
+    let cleanup = |tmp: &Path| {
+        let _ = std::fs::remove_file(tmp);
+    };
+
+    let mut tmp_file = std::fs::File::create_new(&tmp_path)
+        .with_context(|| format!("Create temp config {}", tmp_path.display()))?;
+    if let Err(err) = tmp_file
+        .write_all(rendered.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        cleanup(&tmp_path);
+        return Err(err).with_context(|| format!("Write temp config {}", tmp_path.display()));
+    }
+    drop(tmp_file);
+
+    if let Some(perms) = orig_perms
+        && let Err(err) = std::fs::set_permissions(&tmp_path, perms)
+    {
+        cleanup(&tmp_path);
+        return Err(err).with_context(|| format!("Preserve permissions on {}", tmp_path.display()));
+    }
+
+    if let Err(err) = Config::load(&tmp_path) {
+        cleanup(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Validate updated config before replacing {}",
+                path.display()
+            )
+        });
+    }
+
+    before_replace();
+
+    let current_bytes = match read_optional_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            cleanup(&tmp_path);
+            return Err(err);
+        }
+    };
+    if current_bytes != before_bytes {
+        cleanup(&tmp_path);
+        anyhow::bail!(
+            "config file {} changed concurrently; refusing to overwrite",
+            path.display()
+        );
+    }
+
+    let mut retries = 0;
+    loop {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(true),
+            Err(err)
+                if retries < 10
+                    && (err.kind() == ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(32 | 33))) =>
+            {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                cleanup(&tmp_path);
+                return Err(err).with_context(|| format!("Replace config {}", path.display()));
+            }
+        }
+    }
+}
+
+/// Shared hot-reloader for daemon, TUI, and Board.
+/// Compares raw file contents on every tick, re-parses only when bytes change, and hot-applies
+/// only `[policy].disabled_quota_providers` while keeping the last known good config on errors.
+#[derive(Debug)]
+pub struct QuotaPolicyReloader {
+    path: PathBuf,
+    cfg: Config,
+    last_seen_raw: Option<Vec<u8>>,
+    last_error: Option<String>,
+    parse_count: usize,
+}
+
+impl QuotaPolicyReloader {
+    /// Loads `providers.toml` strictly at startup (fails if the file is malformed).
+    pub fn load(path: PathBuf) -> Result<Self> {
+        let raw = read_optional_bytes(&path)?;
+        let cfg = match &raw {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .with_context(|| format!("Config {} is not valid UTF-8", path.display()))?;
+                Config::load_from_str(&path, text)?
+            }
+            None => Config::load_builtin()?,
+        };
+        Ok(Self {
+            path,
+            cfg,
+            last_seen_raw: raw,
+            last_error: None,
+            parse_count: 1,
+        })
+    }
+
+    /// Creates a reloader from an already-loaded startup config.
+    pub fn from_loaded(path: PathBuf, cfg: Config) -> Self {
+        let last_seen_raw = read_optional_bytes(&path).ok().flatten();
+        Self {
+            path,
+            cfg,
+            last_seen_raw,
+            last_error: None,
+            parse_count: 1,
+        }
+    }
+
+    /// Re-checks `providers.toml` and hot-applies only `policy.disabled_quota_providers`.
+    /// Logs a warning once per distinct error to stderr. Returns `true` if the list changed.
+    pub fn refresh(&mut self) -> bool {
+        self.refresh_with(|msg| eprintln!("agm: {msg}"))
+    }
+
+    /// Like [`refresh`](Self::refresh), but passes any new warning to `on_warn`.
+    pub fn refresh_with(&mut self, mut on_warn: impl FnMut(&str)) -> bool {
+        let current = match read_optional_bytes(&self.path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.record_warning(
+                    format!(
+                        "could not reload {}: {err:#}; keeping last good disabled_quota_providers",
+                        self.path.display()
+                    ),
+                    &mut on_warn,
+                );
+                return false;
+            }
+        };
+        if current == self.last_seen_raw {
+            return false;
+        }
+        self.last_seen_raw = current.clone();
+        self.parse_count += 1;
+
+        let parsed = match &current {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => Config::load_from_str(&self.path, text),
+                Err(err) => Err(anyhow::Error::new(err)
+                    .context(format!("Config {} is not valid UTF-8", self.path.display()))),
+            },
+            None => Config::load_builtin(),
+        };
+
+        match parsed {
+            Ok(next) => {
+                self.last_error = None;
+                if next.policy.disabled_quota_providers != self.cfg.policy.disabled_quota_providers {
+                    self.cfg.policy.disabled_quota_providers =
+                        next.policy.disabled_quota_providers;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(err) => {
+                self.record_warning(
+                    format!(
+                        "could not reload {}: {err:#}; keeping last good disabled_quota_providers",
+                        self.path.display()
+                    ),
+                    &mut on_warn,
+                );
+                false
+            }
+        }
+    }
+
+    fn record_warning(&mut self, msg: String, on_warn: &mut impl FnMut(&str)) {
+        if self.last_error.as_deref() != Some(msg.as_str()) {
+            on_warn(&msg);
+            self.last_error = Some(msg);
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn parse_count(&self) -> usize {
+        self.parse_count
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
 }

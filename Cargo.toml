@@ -28,6 +28,7 @@ unicode-width = "0.2.3"
 unicode-segmentation = "1.13.3"
 sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+toml_edit = "0.22.27"
 
 # Windows console, disk identity, and handle-based process termination.
 [target.'cfg(windows)'.dependencies]

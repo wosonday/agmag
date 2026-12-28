@@ -840,3 +840,326 @@ fn invalid_spawn_health_thresholds_rejected() {
         assert!(msg.contains("spawn_"), "{entry}: {msg}");
     }
 }
+
+#[test]
+fn disabled_quota_providers_defaults_empty_and_checks_exact_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+
+    // Missing key defaults to empty.
+    std::fs::write(&path, "[policy]\nmax_workers = 2\n").unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.policy.disabled_quota_providers.is_empty());
+    assert!(!cfg.policy.quota_disabled("codex"));
+    assert!(!cfg.policy.quota_disabled("codex@wsl"));
+    assert!(!cfg.policy.quota_disabled("opencode-go"));
+
+    // Explicit empty array.
+    std::fs::write(&path, "[policy]\ndisabled_quota_providers = []\n").unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.policy.disabled_quota_providers.is_empty());
+
+    // Exact match: codex and codex@wsl are independent, no prefix/alias matching.
+    std::fs::write(
+        &path,
+        r#"
+[accounts.wsl]
+env = "wsl"
+distro = "Ubuntu-D"
+tools = ["agy", "codex"]
+
+[policy]
+disabled_quota_providers = ["codex@wsl", "opencode-go"]
+"#,
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.policy.quota_disabled("codex@wsl"));
+    assert!(cfg.policy.quota_disabled("opencode-go"));
+    assert!(!cfg.policy.quota_disabled("codex"));
+    assert!(!cfg.policy.quota_disabled("codex-wsl"));
+    assert!(!cfg.policy.quota_disabled("opencode"));
+    assert!(!cfg.policy.quota_disabled("agy-gemini@wsl"));
+
+    // Disabling local codex does not disable codex@wsl.
+    std::fs::write(
+        &path,
+        r#"
+[accounts.wsl]
+env = "wsl"
+distro = "Ubuntu-D"
+tools = ["agy", "codex"]
+
+[policy]
+disabled_quota_providers = ["codex"]
+"#,
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.policy.quota_disabled("codex"));
+    assert!(!cfg.policy.quota_disabled("codex@wsl"));
+}
+
+#[test]
+fn disabled_quota_providers_rejects_invalid_entries_on_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    for (label, list) in [
+        ("duplicate", r#"["codex", "codex"]"#),
+        ("empty", r#"[""]"#),
+        ("leading space", r#"[" codex"]"#),
+        ("trailing space", r#"["codex "]"#),
+        ("inner space", r#"["codex @wsl"]"#),
+        ("hyphen alias", r#"["codex-wsl"]"#),
+        ("non-canonical win", r#"["codex@win"]"#),
+        ("opencode tool name", r#"["opencode"]"#),
+        ("opencode-go on wsl", r#"["opencode-go@wsl"]"#),
+        ("claude unsupported", r#"["claude"]"#),
+        ("agy unsupported", r#"["agy-gemini"]"#),
+        ("agy wsl unsupported", r#"["agy-gemini@wsl"]"#),
+        ("bad account name", r#"["codex@BAD_NAME"]"#),
+    ] {
+        let content = format!(
+            "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\n\n[policy]\ndisabled_quota_providers = {list}\n"
+        );
+        std::fs::write(&path, &content).unwrap();
+        let err = Config::load(&path).expect_err(label);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Invalid [policy]"), "{label}: {msg}");
+    }
+}
+
+#[test]
+fn set_quota_disabled_preserves_comments_crlf_and_creates_from_builtin() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+
+    // 1. Missing file uses embedded providers.default.toml as base.
+    assert!(!path.exists());
+    let changed = agmag::config::set_quota_disabled(&path, "opencode-go", true).unwrap();
+    assert!(changed);
+    assert!(path.exists());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[providers.codex]"), "must seed from default");
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(cfg.policy.disabled_quota_providers, vec!["opencode-go"]);
+
+    // Repeating same command is a no-op (returns false).
+    let before = std::fs::read(&path).unwrap();
+    assert!(!agmag::config::set_quota_disabled(&path, "opencode-go", true).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // 2. Preserves comments, formatting, and CRLF line endings.
+    let crlf_path = dir.path().join("crlf.toml");
+    let crlf = concat!(
+        "# top comment\r\n",
+        "[accounts.wsl]\r\n",
+        "env = \"wsl\"\r\n",
+        "distro = \"Ubuntu-D\"\r\n",
+        "tools = [\"agy\", \"codex\"] # keep comment\r\n",
+        "\r\n",
+        "[policy]\r\n",
+        "# keep policy comment\r\n",
+        "quota_retire_days = 8\r\n",
+        "opencode_quota_poll_min = 0\r\n",
+    );
+    std::fs::write(&crlf_path, crlf).unwrap();
+    assert!(agmag::config::set_quota_disabled(&crlf_path, "codex@wsl", true).unwrap());
+    assert!(agmag::config::set_quota_disabled(&crlf_path, "opencode-go", true).unwrap());
+    let edited = std::fs::read_to_string(&crlf_path).unwrap();
+    assert!(edited.contains("# top comment\r\n"));
+    assert!(edited.contains("# keep comment\r\n"));
+    assert!(edited.contains("# keep policy comment\r\n"));
+    assert!(edited.contains("quota_retire_days = 8\r\n"));
+    assert!(edited.contains("opencode_quota_poll_min = 0\r\n"));
+    assert!(
+        !edited.replace("\r\n", "").contains('\n'),
+        "CRLF must be preserved across edits:\n{edited:?}"
+    );
+    let cfg = Config::load(&crlf_path).unwrap();
+    assert_eq!(
+        cfg.policy.disabled_quota_providers,
+        vec!["codex@wsl", "opencode-go"]
+    );
+
+    // Disable -> enable removes only the target entry.
+    assert!(agmag::config::set_quota_disabled(&crlf_path, "codex@wsl", false).unwrap());
+    let cfg = Config::load(&crlf_path).unwrap();
+    assert_eq!(cfg.policy.disabled_quota_providers, vec!["opencode-go"]);
+    assert!(!agmag::config::set_quota_disabled(&crlf_path, "codex@wsl", false).unwrap());
+}
+
+#[test]
+fn set_quota_disabled_validates_accounts_allows_removing_stale_and_preserves_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+
+    // Wrong account, tool name, whitespace, unsupported provider are rejected and file untouched.
+    let base = "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\", \"codex\"]\n\n[policy]\nquota_retire_days = 8\n";
+    std::fs::write(&path, base).unwrap();
+    for bad in [
+        "codex@missing",
+        "codex-wsl",
+        "codex@win",
+        "opencode",
+        "opencode-go@wsl",
+        "claude",
+        "agy-gemini@wsl",
+        " codex",
+        "codex ",
+        "",
+    ] {
+        assert!(
+            agmag::config::set_quota_disabled(&path, bad, true).is_err(),
+            "disable must reject {bad:?}"
+        );
+        assert!(
+            agmag::config::set_quota_disabled(&path, bad, false).is_err(),
+            "enable must reject {bad:?} when not saved"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+    }
+
+    // Account without codex tool cannot be disabled for codex@no-codex.
+    let no_codex = "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\"]\n";
+    std::fs::write(&path, no_codex).unwrap();
+    assert!(agmag::config::set_quota_disabled(&path, "codex@wsl", true).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), no_codex);
+
+    // Removing a previously saved entry works even after its account was removed,
+    // and an old saved entry does not lock out editing other providers.
+    let stale_saved = "[policy]\ndisabled_quota_providers = [\"codex@oldwsl\"]\n";
+    std::fs::write(&path, stale_saved).unwrap();
+    assert!(Config::load(&path).is_ok());
+    assert!(agmag::config::set_quota_disabled(&path, "opencode-go", true).unwrap());
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(
+        cfg.policy.disabled_quota_providers,
+        vec!["codex@oldwsl", "opencode-go"]
+    );
+    assert!(agmag::config::set_quota_disabled(&path, "codex@oldwsl", false).unwrap());
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(cfg.policy.disabled_quota_providers, vec!["opencode-go"]);
+
+    // Unknown key in existing file is rejected and file is preserved untouched.
+    let unknown_key = "[policy]\nunknown_key = 1\n";
+    std::fs::write(&path, unknown_key).unwrap();
+    assert!(agmag::config::set_quota_disabled(&path, "opencode-go", true).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unknown_key);
+
+    // Broken TOML in existing file is rejected and file is preserved untouched.
+    let broken = "[policy\ndisabled_quota_providers = [\n";
+    std::fs::write(&path, broken).unwrap();
+    assert!(agmag::config::set_quota_disabled(&path, "opencode-go", true).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}
+
+#[test]
+fn set_quota_disabled_handles_concurrent_writers_and_external_modification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+    let init = "[accounts.wsl]\nenv = \"wsl\"\ndistro = \"Ubuntu-D\"\ntools = [\"agy\", \"codex\"]\n\n[policy]\nquota_retire_days = 8\n";
+    std::fs::write(&path, init).unwrap();
+
+    // Two concurrent CLI writes must both succeed without losing either entry.
+    let p1 = path.clone();
+    let p2 = path.clone();
+    let t1 = std::thread::spawn(move || agmag::config::set_quota_disabled(&p1, "opencode-go", true));
+    let t2 = std::thread::spawn(move || agmag::config::set_quota_disabled(&p2, "codex@wsl", true));
+    assert!(t1.join().unwrap().unwrap());
+    assert!(t2.join().unwrap().unwrap());
+    let cfg = Config::load(&path).unwrap();
+    assert!(cfg.policy.quota_disabled("opencode-go"));
+    assert!(cfg.policy.quota_disabled("codex@wsl"));
+
+    // External modification between initial read and atomic replace must be refused.
+    let ext_path = dir.path().join("external.toml");
+    std::fs::write(&ext_path, init).unwrap();
+    let external_content = format!("{init}# external editor saved this\n");
+    let ext_clone = ext_path.clone();
+    let ext_content_clone = external_content.clone();
+    let err = agmag::config::set_quota_disabled_with_before_replace(
+        &ext_path,
+        "opencode-go",
+        true,
+        || {
+            std::fs::write(&ext_clone, &ext_content_clone).unwrap();
+        },
+    )
+    .expect_err("must refuse overwrite when file changed externally");
+    assert!(
+        format!("{err:#}").contains("changed") || format!("{err:#}").contains("concurrent"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&ext_path).unwrap(), external_content);
+}
+
+#[test]
+fn quota_policy_reloader_hot_reloads_only_disabled_list_and_keeps_last_good_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.toml");
+
+    // Broken file on startup must fail.
+    std::fs::write(&path, "[policy\nbroken").unwrap();
+    assert!(agmag::config::QuotaPolicyReloader::load(path.clone()).is_err());
+
+    // Valid startup.
+    let v1 = "[policy]\nmax_workers = 2\ndisabled_quota_providers = [\"codex\"]\n";
+    std::fs::write(&path, v1).unwrap();
+    let mut reloader = agmag::config::QuotaPolicyReloader::load(path.clone()).unwrap();
+    assert_eq!(reloader.config().policy.max_workers, 2);
+    assert!(reloader.config().policy.quota_disabled("codex"));
+    assert_eq!(reloader.parse_count(), 1);
+
+    // Unchanged content does not re-parse.
+    let mut warnings = Vec::new();
+    assert!(!reloader.refresh_with(|w| warnings.push(w.to_string())));
+    assert_eq!(reloader.parse_count(), 1);
+    assert!(warnings.is_empty());
+
+    // Same size AND same mtime (different bytes) MUST still be detected and re-parsed,
+    // and ONLY disabled_quota_providers is hot-applied (max_workers stays 2).
+    let v2 = "[policy]\nmax_workers = 9\ndisabled_quota_providers = [\"opencode-go\"]\n";
+    // Pad v1/v2 with comment to force exact same byte length.
+    let pad_a = "[policy]\nmax_workers = 2\ndisabled_quota_providers = [\"codex\"]       # a\n";
+    let pad_b = "[policy]\nmax_workers = 9\ndisabled_quota_providers = [\"opencode-go\"] # b\n";
+    assert_eq!(pad_a.len(), pad_b.len());
+    std::fs::write(&path, pad_a).unwrap();
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut reloader = agmag::config::QuotaPolicyReloader::load(path.clone()).unwrap();
+    assert_eq!(reloader.parse_count(), 1);
+
+    std::fs::write(&path, pad_b).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(mtime).unwrap();
+    drop(file);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), pad_a.len() as u64);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+
+    assert!(reloader.refresh_with(|w| warnings.push(w.to_string())));
+    assert_eq!(reloader.parse_count(), 2);
+    assert!(!reloader.config().policy.quota_disabled("codex"));
+    assert!(reloader.config().policy.quota_disabled("opencode-go"));
+    assert_eq!(
+        reloader.config().policy.max_workers,
+        2,
+        "only disabled_quota_providers may be hot-applied"
+    );
+    assert!(warnings.is_empty());
+
+    // Half-written / broken TOML keeps last good config and warns once.
+    std::fs::write(&path, "[policy]\ndisabled_quota_providers = [\"opencode-go\"").unwrap();
+    assert!(!reloader.refresh_with(|w| warnings.push(w.to_string())));
+    assert!(reloader.config().policy.quota_disabled("opencode-go"));
+    assert_eq!(warnings.len(), 1);
+    // Next tick with same broken file does not warn again.
+    assert!(!reloader.refresh_with(|w| warnings.push(w.to_string())));
+    assert_eq!(warnings.len(), 1);
+
+    // Fixing the file clears the error and applies the new list.
+    std::fs::write(&path, "[policy]\ndisabled_quota_providers = []\n").unwrap();
+    assert!(reloader.refresh_with(|w| warnings.push(w.to_string())));
+    assert!(reloader.config().policy.disabled_quota_providers.is_empty());
+    assert!(reloader.last_error().is_none());
+    let _ = v2;
+}

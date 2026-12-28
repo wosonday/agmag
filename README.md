@@ -1,22 +1,30 @@
+<p align="center">
+  <img src="docs/media/agmag-hero.svg" alt="agmag — Model control panel for AI agent teams running in herdr / herdr-core" width="100%">
+</p>
+
 # agmag
 
 **English** · [Tiếng Việt](README_vi.md)
 
 **A model control panel for agent teams running in [herdr](https://github.com/yigitkonur/awesome-herdr) / herdr-core.**
 
-`agm` sits next to herdr and tells you, in one place:
+`agm` sits beside herdr and surfaces:
 
-- **how many tokens** each agent (Claude Code, Codex, OpenCode, agy/Gemini) has used and **how full** its context is;
-- **how much quota** is left on your subscriptions (ChatGPT, Claude) and **when it resets**;
-- tokens used in the **last 24 h / today / this month**, plus a **4-month** chart (local time);
-- which agent is **stopped and waiting for you** (inbox);
-- **what the agents said to each other**.
+- **Tokens & context %** for Claude Code, Codex, OpenCode, and agy/Gemini;
+- **Subscription quota** left (ChatGPT, Claude) and **reset times**;
+- **Usage totals** for 24 h / today / this month, plus a **4-month** chart (local time);
+- **Inbox alerts** when an agent stops and waits for you;
+- **Inter-agent messages**.
 
-It also lets you intervene in a controlled way: assign work with worker-count and budget limits, answer agents, stop agents (Codex/Claude only when **you** say so), automatically **rotate** OpenCode workers when their context fills up, and **hand off to a fresh session** for Claude Code/Codex without ever killing the old one automatically.
+It also provides guarded control: task assignment with worker and budget limits, replies, human-only stops for Codex/Claude, automatic OpenCode worker rotation, and non-destructive hand-offs for Claude Code/Codex.
 
-> Primary platform: Windows 11 (also runs on Linux/macOS). Written in Rust — a single `agm.exe`, no runtime needed. Current version: **0.12.0** — see [CHANGELOG.md](CHANGELOG.md).
->
-> Tables and command output are in **English**. Message kinds are stored in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); the Vietnamese codes of agm < 0.9 are still accepted.
+<p align="center">
+  <img src="docs/media/agmag-demo.gif" alt="agmag live TUI dashboard demo: quotas, 4-month usage, terminals, blocked inbox alert, and human reply" width="100%">
+  <br>
+  <sub>Interactive <code>agm tui</code> flow: live quota &amp; 4-month usage, worker blocked on question, human <code>reply 1 yes</code>, and gate pass — <a href="docs/media/agmag-demo.mp4">watch 60 fps MP4</a>.</sub>
+</p>
+
+> Windows 11 primary (also Linux/macOS). Single Rust binary (`agm.exe`), no runtime needed. Version **0.13.0** — see [CHANGELOG.md](CHANGELOG.md). CLI output and message kinds are in English (`ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL`); agm < 0.9 Vietnamese codes are still accepted.
 
 ---
 
@@ -46,8 +54,11 @@ Requires [Rust](https://rustup.rs) (with `cargo`).
 git clone <this repo URL> agmag
 cd agmag
 cargo install --path .          # copies agm.exe into ~/.cargo/bin (already on PATH)
-agm --version                   # agm 0.12.0
+agm --version                   # agm 0.13.0
 ```
+
+<details>
+<summary>Upgrade &amp; database migration notes</summary>
 
 > `cargo build --release` **only** produces `target\release\agm.exe` — typing `agm` will say "not recognized". Use `cargo install --path .`.
 > After every code update, run `cargo install --path .` again. Reopen PowerShell if the command still isn't found.
@@ -59,6 +70,8 @@ agm --version                   # agm 0.12.0
 agm keeps its data in `~/.agmag/` (`agm.db`, `providers.toml`). Override with the `AGM_HOME` environment variable (other variables: see [section 10](#10-configuration)).
 
 > The database migrates automatically on first run (rolled back on error). Version 0.12.0 migrates to schema v15 and assigns existing sessions to `win`. Version 0.11.4 uses schema v14: nullable `provider_wait_ms` on `rotations` and `task_runs` (the provider-wait clock). Version 0.11.2 still opens a v14 database because it accepts `user_version >= 13`. Schema v13 (0.11.1) added the `lane_receipts` table for `agm gate run` receipts on manual lanes; schema v12 (0.10.3) added nullable `retire_pending` and `gate_sha`, plus `review_cap_extra` defaulting to `0` on `task_runs`.
+
+</details>
 
 ## 2. Up and running in 1 minute
 
@@ -72,7 +85,7 @@ agm cost --summary # 24h / today / this month + 4-month chart
 agm sys            # live RAM / CPU / disks + how much each agent's processes use
 ```
 
-Example `agm quota` (columns: plan, window, % left, status, time until reset). Stale rows show `stale · seen <age> ago` instead of a fresh bar/percentage — the same label as the TUI:
+Sample `agm quota` output (stale rows show `stale · seen <age> ago`, matching the TUI):
 
 ```
 plan    window  left         status                   reset
@@ -81,48 +94,41 @@ codex   7d      █░░░░░░░░░   7%                      in 115h
 codex   5h      ··········   stale · seen 1d05h ago  reset passed
 ```
 
-The first run is a bit slow (it reads the last 7 days of logs); after that only new data is read. For older data in the monthly statistics: `agm scan --since 2026-08-01` (or let `agm tui` backfill automatically).
+The first run scans the last 7 days of logs; later runs read only new data. Backfill older months with `agm scan --since 2026-08-01` (or let `agm tui` do it automatically).
 
 ## 3. How agm works
 
-**No per-session install.** agm is installed once per machine and *reads the traces each tool already writes*, so every session — old, new, opened via herdr or by hand — is counted:
+**No per-session install.** Install `agm` once per machine; it reads existing tool logs so every session is counted automatically:
 
-```
- Claude Code ──writes──▶ ~/.claude/projects/*.jsonl ──────────────────────┐
- Codex       ──writes──▶ ~/.codex/sessions/*.jsonl  ──────────────────────┤
- OpenCode    ──writes──▶ ~/.local/share/opencode/opencode.db ─────────────┼──▶ agm ──▶ ~/.agmag/agm.db
- agy (CLI)   ──writes──▶ ~/.gemini/antigravity-cli/brain/*/…/transcript.jsonl ┘     ▲
- herdr-core  ──events (hc events)──▶ agm daemon ────────────────────────────────────┘
-                                          │
-                        you look at: agm quota / ls / cost / inbox / tui
-```
+<p align="center">
+  <img src="docs/media/agmag-architecture.svg" alt="How agm works — passive agent trace sources, herdr-core live events, local SQLite ledger, policy engine, and CLI/TUI/MCP interfaces" width="100%">
+</p>
 
-| Tool | What do I need to do? | Where do I see the numbers? |
+| Tool | Setup | Where numbers appear |
 |---|---|---|
-| **Claude Code** | Optional. For **5h/7d subscription quota %** (and to use `agm manage`), run `agm hook install` **once** (applies to every Claude session) | Claude Code's bottom status line: `Opus 5.5 · ctx 34% · 5h 76% left · 7d 59% left`; and every `agm` command |
-| **Codex** | Nothing (quota is read from Codex logs; the daemon can also refresh it from `codex app-server` every 15 min, or now with `agm quota --refresh`) | `agm quota / ls / tui` |
-| **OpenCode** | Nothing (agm reads `opencode.db`, read-only). Go plan quota (5h/7d/mo) is read by the daemon every 15 min or with `agm quota --refresh` via `opencode api GET /api/experimental/usage/limits`; [Go Console](https://opencode.ai/console/go) remains the place for Extra Usage/budget | `agm quota / ls / cost / tui` |
-| **agy (Gemini)** | Nothing. agm reads `transcript.jsonl` of every interactive `antigravity-cli` session and `conversation_summaries.db` (read-only, for the working directory); `agm ask` is recorded separately and never double-counted. **Plan quota** (Gemini / Claude-GPT via agy / Argon) is read by the daemon every 15 min via `agy --print /usage` (no tokens), or now with `agm quota --refresh` | `agm ls / cost / quota / tui` |
+| **Claude Code** | Optional: run `agm hook install` once for 5h/7d quota % and `agm manage` | Claude status line (`Opus 5.5 · ctx 34% · 5h 76% left · 7d 59% left`) and `agm` |
+| **Codex** | None — logs read automatically; quota polled every 15 min via `codex app-server` or `agm quota --refresh` | `agm quota / ls / tui` |
+| **OpenCode** | None — reads `opencode.db` read-only; Go quota polled every 15 min or via `agm quota --refresh` | `agm quota / ls / cost / tui` |
+| **agy (Gemini)** | None — reads `transcript.jsonl` + `conversation_summaries.db` read-only; quota polled every 15 min via `agy --print /usage` (0 tokens) | `agm ls / cost / quota / tui` |
 
-> `agm hook install` adds a `statusLine` to `~/.claude/settings.json`. If you already have your own statusLine, it refuses and does not overwrite it — call `agm hook statusline` from your own script instead.
+> `agm hook install` adds `statusLine` to `~/.claude/settings.json`; if you already have one, it refuses rather than overwriting (call `agm hook statusline` from your script instead).
 
 ## 4. Background daemon and dashboard
 
-The commands in section 2 are enough to **look**. For **continuous monitoring** (which terminals are running, who is asking you something, budgets, rotation), run the daemon — preferably inside herdr-core so it lives independently of any window:
+For continuous monitoring (running terminals, inbox alerts, budgets, rotation), run the daemon:
 
 ```powershell
+agm daemon --bg [--interval N]       # detached daemon (prints pid & log path)
+agm daemon status                    # pid, version, interval (or stale pid report)
+agm daemon stop [--timeout 30]       # graceful stop, then verified force-stop
+agm daemon restart [--interval N]    # stop, then start --bg
+
+# Or supervise it inside herdr-core:
 hc run --bg --no-parent --name agm-daemon agm daemon
-hc read agm-daemon            # see what it's doing
-hc kill agm-daemon            # stop it
 ```
 
-Since 0.11.2 the daemon also manages its own lifecycle:
-
-```powershell
-agm daemon --bg [--interval N]   # detached daemon; prints "agm daemon started (pid N, log <path>)"
-agm daemon status                # running with pid/version, or not running (stale pid file reported)
-agm daemon stop [--timeout 30]   # asks the daemon to stop, then forces it if needed
-```
+<details>
+<summary>Daemon lifecycle details (<code>daemon.lock</code>, <code>daemon.json</code>, <code>stop</code>, <code>restart</code>)</summary>
 
 `stop` writes `daemon.stop`; the daemon checks it at every loop boundary and before each sleep, finishes the current tick, removes its pid and stop files, and exits 0. If the lock is still held after `--timeout` (default 30 s), `stop` terminates the process tree only when the pid file's `start_time` matches the live process **and** the executable's file name is `agm` or `agm.exe`; otherwise it refuses with exit 1 and kills nothing. In-flight gates behave exactly as after Ctrl+C: the workflow engine recovers on the next start.
 
@@ -141,39 +147,22 @@ agm daemon restart [--timeout 30] [--interval N] # stop, then start --bg with th
 
 Since 0.11.4 every child process on Windows starts with `CREATE_NO_WINDOW` (`git`, `hc`, `codex app-server`, `opencode`, `agy`). A `--bg` daemon has no console, so without the flag each `hc.exe` or `git.exe` call opened a new console window. Output is still captured through pipes, and a gate timeout still ends the whole process tree.
 
+</details>
+
 Then open the dashboard in a herdr pane:
 
 ```powershell
 agm tui
 ```
 
-```
- ◆ agmag  ● POLICY ON │ 7 terminals (1 blocked) │ inbox 1 │ cpu 23% ram 57% C: 71% │ UTC+07:00
-── ◈ PLAN QUOTA (left) ───────────────────────────────────────────
-  codex      5h  █████████░  86% left  resets in 4h38m
-  codex      7d  █░░░░░░░░░   7% left  resets in 115h41m
-── ▪ USAGE (UTC+07:00) ───────────────────────────────────────────
-  24h 125k │ Today 480k │ This month 4.2M
-  Aug ▂ 1.1M │ Sep ▄ 2.3M │ Oct ▆ 3.4M │ Nov █ 4.2M
-── ▸ TERMINALS ───────────────────────────────────────────────────
-┌───────────────┬─────────────┬───────────────────────────────────┬────────┬─────────┬─────────┬────────┬─────┬────────────┬────────────────────┐
-│ name          │ agent       │ model                             │ effort │ where   │ task    │ tokens │ ctx │ last msg   │ status             │
-╞═══════════════╪═════════════╪═══════════════════════════════════╪════════╪═════════╪═════════╪════════╪═════╪════════════╪════════════════════╡
-│ ● t1q         │ codex       │ gpt-6.1-sol                       │ high   │ app / 1 │ -       │  21.2M │ 58% │ ← ASSIGN   │ working            │
-│ ● t3          │ claude-code │ claude-opus-5-5                   │ max    │ app / 2 │ -       │   1.4M │ 71% │ → REPORT   │ idle [HANDED OFF]  │
-│ ● w-login-7-1 │ opencode    │ opencode/deepseek-v4.1-flash-free │ high   │ app / 3 │ login-7 │   340k │ 50% │ → QUESTION │ BLOCKED (question) │
-└───────────────┴─────────────┴───────────────────────────────────┴────────┴─────────┴─────────┴────────┴─────┴────────────┴────────────────────┘
-── ◆ BUDGETS ─────────────────────────────────────────────────────
-  task:login-7             █░░░░░░░░░  11%  340k / 3.0M tokens soft
-── ● INBOX ───────────────────────────────────────────────────────
-  #1 [blocked] t5 — Chạy test?
-── » RECENT MESSAGES ─────────────────────────────────────────────
-  (no messages)
-──────────────────────────────────────────────────────────────────
-cmd: reply <#> <text> · done <#|a-b|kind:K|term:T> · send <terminal> <TYPE> <message> · cleanup [1,2|all]
-     interrupt <terminal> · kill <terminal> · cd [project|..] · show <#> · policy on|off · view <up to 3 sections> · quit
-     TYPE: ASSIGN REPORT ERROR QUESTION BLOCKED PASS FAIL
-```
+<p align="center">
+  <img src="docs/media/agmag-tui.svg" alt="agm tui — Catppuccin Mocha Ratatui dashboard: top tab bar, Quota, Terminals, Inbox, Messages, command line and key footer" width="100%">
+</p>
+
+Mouse, tabs (`1`–`9`, `[`/`]`, `Esc`), and per-project scope (`cd <project>`) are supported on the Overview and board views.
+
+<details>
+<summary>Mouse, tabs, columns &amp; per-project view (<code>cd</code>) details</summary>
 
 The full-screen board also supports mouse: click to focus/select, wheel to scroll, and double-click to open a project or pre-fill an inbox reply (nothing is sent until you press Enter). Hold Shift while dragging to select text, or type `mouse off`; `mouse` re-arms capture if clicks stop working; set `AGM_MOUSE=0` to start without capture.
 
@@ -230,27 +219,28 @@ global `#ID`s, so they work inside and outside a project. Unknown values show as
 
 The TUI shows a **red** warning when a handed-off session and its successor are both running in the same directory, and backfills missing months for the statistics automatically. Only **you** can open the TUI from a terminal (agents can't).
 
+</details>
+
 ## 5. When to use `hc` vs `agm`
 
-`hc` is the **hands** (run, look, type into terminals). `agm` is the **ledger and the rules** (record, check quotas, block dangerous actions) — agm calls `hc` under the hood.
+`hc` acts on terminals directly; `agm` adds logging, quota checks, and safety guards on top of `hc`.
 
 | Task | Use |
 |---|---|
-| Open an agent **to work with it yourself** | `hc run` / open in herdr (then `agm manage` if you want agm to rotate it) |
-| Look in / type directly | `hc attach t5`, `hc read t5` |
-| Run commands or background tests (not agents) | `hc run --bg …`, `hc exec …` |
-| **Assign work to a worker** (spawn an agent per task) | `agm spawn worker-mid --task login-7 -- "…"` |
-| **Message an agent** | `agm send w-login-7-1 --type ASSIGN --task login-7 "…"` |
-| **Answer an agent asking a question / permission** | `agm reply 1 "yes"` (or `r` in the TUI) |
-| **Stop an agent** | `agm kill t5` (guarded; `hc kill` is not) |
-| See tokens, quota, who is waiting for you | `agm quota / ls / cost / inbox / tui` |
+| Open an agent to use directly | `hc run` (add `agm manage` later for rotation) |
+| Inspect or type into a terminal | `hc attach t5`, `hc read t5` |
+| Run shell commands or background tests | `hc run --bg …`, `hc exec …` |
+| Spawn a task worker | `agm spawn worker-mid --task login-7 -- "…"` |
+| Message an agent | `agm send w-login-7-1 --type ASSIGN --task login-7 "…"` |
+| Answer an inbox question | `agm reply 1 "yes"` (or `r` in TUI) |
+| Stop an agent safely | `agm kill t5` (guarded; `hc kill` is not) |
+| View tokens, quota, and inbox | `agm quota / ls / cost / inbox / tui` |
 
-Rules of thumb:
-1. **Agent-team** work (assign, message, answer, stop, spawn) → `agm`.
-2. **You operating by hand** → `hc`.
-3. Agents talking to each other → always `agm send` (so there's a record and questions reach your inbox).
+- **Agent-team coordination** (spawn, assign, reply, stop) → `agm`.
+- **Direct manual control** → `hc`.
+- **Agent-to-agent messages** → always `agm send` (recorded and routed to your inbox).
 
-Agents started with `hc run` are still **metered**, but have no task label → agm won't apply task budgets to them. For full management, spawn with `agm spawn`; for hand-opened Claude Code/Codex sessions, enable rotation with `agm manage <t>`.
+Sessions started via `hc run` are metered but lack a task label for budgets; use `agm spawn` for full management or `agm manage <t>` for hand-opened Claude Code/Codex sessions.
 
 ## 6. Letting agents use agm
 
@@ -264,13 +254,11 @@ Add this to your project's `AGENTS.md` (read by Codex, OpenCode) and `CLAUDE.md`
 - Never use `agm kill` on Codex/Claude sessions — only the user may do that.
 ```
 
-Message kinds: `ASSIGN` assign · `REPORT` report · `ERROR` error · `QUESTION` question · `BLOCKED` blocked · `PASS` pass · `FAIL` fail. The Vietnamese codes of agm < 0.9 are still accepted.
-
-agm knows who is sending via the `HC_TERMINAL_ID` variable that herdr-core sets in each terminal. Every command prints JSON when output is not a terminal (or with `--json`) so agents can parse it. See [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (Vietnamese) for a detailed agent guide.
+Kinds: `ASSIGN`, `REPORT`, `ERROR`, `QUESTION`, `BLOCKED`, `PASS`, `FAIL` (agm < 0.9 Vietnamese codes still accepted). `agm` identifies senders from `HC_TERMINAL_ID` and auto-emits JSON when piped (or with `--json`). Detailed guide: [AGENTS-TUTORIAL.md](AGENTS-TUTORIAL.md) (Vietnamese).
 
 ### MCP server
 
-`agm mcp` is an MCP server over stdio (newline-delimited JSON-RPC 2.0; protocol versions 2025-06-18, 2025-03-26, 2024-11-05) so Claude Code and OpenCode can call agm as tools. Register it:
+`agm mcp` exposes `agm` over stdio (JSON-RPC 2.0; MCP 2025-06-18, 2025-03-26, 2024-11-05):
 
 ```bash
 # Claude Code
@@ -284,16 +272,19 @@ claude mcp add -s user agm -- agm mcp
 
 | Tool | Purpose |
 |---|---|
-| `agm_send` | Send a recorded message (`kind`: `ASSIGN\|REPORT\|ERROR\|QUESTION\|BLOCKED\|PASS\|FAIL`; the Vietnamese codes of agm < 0.9 are also accepted). Inside a run, `to: "parent"` reaches the coordinating terminal |
+| `agm_send` | Send a recorded message (`to: "parent"` targets coordinator inside a run) |
 | `agm_inbox` | Read the inbox |
 | `agm_ps` | List herdr-core terminals |
-| `agm_quota` | Subscription quota as stored in the DB, kept fresh by `agm daemon` (no log scan, no refresh) |
+| `agm_quota` | Read cached quota from SQLite (refreshed by `agm daemon`) |
 | `agm_spawn` | Spawn an agent (same checks as `agm spawn`) |
-| `agm_branch_get` | Read an entry of `BRANCHES.md` (`branches_file` must be an absolute path) |
-| `agm_branch_update` | Update an entry of an existing `BRANCHES.md` (absolute `branches_file`; same rules as `agm branch set`) |
-| `agm_approval_check` | Check whether an action may be auto-approved for a lane/task (read-only; same rule and JSON as `agm approval check`) |
-| `agm_workflow_submit` | Submit a workflow run (`task_id`, absolute `repo_cwd`; optional `task_file`, `gate_cmd`, `tier`, `manager`, `branch_entry`); terminals with role `worker` are refused |
-| `agm_workflow_status` | List active runs, or one run by `task_id`; returns `{"runs":[…]}` |
+| `agm_branch_get` | Read a `BRANCHES.md` entry (absolute `branches_file`) |
+| `agm_branch_update` | Update an existing `BRANCHES.md` entry (absolute `branches_file`, guarded) |
+| `agm_approval_check` | Read-only check if an action is auto-approved for a lane/task |
+| `agm_workflow_submit` | Submit a workflow run (absolute `repo_cwd`; refused for `worker` role) |
+| `agm_workflow_status` | List active runs or fetch one by `task_id` |
+
+<details>
+<summary>MCP resources, roles &amp; <code>BRANCHES.md</code> locking rules</summary>
 
 Besides tools, `agm mcp` advertises the `resources` capability: `resources/list` returns `skill://index.json` plus one short entry per configured skill, and `resources/read` serves `skill://<name>/SKILL.md`, `skill://<name>/references/<file>` and the index. `resources/templates/list` is static. Skills come from `[skills] paths` in `providers.toml` and, when `[skills].builtin` is on, the built-in `agm-worker-protocol`, `agm-reviewer-protocol` and `agm-branch-ready-protocol`; path traversal (`..`, `\`, `:` in a segment, encoded or odd characters) is rejected, and `%XX` in a URI segment is decoded and re-validated. No tool call is needed to discover or read skills.
 
@@ -313,42 +304,49 @@ Valid statuses: `wip blocked ready merging merged deployed needs-rebase failed`.
 
 TLA+ models: [file lock](docs/tla/BranchesFileLock.tla), [workflow lifecycle](docs/tla/WorkflowLifecycle.tla), [managed rotation](docs/tla/ManagedRotation.tla). See [findings and limits](docs/tla/FINDINGS.md): workflow/rotation counterexamples are characterized by tests, not fixed in this release.
 
+</details>
+
 ## 7. All commands
 
 | Command | Purpose |
 |---|---|
-| `agm quota [--account <name>] [--refresh]` · `agm quota disable\|enable\|forget <provider>` | Subscription quota left per time window (`--refresh`: read agy, Codex, and OpenCode Go quota now; stale rows are marked in the table, the TUI and in `--json`). `disable`/`enable` toggle `[policy].disabled_quota_providers` for `codex`, `codex@<account>`, or `opencode-go` without deleting history; transitioning disabled → enabled runs one targeted refresh. `forget` deletes every quota row of the provider plus its `quota_limited` and retired-warning flags, and is refused while a `provider:<p>:<minutes>` budget exists (run `agm budget rm` first) or when the provider has no rows (`no quota data for provider <p>`); all three subcommands are user-only |
+| `agm quota [--account <name>] [--refresh]` · `agm quota disable\|enable\|forget <provider>` | Subscription quota per window (`--refresh` polls agy/Codex/OpenCode Go; stale rows flagged). `disable`/`enable` toggle `[policy].disabled_quota_providers` (history kept); `forget` deletes rows & flags (refused while a provider budget exists); all three are user-only |
 | `agm ls [--days N]` | Sessions: source, model, tokens, % context, warnings |
-| `agm cost [--by model\|day\|month\|source\|cwd\|account] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals with a bold **SUM** row; 24h/today/this-month summary + 4-month bar chart in local time. **USD** = tokens × each model's list API price for every model (subscriptions included, as what the usage would cost on the API); `≥ $x` when some tokens have no known price, `?` when none do. `billed (API)` in `--summary` is what API-billed models actually cost |
-| `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw log lines, Codex/Claude only); or fast search across actions, messages and workflow errors (`--json`: array of hits). `--grep` patterns of 3+ characters use the FTS5 trigram index and match case-insensitively across Unicode; shorter patterns use `LIKE` as before |
+| `agm cost [--by model\|day\|month\|source\|cwd\|account] [--days N \| --window 24h\|today\|month\|4months] [--summary]` | Token totals (`SUM` row), 24h/today/month + 4-month chart (local time), list-API USD equivalent (`≥ $x`/`?` if unpriced), and `billed (API)` actual spend |
+| `agm log <session> [--limit N] [--full]` · `agm log --grep TEXT [--task ID] [--kind KIND] [--limit N] [--json]` | Turn summaries (`--full`: raw Codex/Claude logs), or `--grep` search across actions, messages, and workflow errors (`FTS5` trigram for 3+ chars, `LIKE` for shorter) |
 | `agm scan [--days N \| --since YYYY-MM-DD]` | Scan Codex/Claude/agy/OpenCode logs now (view commands scan automatically) |
-| `agm daemon [--interval 10] [--replay <file>]` · `agm daemon --bg [--interval N]` · `agm daemon status` · `agm daemon stop [--timeout 30]` | Background: hc events, log scanning, terminal↔session matching, budgets, rotation (`--replay`: load events from a file, for debugging; takes no lock). `--bg`: detached daemon with stdout/stderr in `daemon.log`; `status`: running or not, plus a stale pid file; `stop`: graceful stop request, then a verified forced stop after the timeout. `stop` and `--bg` are user-only; `status` is read-only. See [section 4](#4-background-daemon-and-dashboard) |
-| `agm sys` | Live machine load: CPU % with a grid of **every logical core** (`#0 ██████▏░ 76%`, busiest core and idle count on the CPU line), RAM (and swap), every disk (used/free, read/write per second) and each agent's **process tree** (`claude-code`, `codex`, `opencode`, `agy`; desktop apps as `claude-app`, `codex-app`, `agy-app`): process count, RAM, % of machine CPU, plus a **Σ SUM** row. Colored report in three sections (MACHINE · DISKS · AGENTS) opening with a load verdict: green `● OK` (room for more workers), yellow `● BUSY` (CPU or RAM ≥ 60%), red `● HIGH LOAD` (≥ 85%, hold off spawning) and `⚠ <disk> nearly full` at 90%. Each agent keeps its TERMINALS color and gets a RAM-share bar. Takes about 1–1.5 s (CPU % needs two readings, plus a scan of the process table); nothing is stored. `--json` for agents, `NO_COLOR=1` for plain text. `--check` prints `ok` / `ok (warn: …)` / `busy: …`: exit code **0** (warnings included) or **7** when busy; `--samples N` overrides the CPU sample count for one check (CPU is advisory) |
-| `agm tui [--refresh 2]` | Dashboard. The header always shows `cpu · ram · fullest disk` (green < 60%, yellow < 85%, red); `view system` adds the full SYSTEM section, with one colored column per core (`┊ cores ▆▃▆▅▅▅`) |
+| `agm daemon [--interval 10] [--replay <file>]` · `agm daemon --bg [--interval N]` · `agm daemon status` · `agm daemon stop [--timeout 30]` | Background monitor (`hc` events, log scan, budgets, rotation). `--bg`/`status`/`stop` manage lifecycle (user-only except `status`; `--replay` debugs without lock). See [section 4](#4-background-daemon-and-dashboard) |
+| `agm sys` | Live CPU (per-core grid), RAM/swap, disks, and per-agent process trees with `OK`/`BUSY`/`HIGH LOAD` verdict (`--check` exits `0` ok/warn or `7` busy; `--samples N`, `--json`, `NO_COLOR=1`) |
+| `agm tui [--refresh 2]` | Live dashboard (`cpu · ram · disk` in header; `view system` adds per-core bars) |
 | `agm ps [--all]` | herdr-core terminals known to agm |
-| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Headless run records: `start` prints the id and sends the ASSIGN to the parent, `finish` records the authoritative outcome, `agm run show <id>` prints the prompt, messages and the retake hint, `prompt` re-prints the prompt with a note, `cancel --batch` stops a batch before the next worker. `ls` and `show` print JSON when piped; the others print text unless `--json` is given. `scripts/agm-run.sh one\|tasks\|retake` drives the workers and reports through agm |
-| `agm ratchet report [DIR] [--threshold N] [--json]` | Aggregate `class:` tags in `.agents/reviews/*.md` into pushdown candidates (no database, no Python); default `DIR` is `.agents/reviews`, default threshold `2` |
-| `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Delete old messages and resolved inbox items (user only, `y` confirmation; keeps open inbox items and messages of running runs / active workflow tasks) |
-| `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Inbox; answer an agent's question; dismiss inbox item(s) |
+| `agm run start\|finish\|ls\|show\|prompt\|cancel\|check [--retake-of ID] [--batch B]` | Headless run records (`agm run show <id>` prints prompt & messages; `ls`/`show` auto-JSON when piped; driven by `scripts/agm-run.sh one\|tasks\|retake`) |
+| `agm ratchet report [DIR] [--threshold N] [--json]` | Group `class:` tags in `.agents/reviews/*.md` into pushdown candidates (default threshold `2`; no DB or Python) |
+| `agm messages prune --older-than <N>d\|<N>h [--dry-run]` | Delete old messages and resolved inbox items (user-only, `y` confirmation; keeps open/active items) |
+| `agm inbox [--all]` · `agm reply <#> <text>` · `agm done <IDS...> [--kind K] [--terminal T] [--source S]` | Read inbox; answer an agent's question; dismiss inbox item(s) |
 | `agm send <target> --type <TYPE> [--task ID] <text>` | Send a recorded message; target `user` → inbox |
-| `agm spawn <template> --task <ID> [--account <name>] [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`), keeping each argument after `--` intact; if `<template>` is an hc template, those arguments are joined into one task string. On Windows, when `hc run <template>` fails with `cannot start "sh"`, agm falls back to running the template's `command:` directly and sends the template body plus the task to the terminal; if that brief cannot be delivered (agent not ready within 20 s, terminal exited), the brief goes to the inbox (`brief_failed`), the address is still printed and agm exits with code **3** — the terminal is running, so do not clean up its worktree or spawn again. Checks `max_workers`, budgets and machine health: RAM/disk pressure refuses the spawn (`machine busy: …`), CPU pressure only warns. `--ignore-health` bypasses RAM/disk for an interactive user only — MCP/workflow/rotation callers can never bypass; `agm sys --check` shows the verdict |
-| `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read / update an entry of `BRANCHES.md` under a lock, atomically |
-| `agm gate run --worktree WT --base REV --gates "CMD" [--shell S] [--entry REPO/SLUG] [--task ID]` | Manual-lane gate. Requires a clean worktree and a `--base` that is an ancestor of HEAD (HEAD itself is allowed). Checks the diff for lint bypasses and checks commit prefixes when enabled with `--task`. Then runs the `;`-separated gate commands. Exit 0 on pass, 1 on a guard/gate failure, 2 on a bad precondition. With `--entry` it upserts a lane receipt for HEAD (pass or fail) that `ready` can require; without it the guard and gate still run and nothing is stored. CLI only. Refuses headless runs (`AGM_RUN_ID` set) and terminals with role `worker` |
-| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a task to the workflow engine (worktree + branch created by the daemon); prints the `TaskRun`. `--gate-shell` defaults to `[workflow].gate_shell`, then the platform shell, and only an interactive user may choose it. `--branch-entry` picks the `BRANCHES.md` entry and needs `[workflow].update_branches = true`. Since 0.10.1 submit also checks the task file. `skills:` must be one CSV line. `work_type: mechanical` needs an empty `skills:`. `snc: S/N/C` (each 0–2) plus `touches_hotspot:` must not resolve to a tier above the submitted one (C = 2 or a hotspot needs `strong`). `phase:` must be a known phase. `files_allowed:` is a comma-separated list of repo-relative globs (`*`, `?`, `**`, `dir/`), stored in the database at submit; the gate then fails if the diff touches any path outside it except `.agents/`. All of these fields are optional; `[workflow].strict_brief = true` makes the 12 harness brief fields mandatory |
-| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | List active runs (`--all`: include finished), show every field, resume a paused/needs-attention run, cancel a run |
-| `agm skills ls [--json]` | List configured skills as `name`, source dir, description and URI; built-in skills show `(built-in)`, and shadowed skills and warnings are reported |
-| `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in input order for a comma-separated list of skill names (for `skill_refs:` in headless briefs); built-ins are materialized under `AGM_HOME/skills/builtin-0.8.0`; unknown names fail |
-| `agm mcp [--role R] [--skills a,b]` | MCP server over stdio: 10 tools for unrestricted callers, or 3 tools (`agm_send`, `agm_quota`, `agm_branch_get`) plus `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
-| `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Kill / interrupt — Codex, Claude, unknown apps: **you only**, always requires typing `y` (`--yes` doesn't apply) |
-| `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Enable/disable rotation management for a hand-opened Claude Code or Codex session |
-| `agm rotate <t> [--yes]` | Rotate now: OpenCode worker (hand-off + kill + respawn) or a managed Claude/Codex session (hand-off + new session, old one is **not** killed) |
-| `agm cleanup [targets…] [--all] [--yes]` | Manually clean up old handed-off sessions (one typed `y/N` confirmation; `--yes` is accepted for compatibility but does not skip it) |
-| `agm budget set <scope> --soft X --hard Y [--action notify\|interrupt\|kill\|block]` · `ls` · `rm <scope>` | Budgets: `task:<ID>` (tokens) or `provider:<name>:<minutes>` (% quota); `block` is valid only for provider scopes (refuses spawns of templates mapped to that provider) |
+| `agm spawn <template> --task <ID> [--account <name>] [--role worker] [--name …] [--cwd …] [--ignore-health] -- <args…>` | Spawn an agent (`hc run --bg --outlive-parent`) checking `max_workers`, budgets, and RAM/disk health (`--ignore-health` human-only; Windows `sh` fallback exits `3` on `brief_failed` while keeping the terminal live) |
+| `agm branch get <ENTRY> \| set <ENTRY> <KEY=VALUE>...` `[--file PATH] [--worktree PATH]` | Read or atomically update a `BRANCHES.md` entry under file lock |
+| `agm gate run --worktree WT --base REV --gates "CMD" [--shell S] [--entry REPO/SLUG] [--task ID]` | Manual-lane gate on a clean worktree (`--base` ancestor of HEAD): runs lint-bypass & optional commit-prefix guards then `;`-separated `--gates`. With `--entry`, saves a lane receipt for `ready` (CLI-only, non-worker; exits `0`/`1`/`2`) |
+| `agm workflow submit <ID> --repo <PATH> [--task-file PATH] [--gate CMD] [--gate-shell SHELL] [--tier T] [--manager T] [--worktree PATH] [--branch B] [--branch-entry REPO/SLUG] [--base REF] [--review-template T] [--docs-template T]` | Submit a workflow run (daemon creates worktree/branch); validates brief fields (`skills:`, `work_type`, `snc`, `touches_hotspot`, `phase`, `files_allowed`; `--gate-shell` user-only; `--branch-entry` requires `update_branches = true`) |
+| `agm workflow ls [--all]` · `show <ID> [--json]` · `resume <ID> [--extra-round]` · `cancel <ID>` | List active runs (`--all`: include finished), inspect, resume `paused`/`needs_attention`, or cancel |
+| `agm skills ls [--json]` | List configured and built-in skills (`name`, source, description, URI, warnings) |
+| `agm skills resolve <CSV> [--json]` | Print absolute `SKILL.md` paths in order (built-ins materialized under `AGM_HOME/skills/builtin-0.8.0`) |
+| `agm mcp [--role R] [--skills a,b]` | Stdio MCP server: 10 tools unrestricted, or 3 tools + `resources/*` for restricted roles (see [MCP server](#mcp-server)) |
+| `agm kill <t> [--yes]` · `agm interrupt <t> [--yes]` | Stop/interrupt — Codex, Claude, unknown apps are user-only and always require typing `y` |
+| `agm manage <t> [--off] [--cmd … \| -- <argv>…]` | Enable/disable rotation for a hand-opened Claude Code or Codex session |
+| `agm rotate <t> [--yes]` | Rotate now: OpenCode (hand-off + kill + respawn) or managed Claude/Codex (hand-off + new session, old kept) |
+| `agm cleanup [targets…] [--all] [--yes]` | Clean up handed-off sessions manually (always requires `y/N` confirmation) |
+| `agm budget set <scope> --soft X --hard Y [--action notify\|interrupt\|kill\|block]` · `ls` · `rm <scope>` | Budgets for `task:<ID>` (tokens) or `provider:<name>:<minutes>` (% quota); `block` is provider-only |
 | `agm policy on\|off\|status` | Enable/disable all automatic actions (emergency stop) |
-| `agm approval add <lane> <task> <action> [--expires-ms MS] [--reason TEXT]` · `ls [--all]` · `revoke <lane> <task> <action>` · `check <action> [--lane L] [--task T]` | Delegated approvals. `add`/`revoke` require a human at an interactive terminal (identified by caller detection, so an agent inside an hc PTY is refused); add refuses empty fields and hard-prohibited actions. Actions are matched/stored case-insensitively (trimmed + lowercased); lane/task are trimmed. `--expires-ms` is an absolute epoch-ms deadline and must be in the future. A new grant supersedes older active grants for the same lane/task/action. `check` is read-only (writes no log row) and prints `{"decision","action","lane","task","source"}` (or one line on a TTY). Exit codes: **0** allowed, **5** requires human, **6** hard-prohibited. A global `[policy].delegated_actions` entry or an active lane/task grant allows an action; merge/push/deploy, billing/quota changes, killing Claude/Codex, harness changes and grant self-extension always require a human |
-| `agm link <t> <session>` | Manually pair terminal ↔ session when agm isn't sure |
-| `agm ask [--model gemini-pro-orchestrator-argon] [--timeout 300] <question>` | One-shot agy question (read-only, runs in a temp dir outside the repo), tokens recorded |
+| `agm approval add <lane> <task> <action> [--expires-ms MS] [--reason TEXT]` · `ls [--all]` · `revoke <lane> <task> <action>` · `check <action> [--lane L] [--task T]` | Human-only `add`/`revoke` delegated grants; read-only `check` exits `0` (allowed), `5` (human required), or `6` (hard-prohibited). Hard-prohibited actions (merge/push/deploy, billing/quota, Claude/Codex kill, harness, self-extension) always require a human |
+| `agm link <t> <session>` | Manually pair terminal ↔ session when auto-matching is unsure |
+| `agm ask [--model gemini-pro-orchestrator-argon] [--timeout 300] <question>` | One-shot read-only agy query (runs in temp dir outside repo), tokens recorded |
 | `agm hook install` · `agm hook statusline` | Install / run the Claude Code statusline hook |
+
+<details>
+<summary>Workflow, gate &amp; MCP policy details</summary>
+
+**Brief & approval rules.** `agm workflow submit` validates optional brief fields: `skills:` (single CSV line; `work_type: mechanical` requires empty), `snc: S/N/C` (0–2) + `touches_hotspot:` (cannot exceed submitted tier; `C=2` or hotspot needs `strong`), `phase:`, and `files_allowed:` (repo-relative globs enforced by the gate outside `.agents/`). Set `[workflow].strict_brief = true` to require all 12 harness fields. `agm approval add` requires future epoch-ms `--expires-ms` and supersedes older grants for the same lane/task/action; actions are matched case-insensitively.
 
 **Scoped skills (0.11.2).** `agm mcp --skills a,b` serves exactly those names on every endpoint (`resources/list`, `skill://index.json`, `resources/read`, `prompts/list`, `prompts/get`), plus `agm-worker-protocol` when the effective role is restricted. An unlisted skill answers exactly like an unknown skill (fail closed); a listed name that is not in the catalog exits 2; without the flag nothing changes.
 
@@ -370,6 +368,8 @@ Ready always requires a gate at HEAD or an `.agents/`-only diff since the last g
 
 Stage retirement is durable across daemon restarts. A live Claude Code/Codex reviewer is never killed or interrupted: the workflow opens a `retire_manual` inbox item for manual retirement instead. Failed automatic OpenCode retirement also opens this item; disabling `retire_workers` deliberately keeps the terminals.
 
+</details>
+
 ## 8. Token statistics over time
 
 All time boundaries use **local machine time**, not UTC.
@@ -381,7 +381,7 @@ agm cost --window today --by source
 agm scan --since 2026-08-01     # backfill older logs (the TUI does this for missing months)
 ```
 
-**Prices.** Built-in list prices live in `assets/prices.toml` (snapshot 2026-11-20 from the providers' public API prices; base tier, no long-context surcharge). OpenCode `provider/id`, dated ids and agy effort suffixes (`-high`) are matched automatically; ids ending in `-free` cost $0. Override or add a model in `~/.agmag/providers.toml`:
+**Prices.** Built-in list prices live in `assets/prices.toml` (2026-11-20 public API base tier). OpenCode `provider/id`, dated IDs, and agy suffixes (`-high`) match automatically; `-free` models cost `$0`. Override or add models in `~/.agmag/providers.toml`:
 
 ```toml
 [models."codex-auto-review"]
@@ -389,9 +389,9 @@ provider = "codex"
 price = { input = 2.0, output = 10.0, cache_read = 0.1, cache_write = 2.5 }   # USD / 1M tokens
 ```
 
-- The number of months for statistics/backfill is set by `stats_months` in `providers.toml` (default: the last 4 calendar months).
-- If a period hasn't been fully scanned, agm flags the data as possibly incomplete and suggests the `agm scan --since …` command, instead of silently showing low numbers.
-- USD is computed only for `billing = "api"` models with a declared price; if any API model has no price, the USD total shows `?` (never a made-up 0).
+- `stats_months` in `providers.toml` controls the statistics/backfill window (default: 4 calendar months).
+- Incomplete periods are flagged with a suggested `agm scan --since …` command.
+- USD applies only to `billing = "api"` models with declared prices; missing prices display `?`.
 
 ## 9. Budgets, policy and rotation
 
@@ -404,10 +404,15 @@ agm budget set task:login-7 --soft 2000000 --hard 5000000 --action kill # hard l
 agm budget set provider:codex:10080 --soft 80 --hard 95 --action block     # hard limit → refuse spawns of templates mapped to codex
 ```
 
-- **Soft** limit exceeded → an inbox item (and a message to the manager terminal if `manager` is configured).
-- **Hard** limit exceeded → inbox + action (`notify` by default); `agm spawn` for that task is refused.
-- `--action block` is **provider scopes only**: while the hard limit is exceeded, spawns of any template mapped to that provider are refused from the CLI, MCP, rotation and the workflow engine (which waits instead of failing). A managed Claude/Codex rotation also waits (`rotation_wait`) instead of requesting a hand-off, because the successor session could not start. Map a template with `[templates."worker-mid"].provider = "codex"`. By default stale or missing quota data does not block; since 0.11.0, set `[policy].block_on_stale_quota = true` to block template spawns (`agm spawn`, workflow stage spawns and OpenCode rotation successors) when a `block` budget's reading is stale or missing. The block reason is fixed text with no age or timestamp, so a waiting workflow does not rewrite `last_error` on every tick. Managed Claude Code/Codex successors stay exempt: their waits have no deadline, so blocking them on stale quota could stall a rotation forever. To unblock, refresh the quota or turn the key off. Inbox text says spawns are blocked. No Codex/Claude session is killed.
-- Each level fires **once**; dismissing the inbox item doesn't re-trigger it. Codex/Claude are never stopped automatically — only a suggestion in the inbox.
+- **Soft** limit → inbox alert (plus message to `manager` if set).
+- **Hard** limit → inbox alert + action (default `notify`); blocks `agm spawn` for that task.
+- `--action block` (provider scopes only) refuses spawns for templates mapped via `[templates.<name>].provider` across CLI, MCP, rotation, and workflow (workflows wait). Set `[policy].block_on_stale_quota = true` (0.11.0+) to block on stale/missing quota too; Codex/Claude are never killed.
+- Each level fires **once**; dismissing the alert does not re-trigger it.
+
+<details>
+<summary>Quota retirement, provider disable &amp; rotation details</summary>
+
+**Stale-quota block notes (0.11.0).** The block reason is fixed text (no age/timestamp), so waiting workflows do not rewrite `last_error` every tick. Managed Claude Code/Codex successors stay exempt from stale-quota blocks to avoid indefinite waits without a deadline. Refresh quota or disable `block_on_stale_quota` to unblock.
 
 **Retired quota rows (0.11.4).** `[policy].quota_retire_days` (default `14`, `0` = never hide) hides every `(provider, window)` pair whose newest row is older than N days from `agm quota`, the TUI, the board and MCP status; `--json` simply drops the rows. Text output adds one footer line: `hidden (no data for more than 14 days): agy-argon 10080m (seen 16d ago). Remove with: agm quota forget <provider>`. New data brings the pair back at once. On every daemon tick, a `provider:<p>:<w>` budget that points at a hidden pair opens one `retired_budget` inbox item (no duplicate while one is open; after dismissal it reopens only when a newer row arrives), and an unrecognised agy bucket id opens one `agy_bucket` item: `agy quota bucket "<id>" (window "<w>") is not recognised; agm ignores it until a release maps it`. `agm quota --refresh` also lists the skipped ids.
 
@@ -439,11 +444,13 @@ Since 0.10.3, rotation start is atomic: only one active rotation per source term
 
 `[policy].provider_wait_max_min` defaults to `0` (no deadline, today's behaviour). When it is on, a pending interactive rotation (`successor_blocked`), the `handoff_ready` precheck and a workflow run in `spawning` move to `needs_attention` with `provider blocked for more than N min: <reason>`. The clock starts at the first provider block in the row's current state or stage and is cleared by any state or stage change, so a block that lifts at the deadline proceeds normally; busy and worker-slot waits inside the same state still count. Resume as today (`agm workflow resume`, a new rotation request) — the cleared clock means it waits again instead of stopping on the first tick. No source session is ever killed or interrupted.
 
+</details>
+
 ## 10. Configuration
 
 ### Windows with WSL
 
-Run AGM on Windows. To include Agy and Codex sessions from Ubuntu-D, add this section to the Windows `~/.agmag/providers.toml` and restart the daemon if running.
+To include Agy and Codex sessions from Ubuntu-D, add this block to Windows `~/.agmag/providers.toml` and restart the daemon:
 
 ```toml
 [accounts.wsl]
@@ -461,6 +468,9 @@ agm cost --by account --days 7
 agm quota --account wsl --refresh
 agm spawn codex --account wsl --task review --cwd D:\Project\agmag
 ```
+
+<details>
+<summary>Full <code>providers.toml</code> &amp; WSL configuration reference</summary>
 
 `agm ls` and `agm ps` include `account` in text and JSON. The dashboard adds an `acct` column when a non-default terminal is present. Filtered quota refreshes scan and poll only the requested account. Use the complete provider name with `quota forget`. With WSL accounts configured, `sys --check --json` adds a `wsl` array with the distro, home, executable paths, log roots and warnings. A WSL warning alone does not cause the machine-busy exit code 7.
 
@@ -559,6 +569,8 @@ Models without a declared price or context window show `?` — agm never invents
 
 **OpenCode context windows.** For OpenCode models, a `[models."<providerID/id>"]` (or bare `[models."<id>"]`) entry in `providers.toml` always wins; otherwise agm reads the limit from OpenCode's own model catalog (`opencode api GET /api/model`, cached for the process). Nothing is guessed, so unknown models still show `?`. OpenCode sessions whose total token count is 0 (failed/empty assistant messages) are no longer flagged `unknown format?`.
 
+</details>
+
 **Environment variables** (optional):
 
 | Variable | Default | Meaning |
@@ -572,36 +584,35 @@ Models without a declared price or context window show `?` — agm never invents
 
 ## 11. Safety and data
 
-**Rules for stopping agents**
+**Stopping rules**
 
-- **Codex and Claude are never stopped automatically** — not even during rotation. Agents and policy can only stop terminals that `hc get` confirms are OpenCode (allow-list); unknown apps → refused, with a suggestion routed to your inbox.
-- The caller is classified as *agent when in doubt*: `HC_TERMINAL_ID` set but terminal unreadable, the terminal is an agent app, or no TTY → agent.
-- Stopping Codex/Claude: you must type `y` at the terminal; `--yes` doesn't apply to them.
-- `agm manage` and `agm cleanup` can only be run by the user and always require confirmation.
-- The workflow engine stops only OpenCode workers, through the same authorization as `agm kill` (caller `agm-workflow`); it never calls `hc kill` directly.
+- **Codex and Claude are never stopped automatically** (including during rotation). Policy and agents may only stop terminals confirmed by `hc get` as OpenCode; unknown apps are refused and sent to your inbox.
+- Uncertain callers default to *agent* (unreadable `HC_TERMINAL_ID`, agent app, or no TTY).
+- Stopping Codex/Claude requires typing `y` at a TTY (`--yes` does not apply); `agm manage` and `agm cleanup` are also user-only with confirmation.
+- The workflow engine stops only OpenCode workers via `agm kill` authorization (caller `agm-workflow`), never `hc kill`.
 
 **Data**
 
-- agm **only reads** Claude/Codex logs, agy's `transcript.jsonl` + `conversation_summaries.db`, and `opencode.db` (only the two session/message tables — never the table holding credentials). Those tools' databases are opened `READ_ONLY`.
-- Outside `~/.agmag/`, agm writes in only six places: `BRANCHES.md` and its lock file `.agents/.runtime/locks/branches.lock` (via `agm branch set` or the MCP tool `agm_branch_update`), the `statusLine` in `~/.claude/settings.json` (when you run `agm hook install`), a `.agents/handoff/` line in the repo's `info/exclude` (when rotating a managed Claude/Codex session; the hand-off file itself is written by the agent), the `agmag-ask` temp directory for `agm ask`, and git worktrees created by `agm workflow` (under `[workflow].worktree_root`, or `<parent of repo>/<repo dir name>.wt` by default) together with the copied `.agents/tasks/<id>.md`.
-- Everything agm stores lives in `~/.agmag/agm.db` on your machine: tokens, quotas, ≤ 200-character summaries per turn, messages sent via `agm send`, the inbox, the intervention log. Nothing is sent anywhere.
+- Logs and DBs (`transcript.jsonl`, `conversation_summaries.db`, `opencode.db`) are opened `READ_ONLY`; only session/message tables are read, never credentials.
+- Outside `~/.agmag/`, `agm` writes only to: `BRANCHES.md` and `.agents/.runtime/locks/branches.lock`, `~/.claude/settings.json` (`statusLine` on `agm hook install`), `.agents/handoff/` in repo `info/exclude` (during managed rotation), the `agmag-ask` temp dir, and `agm workflow` worktrees + `.agents/tasks/<id>.md`.
+- All data stays local in `~/.agmag/agm.db` (tokens, quotas, ≤ 200-char turn summaries, messages, inbox, actions). Nothing is sent externally.
 
 ## 12. Known limitations
 
-- Sessions running in the HERDR APP are metered via logs, but only **herdr-core** terminals can be intervened on.
-- agy tokens outside `antigravity-cli` (e.g. IDE sessions that don't write `transcript.jsonl`) can only be measured via `agm ask`.
-- ChatGPT quota consumed by OpenCode isn't in any log; agm sees it indirectly via Codex's next `rate_limits` record.
-- Provider budgets only warn; they don't block `spawn` yet (agm doesn't know which provider a template uses).
-- `agm sys` matches agents by process name (no PID comes from herdr), so it counts every Claude Code/Codex/OpenCode/agy process on the machine, not only herdr terminals; a child counts for its nearest agent ancestor (a worker started by a CEO counts for the worker). Sizes use 1 GB = 1024³ bytes, like Windows Task Manager.
-- Claude/Codex hand-off is a convention, not a write lock on the old session — if you keep typing in the old session, both may edit the same files.
-- An agent with a TTY that clears `HC_TERMINAL_ID` and types `y` itself would theoretically be treated as the user (agm doesn't inspect the parent process tree).
-- `agm tui` is a periodically redrawn panel + command line; no keyboard navigation yet.
+- HERDR APP sessions are metered via logs, but only **herdr-core** terminals can be controlled.
+- agy usage outside `antigravity-cli` (e.g. IDE sessions without `transcript.jsonl`) is only tracked via `agm ask`.
+- OpenCode's ChatGPT quota usage is inferred from Codex's next `rate_limits` log entry.
+- Provider `block` budgets only block templates explicitly mapped via `[templates.<name>].provider`; unmapped templates warn only.
+- `agm sys` matches agents by process name (counting all machine processes, not just herdr); child processes roll up to their nearest agent ancestor (`1 GB = 1024³ B`).
+- Claude/Codex hand-off is a convention with no OS write lock on the old session.
+- Theoretically, an agent with a TTY that unsets `HC_TERMINAL_ID` and types `y` would be treated as the user.
 
 ## 13. Development
 
-CI runs on GitHub Actions for every push and pull request. Linux and Windows run `cargo fmt --check`,
-`cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --no-fail-fast`; a Linux
-harness job runs `python scripts/lint_harness.py` and the markdown/routing pytest suites.
+CI runs on GitHub Actions (Linux & Windows): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked --no-fail-fast`; Linux also runs `python scripts/lint_harness.py` and the harness pytest suites.
+
+<details>
+<summary>Auto-detected gates &amp; runner internals (<code>agm-run.sh</code>)</summary>
 
 Since 0.11.1, `scripts/agm-run.sh` picks its gates from marker files at the worktree root when `--gates` / `GATE_CMD` is not set:
 
@@ -616,6 +627,8 @@ Since 0.11.1, `scripts/agm-run.sh` picks its gates from marker files at the work
 
 Since 0.11.2 the runner calls `gate_summary` once before starting any `tasks` or `retake` run; when it fails it prints the message and exits 1 without a run record. `agm-run.sh` then commits, and runs `agm gate run` on that commit (lint-bypass guard plus gates). A gate failure with no extra changes still resets `--soft` to the pre-commit state; if the gate committed or dirtied the tree, the runner first runs `git reset -q --hard <runner-commit>` and then `git reset -q --soft <head_before>`, so the next model sees exactly the worker diff. Untracked files are never deleted, and gitignored files neither block the restore nor get deleted. Since 0.11.3 the restore reads every git list NUL-separated (`-z`), so quoted non-ASCII names such as `thư mục/é x.txt` cannot slip past the existence checks, and it refuses a deleted or type-changed tracked path whose parent inside the worktree is a symlink: `tracked path under a symlink at <parent>: <path>`. Pass `--entry REPO/SLUG` (or set `AGM_RUN_ENTRY`) to save a lane receipt that `agm branch set <ENTRY> status=ready` can require. `scripts/check_guardrails.py` and an independent review are still required before merge.
 
+</details>
+
 ```powershell
 cargo test                                    # ~190 tests
 cargo clippy --all-targets
@@ -626,7 +639,7 @@ python -I tools/sanitize_fixture.py <log.jsonl> <fixture.jsonl>   # sanitize a r
 | Path | Contents |
 |---|---|
 | `src/parse/`, `src/ingest.rs`, `src/opencode.rs`, `src/agy.rs` | Read Codex/Claude/agy logs (jsonl) and OpenCode (SQLite) |
-| `src/store/` | SQLite database (WAL, schema v13) shared by daemon and CLI |
+| `src/store/` | SQLite database (WAL, schema v15, auto-migrating) shared by daemon and CLI |
 | `src/daemon.rs`, `src/hc.rs`, `src/correlate.rs` | herdr-core events, `hc` client, terminal ↔ session matching |
 | `src/actions.rs`, `src/policy.rs`, `src/rotation.rs`, `src/launch.rs`, `src/git.rs` | Guarded send/reply/spawn/kill, budgets, rotation & hand-off, `launch_spec`, git checks |
 | `src/hook.rs`, `src/ask.rs` | Claude statusline hook, one-shot agy |

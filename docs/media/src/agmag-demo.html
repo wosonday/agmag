@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agm tui — Catppuccin Mocha Ratatui Demo</title>
+<style>
+  :root {
+    /* Exact Catppuccin Mocha palette from src/board/theme.rs */
+    --outer: #11111b;
+    --base: #1e1e2e;
+    --mantle: #181825;
+    --surface0: #313244;
+    --border: #45475a;
+    --title: #b4befe;
+    --selected: #cba6f7;
+    --ok: #a6e3a1;
+    --working: #89b4fa;
+    --warn: #f9e2af;
+    --error: #f38ba8;
+    --muted: #6c7086;
+    --accent: #fab387;
+    --text: #cdd6f4;
+    --subtext: #a6adc8;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: var(--outer);
+    color: var(--text);
+    font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .term {
+    width: 1248px; height: 688px;
+    background: var(--base);
+    border: 1px solid var(--surface0);
+    border-radius: 10px;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  }
+
+  /* Row 1: Authentic single-row Ratatui topbar (src/board/topbar.rs + global_view.rs) */
+  .topbar {
+    height: 30px;
+    background: var(--mantle);
+    padding: 0 10px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13.5px; line-height: 1;
+    white-space: nowrap;
+  }
+  .tabs { display: flex; align-items: center; gap: 0; }
+  .tab {
+    padding: 5px 9px;
+    color: var(--muted);
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .tab .ic { color: var(--accent); }
+  .tab .cnt { color: var(--subtext); }
+  .tab .cnt.urgent { color: var(--error); font-weight: 700; }
+  .tab .cnt.wf { color: var(--warn); }
+  .tab.active {
+    background: var(--accent);
+    color: var(--base);
+    font-weight: 700;
+  }
+  .tab.active .ic, .tab.active .cnt { color: var(--base); }
+
+  .sys { display: inline-flex; align-items: center; gap: 10px; font-size: 13px; }
+  .sys .badge { font-weight: 700; color: var(--ok); }
+  .sys .lbl { color: var(--muted); }
+  .sys .val-ok { color: var(--ok); }
+  .sys .val-warn { color: var(--warn); }
+
+  /* Main Ratatui grid */
+  .main {
+    flex: 1;
+    padding: 6px 10px 4px;
+    display: flex; flex-direction: column; gap: 6px;
+    min-height: 0;
+  }
+  .top-pair {
+    display: grid; grid-template-columns: 380px 1fr; gap: 6px;
+    height: 222px;
+  }
+
+  /* Ratatui Rounded Block (BorderType::Rounded) */
+  .panel {
+    position: relative;
+    border: 1.5px solid var(--border);
+    border-radius: 6px;
+    padding: 13px 12px 8px;
+    display: flex; flex-direction: column;
+    min-height: 0;
+  }
+  .panel.focused { border-color: var(--selected); }
+  .panel.alert { border-color: var(--error); }
+  .panel-title {
+    position: absolute; top: -9px; left: 10px;
+    background: var(--base);
+    padding: 0 6px;
+    font-size: 13px; font-weight: 700;
+    color: var(--title);
+  }
+  .panel.focused .panel-title { color: var(--selected); }
+  .panel.alert .panel-title { color: var(--error); }
+  .panel-right-title {
+    position: absolute; top: -9px; right: 10px;
+    background: var(--base);
+    padding: 0 6px;
+    font-size: 12px; color: var(--muted);
+  }
+
+  /* Quota block bars (authentic █░ cells) */
+  .q-rows { display: flex; flex-direction: column; gap: 8px; font-size: 13px; margin-top: 2px; }
+  .q-row { display: grid; grid-template-columns: 74px 28px 94px 44px 1fr; gap: 6px; align-items: center; }
+  .q-name { color: var(--working); }
+  .q-name.agy { color: var(--accent); }
+  .q-win { color: var(--muted); }
+  .q-bar { letter-spacing: 0; font-size: 13px; }
+  .q-pct { text-align: right; font-weight: 700; }
+  .q-rst { color: var(--muted); font-size: 12px; text-align: right; }
+  .q-usage {
+    margin-top: auto; padding-top: 8px; border-top: 1px dashed var(--surface0);
+    font-size: 12.5px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .q-usage-top { display: flex; justify-content: space-between; color: var(--subtext); }
+  .q-usage-top b { color: var(--text); }
+  .q-spark { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); }
+  .q-spark b { color: var(--working); font-weight: 400; }
+  .q-spark .cur { color: var(--ok); }
+
+  /* Terminals table (authentic Ratatui Table widget) */
+  table.tui { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+  table.tui th {
+    text-align: left; color: var(--muted); font-weight: 400;
+    padding: 0 6px 6px; border-bottom: 1px solid var(--surface0);
+  }
+  table.tui td { padding: 7px 6px; white-space: nowrap; }
+  table.tui tr.sel { background: rgba(203, 166, 247, 0.14); }
+  table.tui tr.sel td:first-child { color: var(--selected); font-weight: 700; }
+  table.tui tr.blk { background: rgba(243, 139, 168, 0.14); }
+  table.tui tr.okrow { background: rgba(166, 227, 161, 0.10); }
+  .dot-ok { color: var(--ok); } .dot-warn { color: var(--warn); } .dot-err { color: var(--error); }
+  .c-work { color: var(--working); } .c-ok { color: var(--ok); } .c-warn { color: var(--warn); }
+  .c-err { color: var(--error); } .c-acc { color: var(--accent); } .c-mut { color: var(--muted); }
+  .c-sel { color: var(--selected); }
+
+  /* Inbox panel */
+  .inbox-panel { height: 112px; }
+  .inbox-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .inbox-table th { text-align: left; color: var(--muted); font-weight: 400; padding: 0 8px 4px; border-bottom: 1px solid var(--surface0); }
+  .inbox-table td { padding: 6px 8px; white-space: nowrap; }
+  .inbox-table tr.urgent { background: rgba(243, 139, 168, 0.13); }
+  .inbox-empty { color: var(--muted); font-size: 13px; padding: 8px 4px; }
+
+  /* Messages panel (absorbs remaining height, matching MESSAGES_MIN) */
+  .msg-panel { flex: 1; min-height: 0; }
+  .msg-rows { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+  .msg-row { display: grid; grid-template-columns: 52px 98px 110px 92px 1fr; gap: 8px; align-items: baseline; }
+
+  /* Command line & footer (exact 2 bottom rows of global_view.rs) */
+  .cmdline {
+    height: 28px; padding: 0 12px;
+    background: var(--base);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13.5px;
+  }
+  .cmdline .prompt { color: var(--selected); font-weight: 700; }
+  .cmdline .typed { color: var(--text); }
+  .cmdline .cur { display: inline-block; width: 8px; height: 15px; background: var(--selected); vertical-align: -2px; }
+  .cmdline .note { font-size: 12.5px; color: var(--ok); }
+  .footer {
+    height: 24px; padding: 0 10px;
+    background: var(--mantle);
+    color: var(--muted);
+    font-size: 12px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .footer kbd { color: var(--title); font-family: inherit; }
+</style>
+</head>
+<body>
+<div class="term">
+  <!-- Authentic 1-row top bar -->
+  <div class="topbar">
+    <div class="tabs">
+      <span class="tab active"><span class="ic">⌂</span>Overview</span>
+      <span class="tab"><span class="ic">◔</span>Quota</span>
+      <span class="tab"><span class="ic">∑</span>Usage</span>
+      <span class="tab"><span class="ic">▣</span>Terminals <span class="cnt">3</span></span>
+      <span class="tab"><span class="ic">$</span>Budgets</span>
+      <span class="tab"><span class="ic">✉</span>Inbox <span id="tab-inbox-cnt" class="cnt"></span></span>
+      <span class="tab"><span class="ic">⚙</span>System</span>
+      <span class="tab"><span class="ic">⇄</span>Workflows <span class="cnt wf">1</span></span>
+      <span class="tab"><span class="ic">≡</span>Messages</span>
+    </div>
+    <div class="sys">
+      <span class="badge">● OK</span>
+      <span><span class="lbl">cpu </span><span id="sys-cpu" class="val-ok">23%</span></span>
+      <span><span class="lbl">ram </span><span class="val-ok">57%</span></span>
+      <span><span class="lbl">C: </span><span class="val-warn">71%</span></span>
+    </div>
+  </div>
+
+  <!-- Main panels -->
+  <div class="main">
+    <div class="top-pair">
+      <!-- Quota & Usage summary -->
+      <div class="panel">
+        <span class="panel-title">Quota</span>
+        <span class="panel-right-title">● POLICY ON</span>
+        <div class="q-rows">
+          <div class="q-row">
+            <span class="q-name">codex</span><span class="q-win">5h</span>
+            <span id="qb1" class="q-bar c-ok">█████████░</span>
+            <span class="q-pct c-ok">86%</span><span class="q-rst">in 4h38m</span>
+          </div>
+          <div class="q-row">
+            <span class="q-name">codex</span><span class="q-win">7d</span>
+            <span id="qb2" class="q-bar c-err">█░░░░░░░░░</span>
+            <span class="q-pct c-err">7%</span><span class="q-rst">in 115h41m</span>
+          </div>
+          <div class="q-row">
+            <span class="q-name agy">agy</span><span class="q-win">pro</span>
+            <span id="qb3" class="q-bar c-ok">█████████░</span>
+            <span class="q-pct c-ok">92%</span><span class="q-rst">in 2h12m</span>
+          </div>
+        </div>
+        <div class="q-usage">
+          <div class="q-usage-top">
+            <span>24h <b>125k</b></span>
+            <span>Today <b id="u-today">480k</b></span>
+            <span>Month <b>4.2M</b></span>
+          </div>
+          <div class="q-spark">
+            <span>Aug <b>▂</b> 1.1M</span>
+            <span>Sep <b>▄</b> 2.3M</span>
+            <span>Oct <b>▆</b> 3.4M</span>
+            <span>Nov <b class="cur">█</b> 4.2M</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Terminals table -->
+      <div id="term-panel" class="panel focused">
+        <span class="panel-title">Terminals (3)</span>
+        <span id="term-budget" class="panel-right-title">task:login-7 · 340k / 3.0M soft</span>
+        <table class="tui">
+          <thead>
+            <tr><th>name</th><th>agent</th><th>model</th><th>dir</th><th>task</th><th>tokens</th><th>ctx</th><th>last msg</th><th>status</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="dot-ok">●</span> t1q</td>
+              <td class="c-work">codex</td><td>gpt-6.1-sol</td><td class="c-mut">~/agmag</td><td class="c-mut">-</td>
+              <td>21.2M</td><td class="c-work">58%</td><td class="c-work">← ASSIGN</td><td class="c-ok">working</td>
+            </tr>
+            <tr>
+              <td><span class="dot-warn">●</span> t3</td>
+              <td class="c-sel">claude</td><td>opus-5-5</td><td class="c-mut">~/agmag</td><td class="c-mut">-</td>
+              <td>1.4M</td><td class="c-warn">71%</td><td class="c-ok">→ REPORT</td><td class="c-warn">idle [HANDED OFF]</td>
+            </tr>
+            <tr id="w-row" class="sel">
+              <td><span id="w-dot" class="dot-ok">●</span> w-login-7-1</td>
+              <td class="c-ok">opencode</td><td>deepseek-v4.1</td><td class="c-mut">~/app.wt</td><td class="c-work">login-7</td>
+              <td id="w-tok">340k</td><td id="w-ctx" class="c-ok">50%</td>
+              <td id="w-msg" class="c-work">← ASSIGN</td><td id="w-st" class="c-ok">working</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Inbox -->
+    <div id="inbox-panel" class="panel inbox-panel">
+      <span id="inbox-title" class="panel-title">Inbox</span>
+      <span id="inbox-hint" class="panel-right-title">0 open</span>
+      <div id="inbox-content"></div>
+    </div>
+
+    <!-- Messages -->
+    <div class="panel msg-panel">
+      <span class="panel-title">Messages</span>
+      <span class="panel-right-title">UTC+07:00 · 72h window</span>
+      <div id="msg-rows" class="msg-rows"></div>
+    </div>
+  </div>
+
+  <!-- Exact bottom command line + footer -->
+  <div class="cmdline">
+    <div><span class="prompt">agm&gt; </span><span id="cmd-txt" class="typed"></span><span id="cmd-cur" class="cur"></span></div>
+    <span id="cmd-note" class="note"></span>
+  </div>
+  <div class="footer">
+    <span><kbd>tab</kbd> panels · <kbd>↑↓</kbd> select · <kbd>⏎</kbd> open · <kbd>r</kbd> reply · <kbd>d</kbd> done · <kbd>s</kbd> send · <kbd>t</kbd> theme · <kbd>?</kbd> help · <kbd>q</kbd> quit</span>
+    <span>theme: catppuccin-mocha</span>
+  </div>
+</div>
+
+<script>
+(function () {
+  const byId = (id) => document.getElementById(id);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const bar = (pct, frac) => {
+    const filled = Math.round((pct / 100) * 10 * clamp(frac, 0, 1));
+    return "█".repeat(filled) + "░".repeat(10 - filled);
+  };
+  const CMD = "reply 1 yes";
+
+  function seek(t) {
+    const time = Math.max(0, Number(t) || 0);
+    const intro = clamp(time / 0.9, 0, 1);
+
+    byId("qb1").textContent = bar(86, intro);
+    byId("qb2").textContent = bar(7, intro);
+    byId("qb3").textContent = bar(92, intro);
+
+    const cpu = Math.round(22 + 4 * Math.sin(time * 1.4));
+    byId("sys-cpu").textContent = `${cpu}%`;
+    const tokExtra = time < 2.3 ? Math.round(time * 8) : time < 5.3 ? 19 : Math.round(19 + (time - 5.3) * 26);
+    const wTok = 340 + tokExtra;
+    byId("w-tok").textContent = `${wTok}k`;
+    byId("term-budget").textContent = `task:login-7 · ${wTok}k / 3.0M soft`;
+    byId("u-today").textContent = `${480 + tokExtra}k`;
+    byId("w-ctx").textContent = `${Math.min(58, Math.round(50 + tokExtra * 0.1))}%`;
+
+    const blocked = time >= 2.3 && time < 5.3;
+    const resumed = time >= 5.3 && time < 6.4;
+    const passed = time >= 6.4;
+
+    const termPanel = byId("term-panel");
+    const inboxPanel = byId("inbox-panel");
+    const wRow = byId("w-row");
+    const tabCnt = byId("tab-inbox-cnt");
+
+    if (blocked) {
+      termPanel.className = "panel";
+      inboxPanel.className = "panel inbox-panel alert";
+      wRow.className = "blk";
+      byId("w-dot").className = "dot-err";
+      byId("w-msg").className = "c-warn";
+      byId("w-msg").textContent = "→ QUESTION";
+      byId("w-st").className = "c-err";
+      byId("w-st").innerHTML = "<b>BLOCKED (question)</b>";
+      tabCnt.className = "cnt urgent";
+      tabCnt.textContent = "1";
+      byId("inbox-title").textContent = "Inbox (1)";
+      byId("inbox-hint").textContent = "press r to reply · d to dismiss";
+      byId("inbox-content").innerHTML =
+        '<table class="inbox-table"><thead><tr><th>#</th><th>source</th><th>terminal</th><th>message</th><th>age</th></tr></thead>' +
+        '<tbody><tr class="urgent"><td class="c-err"><b>#1</b></td><td class="c-err">blocked</td><td class="c-sel">w-login-7-1</td><td>Run full integration tests before PR?</td><td class="c-mut">4s</td></tr></tbody></table>';
+    } else if (resumed) {
+      termPanel.className = "panel focused";
+      inboxPanel.className = "panel inbox-panel";
+      wRow.className = "sel";
+      byId("w-dot").className = "dot-ok";
+      byId("w-msg").className = "c-work";
+      byId("w-msg").textContent = "← REPLY";
+      byId("w-st").className = "c-ok";
+      byId("w-st").textContent = "working (running tests…)";
+      tabCnt.className = "cnt";
+      tabCnt.textContent = "";
+      byId("inbox-title").textContent = "Inbox";
+      byId("inbox-hint").textContent = "0 open";
+      byId("inbox-content").innerHTML = '<div class="inbox-empty c-ok">✓ #1 replied ("yes") — delivered to w-login-7-1</div>';
+    } else if (passed) {
+      termPanel.className = "panel focused";
+      inboxPanel.className = "panel inbox-panel";
+      wRow.className = "okrow";
+      byId("w-dot").className = "dot-ok";
+      byId("w-msg").className = "c-ok";
+      byId("w-msg").textContent = "→ PASS";
+      byId("w-st").className = "c-ok";
+      byId("w-st").innerHTML = "<b>idle · 42/42 tests passed</b>";
+      tabCnt.className = "cnt";
+      tabCnt.textContent = "";
+      byId("inbox-title").textContent = "Inbox";
+      byId("inbox-hint").textContent = "0 open · gate receipt stored";
+      byId("inbox-content").innerHTML = '<div class="inbox-empty c-ok">✓ All clear — no agents waiting (Claude/Codex never auto-killed)</div>';
+    } else {
+      termPanel.className = "panel focused";
+      inboxPanel.className = "panel inbox-panel";
+      wRow.className = "sel";
+      byId("w-dot").className = "dot-ok";
+      byId("w-msg").className = "c-work";
+      byId("w-msg").textContent = "← ASSIGN";
+      byId("w-st").className = "c-ok";
+      byId("w-st").textContent = "working";
+      tabCnt.className = "cnt";
+      tabCnt.textContent = "";
+      byId("inbox-title").textContent = "Inbox";
+      byId("inbox-hint").textContent = "0 open";
+      byId("inbox-content").innerHTML = '<div class="inbox-empty">-</div>';
+    }
+
+    const msgs = [
+      { at: 0.0, ts: "11:02", kind: "← ASSIGN", cls: "c-work", who: "t1q", task: "quota-ui", text: "Implement quota toggle & unit tests" },
+      { at: 0.0, ts: "11:03", kind: "→ REPORT", cls: "c-ok", who: "t3", task: "-", text: "Handoff written; waiting for manual cleanup" },
+      { at: 2.3, ts: "11:04", kind: "→ QUESTION", cls: "c-warn", who: "w-login-7-1", task: "login-7", text: "Run full integration tests before PR?" },
+      { at: 5.3, ts: "11:04", kind: "← REPLY", cls: "c-work", who: "user", task: "login-7", text: "yes" },
+      { at: 6.4, ts: "11:05", kind: "→ PASS", cls: "c-ok", who: "w-login-7-1", task: "login-7", text: "All 42 integration tests passed · gate receipt saved" },
+    ];
+    byId("msg-rows").innerHTML = msgs
+      .filter((m) => time >= m.at)
+      .map((m) => `<div class="msg-row"><span class="c-mut">${m.ts}</span><span class="${m.cls}"><b>${m.kind}</b></span><span>${m.who}</span><span class="c-mut">${m.task}</span><span>${m.text}</span></div>`)
+      .join("");
+
+    if (time >= 3.2 && time < 5.3) {
+      const n = Math.min(CMD.length, Math.floor(((time - 3.2) / 1.55) * CMD.length));
+      byId("cmd-txt").textContent = CMD.slice(0, n);
+      byId("cmd-note").textContent = "";
+      byId("cmd-cur").style.opacity = Math.floor(time * 4) % 2 === 0 ? "1" : "0.25";
+    } else if (time >= 5.3 && time < 6.4) {
+      byId("cmd-txt").textContent = "";
+      byId("cmd-note").textContent = "replied #1 → w-login-7-1";
+      byId("cmd-cur").style.opacity = "0.4";
+    } else {
+      byId("cmd-txt").textContent = "";
+      byId("cmd-note").textContent = "";
+      byId("cmd-cur").style.opacity = Math.floor(time * 2) % 2 === 0 ? "1" : "0.25";
+    }
+  }
+
+  window.stepperDuration = 8;
+  window.seek = seek;
+  seek(0);
+}());
+</script>
+</body>
+</html>

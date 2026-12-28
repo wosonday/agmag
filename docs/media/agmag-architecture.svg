@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" role="img" aria-label="How agm works — architecture and data flow">
+  <defs>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8b949e"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arr-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#f0883e"/>
+    </marker>
+  </defs>
+  <style>
+    .sans { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+    .mono { font-family: Consolas, "Cascadia Code", ui-monospace, monospace; }
+  </style>
+  <rect x="4" y="4" width="952" height="552" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="30" y="36" class="sans" font-size="18" font-weight="700" fill="#f0f6fc">How agm Works — Zero Per-Session Install</text>
+  <text x="30" y="56" class="sans" font-size="12.5" fill="#8b949e">Installed once per machine · Passively reads native agent traces + herdr-core events into one local SQLite ledger</text>
+  <rect x="24" y="76" width="268" height="414" rx="10" fill="#161b22" fill-opacity="0.45" stroke="#30363d" stroke-dasharray="6,4"/>
+  <text x="40" y="98" class="mono" font-size="11" font-weight="700" fill="#8b949e">AGENT TRACES &amp; EVENTS</text>
+  <rect x="366" y="76" width="232" height="414" rx="10" fill="#161b22" fill-opacity="0.65" stroke="#388bfd" stroke-opacity="0.5"/>
+  <text x="382" y="98" class="mono" font-size="11" font-weight="700" fill="#79c0ff">AGM LOCAL ENGINE</text>
+  <rect x="674" y="76" width="262" height="414" rx="10" fill="#161b22" fill-opacity="0.45" stroke="#30363d" stroke-dasharray="6,4"/>
+  <text x="690" y="98" class="mono" font-size="11" font-weight="700" fill="#8b949e">INTERFACES &amp; CONTROL</text>
+  <path d="M 276 142 H 318" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <path d="M 276 212 H 318" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <path d="M 276 282 H 318" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <path d="M 276 352 H 318" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <path d="M 318 142 V 352" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <path d="M 318 154 H 380" fill="none" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <text x="348" y="145" text-anchor="middle" class="mono" font-size="10.5" fill="#79c0ff">traces</text>
+  <path d="M 276 436 H 340 V 194 H 380" fill="none" stroke="#8b949e" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arr-gray)"/>
+  <text x="312" y="427" text-anchor="middle" class="mono" font-size="10.5" fill="#8b949e">events</text>
+  <path d="M 464 218 V 256" fill="none" stroke="#3fb950" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arr-green)"/>
+  <text x="456" y="241" text-anchor="end" class="mono" font-size="10.5" fill="#3fb950">write</text>
+  <path d="M 500 258 V 220" fill="none" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-green)"/>
+  <text x="508" y="241" text-anchor="start" class="mono" font-size="10.5" fill="#3fb950">read</text>
+  <path d="M 482 344 V 378" fill="none" stroke="#f0883e" stroke-width="1.8" marker-end="url(#arr-orange)"/>
+  <text x="492" y="365" text-anchor="start" class="mono" font-size="10.5" fill="#f0883e">limits</text>
+  <path d="M 564 300 H 636" fill="none" stroke="#3fb950" stroke-width="2"/>
+  <path d="M 636 153 V 325" fill="none" stroke="#3fb950" stroke-width="2"/>
+  <path d="M 636 153 H 688" fill="none" stroke="#3fb950" stroke-width="2" marker-end="url(#arr-green)"/>
+  <path d="M 636 239 H 688" fill="none" stroke="#3fb950" stroke-width="2" marker-end="url(#arr-green)"/>
+  <path d="M 636 325 H 688" fill="none" stroke="#3fb950" stroke-width="2" marker-end="url(#arr-green)"/>
+  <text x="614" y="291" text-anchor="middle" class="mono" font-size="10.5" fill="#3fb950">query</text>
+  <path d="M 582 424 H 688" fill="none" stroke="#f0883e" stroke-width="2" marker-end="url(#arr-orange)"/>
+  <text x="635" y="414" text-anchor="middle" class="mono" font-size="10.5" fill="#f0883e">policy / mcp</text>
+  <rect x="40" y="114" width="236" height="56" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="40" y="122" width="3.5" height="40" rx="1.5" fill="#bc8cff"/>
+  <text x="54" y="138" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Claude Code</text>
+  <text x="54" y="157" class="mono" font-size="11" fill="#8b949e">~/.claude/projects/*.jsonl</text>
+  <rect x="40" y="184" width="236" height="56" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="40" y="192" width="3.5" height="40" rx="1.5" fill="#58a6ff"/>
+  <text x="54" y="208" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Codex</text>
+  <text x="54" y="227" class="mono" font-size="11" fill="#8b949e">~/.codex/sessions/*.jsonl</text>
+  <rect x="40" y="254" width="236" height="56" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="40" y="262" width="3.5" height="40" rx="1.5" fill="#3fb950"/>
+  <text x="54" y="278" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">OpenCode</text>
+  <text x="54" y="297" class="mono" font-size="11" fill="#8b949e">opencode.db (read-only)</text>
+  <rect x="40" y="324" width="236" height="56" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="40" y="332" width="3.5" height="40" rx="1.5" fill="#f0883e"/>
+  <text x="54" y="348" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">agy (Gemini CLI)</text>
+  <text x="54" y="367" class="mono" font-size="11" fill="#8b949e">transcript.jsonl · summaries.db</text>
+  <rect x="40" y="408" width="236" height="56" rx="8" fill="#161b22" stroke="#8b949e" stroke-width="1.2" stroke-dasharray="5,3"/>
+  <text x="54" y="432" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">herdr-core (hc)</text>
+  <text x="54" y="451" class="mono" font-size="11" fill="#8b949e">hc events (live terminal stream)</text>
+  <rect x="382" y="114" width="200" height="104" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.6"/>
+  <rect x="386" y="118" width="192" height="96" rx="7" fill="none" stroke="#58a6ff" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="482" y="142" text-anchor="middle" class="sans" font-size="14.5" font-weight="700" fill="#f0f6fc">agm daemon</text>
+  <text x="482" y="164" text-anchor="middle" class="mono" font-size="11" fill="#8b949e">Log scanner · Matcher</text>
+  <text x="482" y="182" text-anchor="middle" class="mono" font-size="11" fill="#8b949e">Quota refresh (15m)</text>
+  <text x="482" y="200" text-anchor="middle" class="mono" font-size="11" fill="#79c0ff">Single lock · --bg</text>
+  <path d="M 400 272 V 330 A 82 14 0 0 0 564 330 V 272 Z" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <ellipse cx="482" cy="272" rx="82" ry="14" fill="#1c242e" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="482" y="305" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#f0f6fc">~/.agmag/agm.db</text>
+  <text x="482" y="324" text-anchor="middle" class="mono" font-size="10.5" fill="#8b949e">SQLite · Schema v15</text>
+  <rect x="382" y="380" width="200" height="88" rx="10" fill="#161b22" stroke="#f0883e" stroke-width="1.5"/>
+  <text x="482" y="405" text-anchor="middle" class="sans" font-size="13.5" font-weight="700" fill="#f0f6fc">Policy &amp; Guardrails</text>
+  <text x="482" y="426" text-anchor="middle" class="mono" font-size="11" fill="#8b949e">Budgets · Rotation · Gates</text>
+  <text x="482" y="444" text-anchor="middle" class="mono" font-size="10.5" fill="#f0883e">Never auto-kills Claude/Codex</text>
+  <rect x="690" y="118" width="230" height="70" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="690" y="126" width="3.5" height="54" rx="1.5" fill="#58a6ff"/>
+  <text x="704" y="141" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Interactive Dashboard</text>
+  <text x="704" y="160" class="mono" font-size="11.5" fill="#58a6ff">agm tui</text>
+  <text x="704" y="177" class="mono" font-size="10.5" fill="#8b949e">Tabs · Quota · Terminals · Inbox</text>
+  <rect x="690" y="204" width="230" height="70" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="690" y="212" width="3.5" height="54" rx="1.5" fill="#3fb950"/>
+  <text x="704" y="227" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Fast CLI Queries</text>
+  <text x="704" y="246" class="mono" font-size="11.5" fill="#3fb950">agm quota · ls · cost · sys</text>
+  <text x="704" y="263" class="mono" font-size="10.5" fill="#8b949e">4-mo charts · live CPU/RAM</text>
+  <rect x="690" y="290" width="230" height="70" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="690" y="298" width="3.5" height="54" rx="1.5" fill="#d29922"/>
+  <text x="704" y="313" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Human-in-the-Loop</text>
+  <text x="704" y="332" class="mono" font-size="11.5" fill="#d29922">agm inbox · reply · kill</text>
+  <text x="704" y="349" class="mono" font-size="10.5" fill="#8b949e">Explicit y/N confirmations</text>
+  <rect x="690" y="376" width="230" height="70" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="690" y="384" width="3.5" height="54" rx="1.5" fill="#bc8cff"/>
+  <text x="704" y="399" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">MCP Server &amp; Workflows</text>
+  <text x="704" y="418" class="mono" font-size="11.5" fill="#bc8cff">agm mcp --role worker</text>
+  <text x="704" y="435" class="mono" font-size="10.5" fill="#8b949e">10 tools · Scoped skills · Locks</text>
+  <rect x="24" y="506" width="912" height="36" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <line x1="52" y1="524" x2="80" y2="524" stroke="#58a6ff" stroke-width="2.2"/>
+  <text x="88" y="528" class="sans" font-size="12" fill="#c9d1d9">Passive log traces</text>
+  <line x1="274" y1="524" x2="302" y2="524" stroke="#8b949e" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <text x="310" y="528" class="sans" font-size="12" fill="#c9d1d9">herdr-core live events</text>
+  <line x1="518" y1="524" x2="546" y2="524" stroke="#3fb950" stroke-width="2.2"/>
+  <text x="554" y="528" class="sans" font-size="12" fill="#c9d1d9">SQLite read / write</text>
+  <line x1="728" y1="524" x2="756" y2="524" stroke="#f0883e" stroke-width="2.2"/>
+  <text x="764" y="528" class="sans" font-size="12" fill="#c9d1d9">Policy &amp; MCP control</text>
+</svg>

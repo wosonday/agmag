@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 230" role="img" aria-label="agmag — Model control panel for AI agent teams">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58a6ff"/>
+      <stop offset="50%" stop-color="#3fb950"/>
+      <stop offset="100%" stop-color="#bc8cff"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .sans { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+    .mono { font-family: Consolas, "Cascadia Code", ui-monospace, monospace; }
+  </style>
+  <rect x="6" y="6" width="948" height="218" rx="14" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5"/>
+  <path d="M 20 6 H 940 A 14 14 0 0 1 954 20 V 42 H 6 V 20 A 14 14 0 0 1 20 6 Z" fill="#161b22"/>
+  <line x1="6" y1="42" x2="954" y2="42" stroke="#30363d" stroke-width="1"/>
+  <rect x="6" y="41" width="948" height="2" fill="url(#accentBar)" opacity="0.65"/>
+  <circle cx="28" cy="24" r="5.5" fill="#f85149"/>
+  <circle cx="46" cy="24" r="5.5" fill="#d29922"/>
+  <circle cx="64" cy="24" r="5.5" fill="#3fb950"/>
+  <text x="86" y="28" class="mono" font-size="12" fill="#8b949e">agm tui — herdr / herdr-core control panel</text>
+  <text x="936" y="28" text-anchor="end" class="mono" font-size="12" fill="#58a6ff">Windows 11 · Linux · macOS</text>
+  <polygon points="44,72 56,84 44,96 32,84" fill="#58a6ff"/>
+  <text x="68" y="96" class="sans" font-size="36" font-weight="700" fill="#f0f6fc">agmag</text>
+  <rect x="196" y="70" width="218" height="26" rx="13" fill="#161b22" stroke="#388bfd" stroke-opacity="0.6"/>
+  <text x="305" y="87" text-anchor="middle" class="mono" font-size="12" fill="#79c0ff">v0.13.0 · Rust · Single Binary</text>
+  <text x="32" y="126" class="sans" font-size="14.5" fill="#8b949e">Model control panel for AI agent teams — quotas, context, inbox, budgets &amp; workflows.</text>
+  <rect x="626" y="56" width="308" height="80" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <circle cx="644" cy="75" r="4.5" fill="#3fb950"/>
+  <text x="655" y="79" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">POLICY ON</text>
+  <text x="738" y="79" class="mono" font-size="11.5" fill="#8b949e">|</text>
+  <text x="750" y="79" class="mono" font-size="11.5" fill="#58a6ff">4 agents</text>
+  <text x="820" y="79" class="mono" font-size="11.5" fill="#8b949e">|</text>
+  <text x="832" y="79" class="mono" font-size="11.5" fill="#f0883e">inbox: 1</text>
+  <text x="640" y="102" class="mono" font-size="11" fill="#8b949e">5h</text>
+  <rect x="660" y="93" width="96" height="9" rx="4" fill="#21262d"/>
+  <rect x="660" y="93" width="82" height="9" rx="4" fill="#58a6ff"/>
+  <text x="763" y="102" class="mono" font-size="11" fill="#c9d1d9">86%</text>
+  <text x="802" y="102" class="mono" font-size="11" fill="#8b949e">ctx</text>
+  <rect x="828" y="93" width="66" height="9" rx="4" fill="#21262d"/>
+  <rect x="828" y="93" width="38" height="9" rx="4" fill="#3fb950"/>
+  <text x="900" y="102" class="mono" font-size="11" fill="#c9d1d9">58%</text>
+  <text x="640" y="124" class="mono" font-size="11" fill="#8b949e">Claude Code · Codex · OpenCode · agy</text>
+  <rect x="32" y="152" width="218" height="54" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="32" y="160" width="3.5" height="38" rx="1.5" fill="#58a6ff"/>
+  <text x="46" y="174" class="sans" font-size="13" font-weight="600" fill="#f0f6fc">Quota &amp; Usage</text>
+  <text x="46" y="194" class="mono" font-size="11" fill="#8b949e">5h / 7d reset · 4-month chart</text>
+  <rect x="260" y="152" width="218" height="54" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="260" y="160" width="3.5" height="38" rx="1.5" fill="#3fb950"/>
+  <text x="274" y="174" class="sans" font-size="13" font-weight="600" fill="#f0f6fc">Zero-Install Tracing</text>
+  <text x="274" y="194" class="mono" font-size="11" fill="#8b949e">Reads native agent logs</text>
+  <rect x="488" y="152" width="218" height="54" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="488" y="160" width="3.5" height="38" rx="1.5" fill="#f0883e"/>
+  <text x="502" y="174" class="sans" font-size="13" font-weight="600" fill="#f0f6fc">Policy &amp; Rotation</text>
+  <text x="502" y="194" class="mono" font-size="11" fill="#8b949e">Budgets · safe handoff</text>
+  <rect x="716" y="152" width="218" height="54" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="716" y="160" width="3.5" height="38" rx="1.5" fill="#bc8cff"/>
+  <text x="730" y="174" class="sans" font-size="13" font-weight="600" fill="#f0f6fc">MCP &amp; Workflows</text>
+  <text x="730" y="194" class="mono" font-size="11" fill="#8b949e">Scoped skills · gates · inbox</text>
+</svg>

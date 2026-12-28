@@ -732,6 +732,16 @@ enum QuotaCmd {
         /// Exact quota provider name
         provider: String,
     },
+    /// Hide a quota provider and stop active quota polling/refreshes for it
+    Disable {
+        /// Exact quota provider name (`codex`, `codex@<account>`, or `opencode-go`)
+        provider: String,
+    },
+    /// Re-enable a quota provider and run a one-shot quota check when transitioning from disabled
+    Enable {
+        /// Exact quota provider name (`codex`, `codex@<account>`, or `opencode-go`)
+        provider: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1542,6 +1552,108 @@ fn run(cli: Cli, matches: &ArgMatches) -> Result<()> {
                 &serde_json::json!({"provider": provider, "rows": rows}),
                 || println!("forgot quota provider {provider} ({rows} rows)"),
             )
+        }
+        Cmd::Quota {
+            cmd: Some(QuotaCmd::Disable { provider }),
+            ..
+        } => {
+            require_operator(&home, "quota disable")?;
+            let changed = agmag::config::set_quota_disabled(&cfg_path, &provider, true)?;
+            emit(
+                explicit_json,
+                &serde_json::json!({
+                    "provider": provider,
+                    "disabled": true,
+                    "changed": changed,
+                    "refresh": "skipped",
+                }),
+                || {
+                    if changed {
+                        println!("disabled quota provider {provider}");
+                    } else {
+                        println!("quota provider {provider} is already disabled");
+                    }
+                },
+            )
+        }
+        Cmd::Quota {
+            cmd: Some(QuotaCmd::Enable { provider }),
+            ..
+        } => {
+            require_operator(&home, "quota enable")?;
+            let changed = agmag::config::set_quota_disabled(&cfg_path, &provider, false)
+                .with_context(|| format!("failed to save enabled state for {provider}"))?;
+            if !changed {
+                return emit(
+                    explicit_json,
+                    &serde_json::json!({
+                        "provider": provider,
+                        "disabled": false,
+                        "changed": false,
+                        "refresh": "skipped",
+                    }),
+                    || println!("quota provider {provider} is already enabled"),
+                );
+            }
+            let cfg_loaded = Config::load(&cfg_path)?;
+            match refresh_single_quota_provider(&store, &cfg_loaded, &provider, now) {
+                Ok(SingleQuotaRefresh::Skipped) => emit(
+                    explicit_json,
+                    &serde_json::json!({
+                        "provider": provider,
+                        "disabled": false,
+                        "changed": true,
+                        "refresh": "skipped",
+                    }),
+                    || {
+                        println!(
+                            "enabled quota provider {provider} (account not configured; refresh skipped)"
+                        )
+                    },
+                ),
+                Ok(SingleQuotaRefresh::Ok { has_data, poll_min }) => emit(
+                    explicit_json,
+                    &serde_json::json!({
+                        "provider": provider,
+                        "disabled": false,
+                        "changed": true,
+                        "refresh": "ok",
+                        "has_data": has_data,
+                        "auto_poll_enabled": poll_min > 0,
+                    }),
+                    || {
+                        if has_data {
+                            println!("enabled quota provider {provider} (refreshed)");
+                        } else {
+                            println!(
+                                "enabled quota provider {provider} (refreshed; no quota data returned yet)"
+                            );
+                        }
+                        if poll_min == 0 {
+                            println!(
+                                "note: automatic polling is off (poll interval is 0 min); set a positive poll interval in providers.toml for periodic refreshes"
+                            );
+                        }
+                    },
+                ),
+                Err(err) => {
+                    if explicit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "provider": provider,
+                                "disabled": false,
+                                "changed": true,
+                                "refresh": "failed",
+                                "error": format!("{err:#}"),
+                            }))?
+                        );
+                    }
+                    Err(anyhow::anyhow!(
+                        "enabled quota provider {provider} (state saved), but quota refresh failed: {err:#}"
+                    ))
+                }
+            }
         }
         Cmd::Quota {
             refresh,
@@ -2579,6 +2691,52 @@ fn quota_footer(
         "hidden (no data for more than {} days): {pairs}. Remove with: agm quota forget <provider>",
         cfg.policy.quota_retire_days
     )))
+}
+
+enum SingleQuotaRefresh {
+    Skipped,
+    Ok { has_data: bool, poll_min: u64 },
+}
+
+fn refresh_single_quota_provider(
+    store: &Store,
+    cfg: &Config,
+    provider: &str,
+    now_ms: i64,
+) -> Result<SingleQuotaRefresh> {
+    let (base, account_name) = Config::split_account_provider(provider);
+    let accounts = cfg.effective_accounts();
+    let Some(account) = accounts.get(account_name) else {
+        return Ok(SingleQuotaRefresh::Skipped);
+    };
+    match base {
+        "codex" => {
+            if !account.tools.iter().any(|t| t == "codex") {
+                return Ok(SingleQuotaRefresh::Skipped);
+            }
+            let out = agmag::codex_quota::fetch_usage_for_account(account)?;
+            let parsed =
+                agmag::codex_quota::record_usage_for_account(store, &out, now_ms, account_name)?;
+            let has_data = parsed.snapshots.iter().any(|s| !s.windows.is_empty());
+            Ok(SingleQuotaRefresh::Ok {
+                has_data,
+                poll_min: cfg.policy.codex_quota_poll_min,
+            })
+        }
+        "opencode-go" if account_name == DEFAULT_ACCOUNT => {
+            if !account.tools.iter().any(|t| t == "opencode") {
+                return Ok(SingleQuotaRefresh::Skipped);
+            }
+            let out = agmag::opencode_quota::fetch_usage()?;
+            let parsed = agmag::opencode_quota::record_usage(store, &out, now_ms)?;
+            let has_data = parsed.snapshots.iter().any(|s| !s.windows.is_empty());
+            Ok(SingleQuotaRefresh::Ok {
+                has_data,
+                poll_min: cfg.policy.opencode_quota_poll_min,
+            })
+        }
+        _ => Ok(SingleQuotaRefresh::Skipped),
+    }
 }
 
 fn forget_quota(store: &Store, provider: &str) -> Result<usize> {

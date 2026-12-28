@@ -2911,3 +2911,541 @@ fn ratchet_report_runs_without_agm_home() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["reviews_scanned"], 1);
 }
+
+fn compile_fake_bin(dir: &Path, name: &str, src: &str) -> std::path::PathBuf {
+    let source = dir.join(format!("{name}.rs"));
+    let bin = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&source, src).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .arg(&source)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "rustc failed for {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    bin
+}
+
+fn build_quota_toggle_fake_bins(
+    dir: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let log_file = dir.join("fake-calls.log");
+    let wsl_bin = compile_fake_bin(
+        dir,
+        "fake-wsl-toggle",
+        r##"
+use std::{env, fs::OpenOptions, io::{self, BufRead, Write}, process};
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = args.join(" ");
+    if let Ok(log) = env::var("FAKE_CALL_LOG") {
+        let mut f = OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(f, "wsl|{cmd}")?;
+    }
+    if cmd.contains("agy --print /usage") {
+        println!("{}", r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.85,"reset_time":"2026-12-29T12:00:00Z"}]}]}}}"#);
+        return Ok(());
+    }
+    if cmd.contains("codex app-server --stdio") {
+        if env::var("FAKE_WSL_CODEX_FAIL").as_deref() == Ok("1") {
+            eprintln!("wsl codex network error");
+            process::exit(1);
+        }
+        let mut lines = io::stdin().lock().lines();
+        let _ = lines.next().transpose()?;
+        println!("{}", r#"{"id":1,"result":{}}"#);
+        io::stdout().flush()?;
+        let _ = lines.next().transpose()?;
+        println!("{}", r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":11,"windowDurationMins":300,"resetsAt":1895005000},"secondary":{"usedPercent":7,"windowDurationMins":10080,"resetsAt":1895600000}}}}"#);
+        io::stdout().flush()?;
+        return Ok(());
+    }
+    // Scan/home helper invocations (e.g. printf HOME) return an empty Linux path cleanly.
+    if cmd.contains("HOME") {
+        println!("/home/fake");
+    }
+    Ok(())
+}
+"##,
+    );
+    let opencode_bin = compile_fake_bin(
+        dir,
+        "fake-opencode-toggle",
+        r##"
+use std::{env, fs::OpenOptions, io::{self, Write}, process};
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Ok(log) = env::var("FAKE_CALL_LOG") {
+        let mut f = OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(f, "opencode|{}", args.join(" "))?;
+    }
+    if env::var("FAKE_OPENCODE_FAIL").as_deref() == Ok("1") {
+        eprintln!("opencode network error");
+        process::exit(1);
+    }
+    if env::var("FAKE_OPENCODE_EMPTY").as_deref() == Ok("1") {
+        println!(r#"{{"data":null}}"#);
+        return Ok(());
+    }
+    println!(r#"{{"data":{{"go":{{"rolling":{{"percent":12,"limited":false,"resetsAt":1895156077000}},"weekly":{{"percent":25,"limited":false,"resetsAt":1895392000000}},"monthly":{{"percent":10,"limited":false,"resetsAt":1897728748000}}}}}}}}"#);
+    Ok(())
+}
+"##,
+    );
+    let codex_bin = compile_fake_bin(
+        dir,
+        "fake-codex-toggle",
+        r##"
+use std::{env, fs::OpenOptions, io::{self, BufRead, Write}};
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Ok(log) = env::var("FAKE_CALL_LOG") {
+        let mut f = OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(f, "codex|{}", args.join(" "))?;
+    }
+    let mut lines = io::stdin().lock().lines();
+    let _ = lines.next().transpose()?;
+    println!("{}", r#"{"id":1,"result":{}}"#);
+    io::stdout().flush()?;
+    let _ = lines.next().transpose()?;
+    println!("{}", r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":33,"windowDurationMins":300,"resetsAt":1895005000}}}}"#);
+    io::stdout().flush()?;
+    Ok(())
+}
+"##,
+    );
+    let agy_bin = compile_fake_bin(
+        dir,
+        "fake-agy-toggle",
+        r##"
+use std::{env, fs::OpenOptions, io::{self, Write}};
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Ok(log) = env::var("FAKE_CALL_LOG") {
+        let mut f = OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(f, "agy|{}", args.join(" "))?;
+    }
+    println!("{}", r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2026-12-29T12:00:00Z"}]}]}}}"#);
+    Ok(())
+}
+"##,
+    );
+    (log_file, wsl_bin, opencode_bin, codex_bin, agy_bin)
+}
+
+#[test]
+fn quota_disable_enable_cli_permissions_flags_and_targeted_refresh() {
+    let tmp = sandbox(None);
+    let bins_dir = tmp.path().join("bins");
+    fs::create_dir_all(&bins_dir).unwrap();
+    let (log_file, wsl_bin, opencode_bin, codex_bin, agy_bin) =
+        build_quota_toggle_fake_bins(&bins_dir);
+
+    let wsl_codex_dir = tmp.path().join("wsl-codex");
+    let wsl_agy_dir = tmp.path().join("wsl-agy");
+    fs::create_dir_all(&wsl_codex_dir).unwrap();
+    fs::create_dir_all(&wsl_agy_dir).unwrap();
+    let cfg_path = tmp.path().join("home/providers.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[accounts.wsl]
+env = "wsl"
+distro = "Ubuntu-D"
+tools = ["agy", "codex"]
+agy_dir = {:?}
+codex_dir = {:?}
+
+[policy]
+quota_retire_days = 8
+opencode_quota_poll_min = 0
+codex_quota_poll_min = 15
+"#,
+            wsl_agy_dir.to_string_lossy(),
+            wsl_codex_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    // Seed quota rows (including retired row for opencode-go to check retired footer suppression).
+    let store = agmag::store::Store::open(&tmp.path().join("home/agm.db")).unwrap();
+    seed_cli_quota(&store, "opencode-go", 300, 60_000);
+    seed_cli_quota(&store, "opencode-go", 43200, 12 * DAY_MS);
+    seed_cli_quota(&store, "codex@wsl", 300, 60_000);
+    seed_cli_quota(&store, "codex", 300, 60_000);
+    seed_cli_quota(&store, "agy-gemini@wsl", 300, 60_000);
+
+    let base_env: Vec<(&str, String)> = vec![
+        ("FAKE_CALL_LOG", log_file.to_string_lossy().into_owned()),
+        ("AGM_WSL_BIN", wsl_bin.to_string_lossy().into_owned()),
+        (
+            "AGM_OPENCODE_BIN",
+            opencode_bin.to_string_lossy().into_owned(),
+        ),
+        ("AGM_CODEX_BIN", codex_bin.to_string_lossy().into_owned()),
+        ("AGM_AGY_BIN", agy_bin.to_string_lossy().into_owned()),
+    ];
+    let run_cli = |args: &[&str], extra: &[(&str, &str)]| -> Output {
+        let mut envs: Vec<(&str, &str)> = base_env
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        envs.extend_from_slice(extra);
+        agm_env(tmp.path(), args, &envs)
+    };
+    let read_calls = || -> Vec<String> {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let clear_calls = || {
+        let _ = fs::remove_file(&log_file);
+    };
+
+    // 1. Worker terminal and headless runs are refused.
+    register_gate_terminal(&store, "worker");
+    for sub in ["disable", "enable"] {
+        let out = run_cli(&["quota", sub, "opencode-go"], &[("HC_TERMINAL_ID", "t5")]);
+        assert_eq!(out.status.code(), Some(1), "{sub} worker: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("worker terminals may not run"),
+            "{sub}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_cli(&["quota", sub, "opencode-go"], &[("AGM_RUN_ID", "run:1")]);
+        assert_eq!(out.status.code(), Some(1), "{sub} headless: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("may not use 'quota {sub}'")),
+            "{sub}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Ambiguous flag combinations with --refresh or --account are rejected.
+    for bad_args in [
+        &["quota", "--refresh", "disable", "opencode-go"][..],
+        &["quota", "disable", "opencode-go", "--refresh"][..],
+        &["quota", "--account", "wsl", "enable", "codex@wsl"][..],
+        &["quota", "enable", "codex@wsl", "--account", "wsl"][..],
+    ] {
+        let out = run_cli(bad_args, &[]);
+        assert!(!out.status.success(), "must reject {bad_args:?}");
+    }
+
+    // 3. Invalid provider names fail without touching config or calling any fake bin.
+    let cfg_before = fs::read(&cfg_path).unwrap();
+    for bad in ["codex-wsl", "opencode", "claude", "agy-gemini@wsl", "codex@nope"] {
+        let out = run_cli(&["quota", "disable", bad], &[]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+    }
+    assert_eq!(fs::read(&cfg_path).unwrap(), cfg_before);
+    assert!(read_calls().is_empty());
+
+    // 4. Disable opencode-go and codex@wsl; repeat is idempotent (no rewrite, no calls).
+    let out = run_cli(&["quota", "disable", "opencode-go", "--json"], &[]);
+    assert_eq!(
+        json(&out),
+        serde_json::json!({
+            "provider": "opencode-go",
+            "disabled": true,
+            "changed": true,
+            "refresh": "skipped"
+        })
+    );
+    let after_first = fs::read(&cfg_path).unwrap();
+    let out_repeat = run_cli(&["quota", "disable", "opencode-go", "--json"], &[]);
+    assert_eq!(
+        json(&out_repeat),
+        serde_json::json!({
+            "provider": "opencode-go",
+            "disabled": true,
+            "changed": false,
+            "refresh": "skipped"
+        })
+    );
+    assert_eq!(fs::read(&cfg_path).unwrap(), after_first);
+
+    let out = run_cli(&["quota", "disable", "codex@wsl"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("disabled quota provider codex@wsl")
+    );
+    assert!(read_calls().is_empty());
+
+    // 5. CLI text, JSON, and retired footer all hide disabled providers; rows stay in SQLite.
+    let list_json = json(&run_cli(&["quota", "--json"], &[]));
+    let listed_providers: Vec<&str> = list_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["provider"].as_str().unwrap())
+        .collect();
+    assert!(!listed_providers.contains(&"opencode-go"));
+    assert!(!listed_providers.contains(&"codex@wsl"));
+    assert!(listed_providers.contains(&"codex"));
+    assert!(listed_providers.contains(&"agy-gemini@wsl"));
+    let list_text = run_cli(&["quota"], &[]);
+    let text_stdout = String::from_utf8_lossy(&list_text.stdout);
+    assert!(!text_stdout.contains("opencode-go"), "{text_stdout}");
+    assert!(!text_stdout.contains("codex@wsl"), "{text_stdout}");
+    assert!(!text_stdout.contains("hidden (no data"), "{text_stdout}");
+    assert_eq!(quota_count(&store, "opencode-go"), 2);
+    assert_eq!(quota_count(&store, "codex@wsl"), 1);
+
+    // 6. `quota --account wsl --refresh` calls Agy WSL, NOT Codex WSL, NOT win Codex/Go.
+    clear_calls();
+    let out = run_cli(&["quota", "--account", "wsl", "--refresh", "--json"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let calls = read_calls();
+    assert!(
+        calls.iter().any(|c| c.starts_with("wsl|") && c.contains("agy --print /usage")),
+        "must still refresh agy@wsl: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|c| !c.contains("codex app-server")),
+        "must not poll disabled codex@wsl: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c.starts_with("codex|") && !c.starts_with("opencode|") && !c.starts_with("agy|")),
+        "account=wsl refresh must not touch local tools: {calls:?}"
+    );
+
+    // 7. `quota enable codex@wsl` runs one-shot refresh ONLY for codex@wsl; repeat is no-op.
+    clear_calls();
+    let out = run_cli(&["quota", "enable", "codex@wsl", "--json"], &[]);
+    let v = json(&out);
+    assert_eq!(v["provider"], "codex@wsl");
+    assert_eq!(v["disabled"], false);
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["refresh"], "ok");
+    let calls = read_calls();
+    let wsl_codex_calls = calls
+        .iter()
+        .filter(|c| c.starts_with("wsl|") && c.contains("codex app-server"))
+        .count();
+    assert_eq!(wsl_codex_calls, 1, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c.starts_with("codex|") && !c.starts_with("opencode|") && !c.contains("agy --print")),
+        "enabling codex@wsl must not call win codex, opencode-go, or agy: {calls:?}"
+    );
+
+    clear_calls();
+    let out_repeat = run_cli(&["quota", "enable", "codex@wsl", "--json"], &[]);
+    assert_eq!(
+        json(&out_repeat),
+        serde_json::json!({
+            "provider": "codex@wsl",
+            "disabled": false,
+            "changed": false,
+            "refresh": "skipped"
+        })
+    );
+    assert!(read_calls().is_empty());
+
+    // 8. Enable opencode-go when fetch FAILS: exits 1, stdout is pure JSON, state saved, old row kept.
+    clear_calls();
+    let old_ts: i64 = store
+        .conn()
+        .query_row(
+            "SELECT MAX(ts_ms) FROM quota WHERE provider = 'opencode-go'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let out_fail = run_cli(
+        &["quota", "enable", "opencode-go", "--json"],
+        &[("FAKE_OPENCODE_FAIL", "1")],
+    );
+    assert_eq!(out_fail.status.code(), Some(1), "{out_fail:?}");
+    let fail_json: Value = serde_json::from_slice(&out_fail.stdout)
+        .unwrap_or_else(|e| panic!("stdout must be pure JSON ({e}): {:?}", String::from_utf8_lossy(&out_fail.stdout)));
+    assert_eq!(fail_json["provider"], "opencode-go");
+    assert_eq!(fail_json["disabled"], false);
+    assert_eq!(fail_json["changed"], true);
+    assert_eq!(fail_json["refresh"], "failed");
+    assert!(
+        String::from_utf8_lossy(&out_fail.stderr).contains("state saved"),
+        "stderr must indicate enabled state was saved: {}",
+        String::from_utf8_lossy(&out_fail.stderr)
+    );
+    // Config kept enabled, old SQLite row age preserved (no fake 100% row, no forget).
+    let cfg_now = agmag::config::Config::load(&cfg_path).unwrap();
+    assert!(!cfg_now.policy.quota_disabled("opencode-go"));
+    let ts_after_fail: i64 = store
+        .conn()
+        .query_row(
+            "SELECT MAX(ts_ms) FROM quota WHERE provider = 'opencode-go'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ts_after_fail, old_ts);
+    assert_eq!(quota_count(&store, "opencode-go"), 2);
+
+    // 9. Disable & re-enable opencode-go with poll_min=0: runs one-shot refresh and prints auto-poll-off note.
+    assert!(run_cli(&["quota", "disable", "opencode-go"], &[]).status.success());
+    clear_calls();
+    let out_zero = run_cli(&["quota", "enable", "opencode-go"], &[]);
+    assert!(out_zero.status.success(), "{out_zero:?}");
+    let zero_text = String::from_utf8_lossy(&out_zero.stdout);
+    assert!(zero_text.contains("enabled quota provider opencode-go (refreshed)"), "{zero_text}");
+    assert!(zero_text.contains("automatic polling is off"), "{zero_text}");
+    assert_eq!(
+        read_calls().iter().filter(|c| c.starts_with("opencode|")).count(),
+        1
+    );
+
+    // 10. Empty valid response (`{"data":null}`) reports clearly that no data was returned yet.
+    assert!(run_cli(&["quota", "disable", "opencode-go"], &[]).status.success());
+    let out_empty = run_cli(
+        &["quota", "enable", "opencode-go"],
+        &[("FAKE_OPENCODE_EMPTY", "1")],
+    );
+    assert!(out_empty.status.success(), "{out_empty:?}");
+    assert!(
+        String::from_utf8_lossy(&out_empty.stdout).contains("no quota data returned yet"),
+        "{}",
+        String::from_utf8_lossy(&out_empty.stdout)
+    );
+}
+
+#[test]
+fn daemon_and_cli_shared_home_respect_hot_toggled_disabled_providers() {
+    let tmp = sandbox(None);
+    let bins_dir = tmp.path().join("bins");
+    fs::create_dir_all(&bins_dir).unwrap();
+    let (log_file, wsl_bin, opencode_bin, codex_bin, agy_bin) =
+        build_quota_toggle_fake_bins(&bins_dir);
+    let hc_bin = compile_fake_bin(
+        &bins_dir,
+        "fake-hc-daemon",
+        r#"
+use std::{env, thread, time::Duration};
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "events") {
+        thread::sleep(Duration::from_secs(30));
+    } else if args.iter().any(|a| a == "ls") {
+        println!("[]");
+    }
+}
+"#,
+    );
+
+    let wsl_codex_dir = tmp.path().join("wsl-codex");
+    let wsl_agy_dir = tmp.path().join("wsl-agy");
+    fs::create_dir_all(&wsl_codex_dir).unwrap();
+    fs::create_dir_all(&wsl_agy_dir).unwrap();
+    let cfg_path = tmp.path().join("home/providers.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[accounts.wsl]
+env = "wsl"
+distro = "Ubuntu-D"
+tools = ["agy", "codex"]
+agy_dir = {:?}
+codex_dir = {:?}
+
+[policy]
+agy_quota_poll_min = 0
+codex_quota_poll_min = 1
+opencode_quota_poll_min = 1
+disabled_quota_providers = ["codex@wsl", "opencode-go"]
+"#,
+            wsl_agy_dir.to_string_lossy(),
+            wsl_codex_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agm"))
+        .args(["daemon", "--interval", "1"])
+        .env("AGM_HOME", tmp.path().join("home"))
+        .env("AGM_CODEX_DIR", tmp.path().join("codex"))
+        .env("AGM_CLAUDE_DIR", tmp.path().join("claude"))
+        .env("AGM_OPENCODE_DB", tmp.path().join("opencode.db"))
+        .env("AGM_AGY_DIR", tmp.path().join("agy"))
+        .env("AGM_HC_BIN", &hc_bin)
+        .env("AGM_WSL_BIN", &wsl_bin)
+        .env("AGM_OPENCODE_BIN", &opencode_bin)
+        .env("AGM_CODEX_BIN", &codex_bin)
+        .env("AGM_AGY_BIN", &agy_bin)
+        .env("FAKE_CALL_LOG", &log_file)
+        .env_remove("AGM_RUN_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait until daemon runs its first poll tick for local codex.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut saw_win_codex = false;
+    while std::time::Instant::now() < deadline {
+        let log = fs::read_to_string(&log_file).unwrap_or_default();
+        if log.lines().any(|l| l.starts_with("codex|")) {
+            saw_win_codex = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(saw_win_codex, "daemon should poll local codex");
+
+    // Disabled providers must NOT have been polled by daemon.
+    let log_before = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log_before.lines().all(|l| !l.contains("codex app-server") && !l.starts_with("opencode|")),
+        "daemon must not poll disabled codex@wsl or opencode-go: {log_before}"
+    );
+
+    // Manually edit TOML to enable opencode-go: daemon hot-reloads on next tick and polls opencode-go.
+    let updated = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace(r#"["codex@wsl", "opencode-go"]"#, r#"["codex@wsl"]"#);
+    fs::write(&cfg_path, updated).unwrap();
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut saw_opencode = false;
+    while std::time::Instant::now() < deadline2 {
+        let log = fs::read_to_string(&log_file).unwrap_or_default();
+        if log.lines().any(|l| l.starts_with("opencode|")) {
+            saw_opencode = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(saw_opencode, "daemon must hot-reload enabled opencode-go and poll it");
+    let log_after = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log_after.lines().all(|l| !l.contains("codex app-server")),
+        "codex@wsl must stay disabled: {log_after}"
+    );
+
+    // Stop daemon cleanly.
+    let stop_out = agm(tmp.path(), &["daemon", "stop", "--timeout", "10"]);
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let _ = daemon.wait();
+}
